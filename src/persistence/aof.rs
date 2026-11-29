@@ -3,6 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use crate::storage::Store;
 use crate::storage::types::RedisObject;
@@ -20,6 +21,12 @@ pub struct AofWriter {
     writer: BufWriter<File>,
     fsync_mode: FsyncMode,
     last_fsync: Instant,
+    /// Logical byte offset of everything appended since open (monotonic,
+    /// unaffected by rewrites).
+    write_offset: u64,
+    /// Highest `write_offset` known to be durable on disk. Published to
+    /// WAITAOF waiters on every fsync.
+    fsynced: watch::Sender<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,29 +60,72 @@ impl AofWriter {
             writer: BufWriter::new(file),
             fsync_mode,
             last_fsync: Instant::now(),
+            write_offset: 0,
+            fsynced: watch::Sender::new(0),
         })
+    }
+
+    pub fn fsync_mode(&self) -> FsyncMode {
+        self.fsync_mode
+    }
+
+    /// Offset just past the last appended command.
+    pub fn write_offset(&self) -> u64 {
+        self.write_offset
+    }
+
+    /// Subscribe to the durable (fsynced) offset.
+    pub fn subscribe_fsynced(&self) -> watch::Receiver<u64> {
+        self.fsynced.subscribe()
+    }
+
+    /// True when appended data has not yet been fsynced.
+    pub fn has_unsynced(&self) -> bool {
+        *self.fsynced.borrow() < self.write_offset
+    }
+
+    /// Flush and fsync now, then publish the new durable offset.
+    pub fn fsync_now(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
+        self.last_fsync = Instant::now();
+        self.mark_synced();
+        Ok(())
+    }
+
+    fn mark_synced(&self) {
+        let off = self.write_offset;
+        self.fsynced.send_if_modified(|cur| {
+            if *cur < off {
+                *cur = off;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Append a command (as RESP array of bulk strings) to the AOF.
     pub fn append(&mut self, args: &[Bytes]) -> io::Result<()> {
-        // Write as RESP array
-        write!(self.writer, "*{}\r\n", args.len())?;
+        let mut written = 0u64;
+        let header = format!("*{}\r\n", args.len());
+        self.writer.write_all(header.as_bytes())?;
+        written += header.len() as u64;
         for arg in args {
-            write!(self.writer, "${}\r\n", arg.len())?;
+            let len_line = format!("${}\r\n", arg.len());
+            self.writer.write_all(len_line.as_bytes())?;
             self.writer.write_all(arg)?;
             self.writer.write_all(b"\r\n")?;
+            written += (len_line.len() + arg.len() + 2) as u64;
         }
+        self.write_offset += written;
 
         match self.fsync_mode {
-            FsyncMode::Always => {
-                self.writer.flush()?;
-                self.writer.get_ref().sync_data()?;
-            }
+            FsyncMode::Always => self.fsync_now()?,
             FsyncMode::Everysec => {
                 self.writer.flush()?;
                 if self.last_fsync.elapsed() >= Duration::from_secs(1) {
-                    self.writer.get_ref().sync_data()?;
-                    self.last_fsync = Instant::now();
+                    self.fsync_now()?;
                 }
             }
             FsyncMode::No => {
@@ -225,6 +275,9 @@ impl AofWriter {
         crate::persistence::util::with_secure_mode(&mut opts);
         let file = opts.open(&self.path)?;
         self.writer = BufWriter::new(file);
+        // The rewritten file is fsynced and reflects every prior write.
+        self.last_fsync = Instant::now();
+        self.mark_synced();
 
         Ok(())
     }
@@ -652,6 +705,33 @@ pub fn is_write_command(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_offsets_track_bytes_and_fsync() {
+        let dir = std::env::temp_dir().join("rcache_test_aof_offsets");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("offsets.aof");
+        let _ = std::fs::remove_file(&path);
+
+        let mut writer = AofWriter::open(&path, FsyncMode::No).unwrap();
+        let rx = writer.subscribe_fsynced();
+        writer
+            .append(&[Bytes::from("SET"), Bytes::from("k"), Bytes::from("v")])
+            .unwrap();
+        // *3\r\n $3\r\nSET\r\n $1\r\nk\r\n $1\r\nv\r\n
+        assert_eq!(writer.write_offset(), 4 + 9 + 7 + 7);
+        assert!(writer.has_unsynced());
+        assert_eq!(*rx.borrow(), 0);
+
+        writer.fsync_now().unwrap();
+        assert!(!writer.has_unsynced());
+        assert_eq!(*rx.borrow(), writer.write_offset());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            writer.write_offset()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn test_aof_write_and_replay() {

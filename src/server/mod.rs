@@ -359,6 +359,29 @@ impl Server {
             });
         }
 
+        // appendfsync everysec: fsync pending AOF data once per second even
+        // when no further writes arrive (append only fsyncs opportunistically),
+        // which also wakes WAITAOF waiters.
+        if self.config.aof_enabled
+            && FsyncMode::from(self.config.appendfsync.as_str()) == FsyncMode::Everysec
+        {
+            let fsync_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let mut aof = fsync_state.aof_writer.lock().await;
+                    if let Some(writer) = aof.as_mut()
+                        && writer.has_unsynced()
+                        && let Err(e) = writer.fsync_now()
+                    {
+                        tracing::error!("AOF background fsync error: {}", e);
+                    }
+                }
+            });
+        }
+
         // Start active expiration task
         let expire_state = Arc::clone(&state);
         let hz = self.config.hz;

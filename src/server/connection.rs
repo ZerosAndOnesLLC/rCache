@@ -107,6 +107,8 @@ pub struct Connection {
     peer_addr: String,
     // MONITOR mode: command lines arrive on the pubsub channel.
     monitoring: bool,
+    // AOF offset just past this client's last logged write (for WAITAOF).
+    last_aof_offset: u64,
 }
 
 impl Connection {
@@ -145,6 +147,7 @@ impl Connection {
             peer_ip: peer_addr.map(|a| a.ip()),
             peer_addr: peer_addr.map(|a| a.to_string()).unwrap_or_default(),
             monitoring: false,
+            last_aof_offset: 0,
         }
     }
 
@@ -534,6 +537,10 @@ impl Connection {
             return self.handle_migrate(&args).await;
         }
 
+        if cmd_name == "WAITAOF" {
+            return self.handle_waitaof(&args).await;
+        }
+
         if cmd_name == "MONITOR" {
             if let Some(tx) = self.pubsub_tx.clone() {
                 self.state.monitors.add(self.client_id, tx);
@@ -726,10 +733,11 @@ impl Connection {
         if is_write {
             if !matches!(result, RespValue::Error(_)) {
                 let mut aof = self.state.aof_writer.lock().await;
-                if let Some(writer) = aof.as_mut()
-                    && let Err(e) = writer.append(&args_for_aof)
-                {
-                    tracing::error!("AOF write error: {}", e);
+                if let Some(writer) = aof.as_mut() {
+                    match writer.append(&args_for_aof) {
+                        Ok(()) => self.last_aof_offset = writer.write_offset(),
+                        Err(e) => tracing::error!("AOF write error: {}", e),
+                    }
                 }
             }
 
@@ -824,6 +832,81 @@ impl Connection {
         }
     }
 
+    /// WAITAOF numlocal numreplicas timeout
+    ///
+    /// Blocks until this client's previous writes are fsynced to the local AOF
+    /// (when numlocal > 0) and acknowledged by numreplicas replicas, or until
+    /// timeout ms elapse (0 = forever). Replies `[local_acks, replica_acks]`.
+    /// rCache has no replication yet, so replica_acks is always 0.
+    async fn handle_waitaof(&mut self, args: &[Bytes]) -> RespValue {
+        if args.len() != 4 {
+            return RespValue::wrong_arity("waitaof");
+        }
+        let parse = |b: &Bytes| -> Option<i64> { std::str::from_utf8(b).ok()?.parse().ok() };
+        let (Some(numlocal), Some(numreplicas)) = (parse(&args[1]), parse(&args[2])) else {
+            return RespValue::error("ERR value is not an integer or out of range");
+        };
+        if numlocal < 0 || numreplicas < 0 {
+            return RespValue::error("ERR value is out of range, must be positive");
+        }
+        let timeout_ms = match parse(&args[3]) {
+            Some(t) if t >= 0 => t as u64,
+            Some(_) => return RespValue::error("ERR timeout is negative"),
+            None => return RespValue::error("ERR timeout is not an integer or out of range"),
+        };
+        let deadline = (timeout_ms > 0)
+            .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+
+        let target = self.last_aof_offset;
+        let fsynced_rx = {
+            let mut aof = self.state.aof_writer.lock().await;
+            match aof.as_mut() {
+                None if numlocal > 0 => {
+                    return RespValue::error(
+                        "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
+                    );
+                }
+                None => None,
+                Some(writer) => {
+                    // appendfsync no never fsyncs on its own; do it on demand.
+                    if numlocal > 0
+                        && writer.fsync_mode() == crate::persistence::aof::FsyncMode::No
+                        && writer.has_unsynced()
+                        && let Err(e) = writer.fsync_now()
+                    {
+                        tracing::error!("AOF fsync error: {}", e);
+                    }
+                    Some(writer.subscribe_fsynced())
+                }
+            }
+        };
+
+        let local_acks = match fsynced_rx {
+            None => 0,
+            // Not waiting on the local AOF: report its current state.
+            Some(rx) if numlocal == 0 => i64::from(*rx.borrow() >= target),
+            Some(mut rx) => {
+                let wait = rx.wait_for(|off| *off >= target);
+                let synced = match deadline {
+                    Some(d) => matches!(tokio::time::timeout_at(d, wait).await, Ok(Ok(_))),
+                    None => wait.await.is_ok(),
+                };
+                i64::from(synced)
+            }
+        };
+
+        // No replicas can ever acknowledge: honor the timeout like Redis does
+        // when too few replicas are connected.
+        if numreplicas > 0 && (numlocal == 0 || local_acks > 0) {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        }
+
+        RespValue::array(vec![RespValue::integer(local_acks), RespValue::integer(0)])
+    }
+
     /// Send this command to MONITOR clients, if any are connected.
     fn feed_monitors(&self, cmd_name: &str, args: &[Bytes]) {
         if self.state.monitors.is_active()
@@ -835,16 +918,17 @@ impl Connection {
     }
 
     /// Log locally deleted keys to the AOF and invalidate client-side caches.
-    async fn propagate_deletes(&self, keys: &[Bytes]) {
+    async fn propagate_deletes(&mut self, keys: &[Bytes]) {
         let mut del = Vec::with_capacity(keys.len() + 1);
         del.push(Bytes::from_static(b"DEL"));
         del.extend(keys.iter().cloned());
         {
             let mut aof = self.state.aof_writer.lock().await;
-            if let Some(writer) = aof.as_mut()
-                && let Err(e) = writer.append(&del)
-            {
-                tracing::error!("AOF write error: {}", e);
+            if let Some(writer) = aof.as_mut() {
+                match writer.append(&del) {
+                    Ok(()) => self.last_aof_offset = writer.write_offset(),
+                    Err(e) => tracing::error!("AOF write error: {}", e),
+                }
             }
         }
         for key in keys {

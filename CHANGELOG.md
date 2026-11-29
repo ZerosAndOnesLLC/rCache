@@ -13,6 +13,14 @@
   (`<ts> [<db> <ip:port>] "cmd" "arg" ...`). Admin commands are skipped and
   AUTH / HELLO AUTH / MIGRATE AUTH secrets are redacted. Zero cost when no
   monitor is connected beyond one atomic load. `RESET` leaves monitor mode.
+- **WAITAOF** — blocks until the client's prior writes are fsynced to the local
+  AOF. Replica acknowledgements are always 0 (no replication yet); with
+  `numreplicas > 0` the call waits out its timeout, as Redis does.
+
+### Bug Fixes
+- `appendfsync everysec` now fsyncs pending AOF data from a 1-second background
+  task. Previously fsync happened only on the next write after a second had
+  passed, so the final writes before a quiet period could stay unsynced.
 
 ### Maintenance
 - Dependencies updated to latest compatible releases; removed unused `thiserror`.

@@ -75,9 +75,9 @@ pub fn cmd_monitor(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR MONITOR is not allowed inside MULTI")
 }
 
-/// WAITAOF - stub returning [0, 0]
+/// WAITAOF - handled at connection level (blocks). Reached only inside MULTI.
 pub fn cmd_waitaof(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::array(vec![RespValue::integer(0), RespValue::integer(0)])
+    RespValue::error("ERR WAITAOF is not allowed inside MULTI")
 }
 
 /// SPUBLISH channel message - sharded pub/sub stub

@@ -253,7 +253,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 ### 5.4 Hybrid Persistence
 - [ ] `aof-use-rdb-preamble yes` — AOF base is RDB format (faster loads) — *not implemented*
 - [x] Startup loading priority: AOF preferred over RDB if AOF enabled
-- [ ] `WAITAOF numlocal numreplicas timeout` — *STUB: always returns [0,0]*
+- [x] `WAITAOF numlocal numreplicas timeout` — *local fsync acks; replica acks always 0 until replication exists*
 
 ---
 

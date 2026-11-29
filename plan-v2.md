@@ -30,7 +30,7 @@ Missing aliases and deprecated commands (trivial to add):
 - [x] `MONITOR` — stream all commands (connection-level, like pub/sub) — *admin commands skipped, secrets redacted; HTTP API and Lua-issued commands not fed*
 - [x] `SYNC` / `PSYNC` — internal replication commands (stub)
 - [x] `FAILOVER` — trigger manual failover (stub)
-- [ ] `WAITAOF` — wait for AOF fsync confirmation — *STUB: always returns [0,0]*
+- [x] `WAITAOF` — wait for AOF fsync confirmation — *local fsync acks; replica acks always 0 until replication exists*
 - [x] `EVAL_RO` / `EVALSHA_RO` — read-only script execution variants (stub)
 - [x] `SPUBLISH`, `SSUBSCRIBE`, `SUNSUBSCRIBE` — sharded pub/sub (stub)
 - [x] `COMMANDLOG` — command logging (Valkey 8+ replacement for SLOWLOG)
@@ -125,7 +125,7 @@ Replace non-blocking stubs with real blocking infrastructure:
 - [x] Save on graceful SHUTDOWN — *SHUTDOWN command only; no signal handler*
 - [ ] Multi-Part AOF (MP-AOF): base file + incremental files + manifest — *not implemented*
 - [ ] `aof-use-rdb-preamble yes` — hybrid AOF format — *not implemented*
-- [ ] `WAITAOF numlocal numreplicas timeout` — *STUB*
+- [x] `WAITAOF numlocal numreplicas timeout` — *local fsync acks; replica acks always 0 until replication exists*
 
 ### A8: Compact Memory Encodings
 
