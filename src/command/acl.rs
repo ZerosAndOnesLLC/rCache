@@ -35,9 +35,11 @@ fn category_commands(cat: &str) -> Vec<&'static str> {
             "xrange",
             "xread",
         ],
-        "@write" => vec!["set", "del", "hset", "lpush", "sadd", "zadd", "xadd"],
+        "@write" => vec![
+            "set", "del", "hset", "lpush", "sadd", "zadd", "xadd", "migrate",
+        ],
         "@admin" => vec!["acl", "config", "debug", "replicaof", "slaveof"],
-        "@dangerous" => vec!["flushdb", "flushall", "keys", "sort"],
+        "@dangerous" => vec!["flushdb", "flushall", "keys", "sort", "migrate"],
         "@slow" => vec!["sort", "keys", "smembers", "hgetall", "lrange"],
         "@fast" => vec!["get", "set", "sismember", "hget", "lpush", "rpush"],
         "@string" => vec![
@@ -621,6 +623,9 @@ pub fn command_keys<'a>(cmd: &str, args: &'a [Bytes]) -> Vec<&'a Bytes> {
         // Source and destination keys.
         "RENAME" | "RENAMENX" | "SMOVE" | "COPY" | "LMOVE" | "BLMOVE" | "RPOPLPUSH"
         | "BRPOPLPUSH" | "GEOSEARCHSTORE" | "ZRANGESTORE" => args.iter().skip(1).take(2).collect(),
+
+        // key|"" at args[3], or every argument after KEYS.
+        "MIGRATE" => crate::server::migrate::command_keys(args),
 
         // Default: the first argument is the key, if present.
         _ => args.get(1).into_iter().collect(),

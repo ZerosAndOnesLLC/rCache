@@ -369,6 +369,7 @@ impl CommandRegistry {
         self.register("DUMP", super::keys::cmd_dump, 2);
         self.register("RESTORE", super::keys::cmd_restore, -4);
         self.register("RESTORE-ASKING", super::keys::cmd_restore, -4);
+        self.register("MIGRATE", super::stubs::cmd_migrate_stub, -6);
         self.register("MONITOR", super::stubs::cmd_monitor, 1);
         self.register("WAITAOF", super::stubs::cmd_waitaof, 3);
         self.register("EVAL_RO", super::scripting::cmd_eval, -3);

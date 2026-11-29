@@ -64,6 +64,12 @@ pub fn cmd_quit_stub(_ctx: &mut CommandContext) -> RespValue {
 // Group 4: Other missing command stubs
 // ============================================================
 
+/// MIGRATE - handled at connection level (needs network I/O). Reached only
+/// when queued inside MULTI, where blocking network I/O is not supported.
+pub fn cmd_migrate_stub(_ctx: &mut CommandContext) -> RespValue {
+    RespValue::error("ERR MIGRATE is not supported inside MULTI")
+}
+
 /// MONITOR - stub that returns OK then does nothing
 pub fn cmd_monitor(_ctx: &mut CommandContext) -> RespValue {
     RespValue::ok()

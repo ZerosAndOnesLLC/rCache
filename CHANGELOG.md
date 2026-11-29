@@ -6,6 +6,9 @@
 - **DUMP / RESTORE / RESTORE-ASKING** — serialize and restore keys of every type.
   Supports `REPLACE`, `ABSTTL`, `IDLETIME`, `FREQ`. Payloads carry a version and
   CRC64 and are portable between rCache instances (not to/from Redis).
+- **MIGRATE** — transfer keys to another rCache instance. Supports `COPY`,
+  `REPLACE`, `AUTH`, `AUTH2`, `KEYS`, destination db and timeout. The store lock
+  is not held during network I/O; source keys modified mid-transfer are kept.
 
 ### Maintenance
 - Dependencies updated to latest compatible releases; removed unused `thiserror`.

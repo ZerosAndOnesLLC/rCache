@@ -512,6 +512,10 @@ impl Connection {
             return RespValue::simple_string("QUEUED");
         }
 
+        if cmd_name == "MIGRATE" {
+            return self.handle_migrate(&args).await;
+        }
+
         // Handle SELECT specially (modifies connection state)
         if cmd_name == "SELECT" {
             if args.len() != 2 {
@@ -722,6 +726,103 @@ impl Connection {
         }
 
         result
+    }
+
+    /// MIGRATE: dump under the store lock, transfer without holding it, then
+    /// delete transferred keys that were not modified in the meantime.
+    async fn handle_migrate(&mut self, args: &[Bytes]) -> RespValue {
+        use super::migrate::{self, DumpedKey};
+
+        let req = match migrate::parse(args) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+
+        let items: Vec<DumpedKey> = {
+            let mut store = self.state.store.lock().await;
+            let db = store.db_mut(self.db_index);
+            let mut items = Vec::with_capacity(req.keys.len());
+            for key in &req.keys {
+                let Some(value) = db.get(key) else { continue };
+                let payload = match crate::persistence::dump::serialize(value) {
+                    Ok(p) => Bytes::from(p),
+                    Err(e) => return RespValue::error(format!("ERR DUMP failed: {}", e)),
+                };
+                let ttl_ms = match db.ttl_ms(key) {
+                    Some(ms) if ms > 0 => ms as u64,
+                    _ => 0,
+                };
+                let version = compute_key_version(db, key);
+                items.push(DumpedKey {
+                    key: key.clone(),
+                    payload,
+                    ttl_ms,
+                    version,
+                });
+            }
+            items
+        };
+
+        if items.is_empty() {
+            return RespValue::simple_string("NOKEY");
+        }
+
+        let outcome = migrate::transfer(&req, &items).await;
+
+        if !req.copy {
+            let mut deleted = Vec::new();
+            {
+                let mut store = self.state.store.lock().await;
+                let db = store.db_mut(self.db_index);
+                for (item, ok) in items.iter().zip(&outcome.restored) {
+                    if *ok
+                        && compute_key_version(db, &item.key) == item.version
+                        && db.remove(&item.key).is_some()
+                    {
+                        deleted.push(item.key.clone());
+                    }
+                }
+            }
+            if !deleted.is_empty() {
+                self.propagate_deletes(&deleted).await;
+            }
+        }
+
+        match outcome.error {
+            Some(e) => RespValue::error(e),
+            None => RespValue::ok(),
+        }
+    }
+
+    /// Log locally deleted keys to the AOF and invalidate client-side caches.
+    async fn propagate_deletes(&self, keys: &[Bytes]) {
+        let mut del = Vec::with_capacity(keys.len() + 1);
+        del.push(Bytes::from_static(b"DEL"));
+        del.extend(keys.iter().cloned());
+        {
+            let mut aof = self.state.aof_writer.lock().await;
+            if let Some(writer) = aof.as_mut()
+                && let Err(e) = writer.append(&del)
+            {
+                tracing::error!("AOF write error: {}", e);
+            }
+        }
+        for key in keys {
+            let targets = {
+                let tracking = self.state.tracking.lock().await;
+                tracking.invalidation_targets(key, self.client_id)
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let invalidation = RespValue::Push(vec![
+                RespValue::bulk_string(Bytes::from("invalidate")),
+                RespValue::array(vec![RespValue::bulk_string(key.clone())]),
+            ]);
+            for sender in &targets {
+                let _ = sender.send(invalidation.clone());
+            }
+        }
     }
 
     /// Build the HELLO response, using Map for RESP3 and flat Array for RESP2.

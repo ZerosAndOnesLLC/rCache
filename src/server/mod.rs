@@ -1,4 +1,5 @@
 mod connection;
+pub(crate) mod migrate;
 
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};

@@ -405,7 +405,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 
 ### 10.4 Slot Migration
 - [ ] `CLUSTER SETSLOT slot MIGRATING node-id` / `IMPORTING node-id` / `NODE node-id` / `STABLE`
-- [ ] `MIGRATE host port key|"" dest-db timeout [COPY] [REPLACE] [AUTH pw] [KEYS key ...]`
+- [x] `MIGRATE host port key|"" dest-db timeout [COPY] [REPLACE] [AUTH pw] [KEYS key ...]` — *rCache→rCache only; not available inside MULTI*
 - [ ] Atomic key transfer during migration
 - [ ] `CLUSTER ADDSLOTS`, `CLUSTER DELSLOTS`, `CLUSTER ADDSLOTSRANGE`, `CLUSTER DELSLOTSRANGE`
 

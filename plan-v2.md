@@ -26,7 +26,7 @@ Missing aliases and deprecated commands (trivial to add):
 - [x] `ROLE` — return replication role info (master, list of replicas) — *static master reply until A10*
 - [x] `SHUTDOWN [NOSAVE|SAVE]` — graceful server shutdown
 - [x] `DUMP` / `RESTORE` / `RESTORE-ASKING` — serialize/deserialize keys — *rCache-native payload (not Redis-portable); IDLETIME accepted but not applied*
-- [ ] `MIGRATE` — transfer key to another server — *not registered*
+- [x] `MIGRATE` — transfer key to another server — *rCache→rCache only; not available inside MULTI*
 - [ ] `MONITOR` — stream all commands (connection-level, like pub/sub) — *registered; returns OK, streams nothing*
 - [x] `SYNC` / `PSYNC` — internal replication commands (stub)
 - [x] `FAILOVER` — trigger manual failover (stub)
@@ -177,7 +177,7 @@ Replace non-blocking stubs with real blocking infrastructure:
 - [ ] `-CROSSSLOTS` error for multi-key commands spanning slots — *not implemented*
 - [ ] `CLUSTER ADDSLOTS` / `DELSLOTS` / `ADDSLOTSRANGE` / `DELSLOTSRANGE` — *not implemented*
 - [ ] `CLUSTER SETSLOT slot MIGRATING|IMPORTING|NODE|STABLE` — *not implemented*
-- [ ] `MIGRATE` command for slot migration — *not implemented*
+- [x] `MIGRATE` command for slot migration — *command done; slot-migration flow still needs SETSLOT/ASK*
 - [ ] Raft-like leader election for automatic failover — *not implemented*
 - [ ] Epoch-based configuration versioning — *not implemented*
 - [ ] `CLUSTER FAILOVER [FORCE|TAKEOVER]` — *not implemented*
