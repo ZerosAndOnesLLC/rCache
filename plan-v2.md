@@ -25,7 +25,7 @@ Missing aliases and deprecated commands (trivial to add):
 - [x] `MOVE key db` — move key to another database
 - [x] `ROLE` — return replication role info (master, list of replicas) — *static master reply until A10*
 - [x] `SHUTDOWN [NOSAVE|SAVE]` — graceful server shutdown
-- [ ] `DUMP` / `RESTORE` / `RESTORE-ASKING` — serialize/deserialize keys — *registered but returns error*
+- [x] `DUMP` / `RESTORE` / `RESTORE-ASKING` — serialize/deserialize keys — *rCache-native payload (not Redis-portable); IDLETIME accepted but not applied*
 - [ ] `MIGRATE` — transfer key to another server — *not registered*
 - [ ] `MONITOR` — stream all commands (connection-level, like pub/sub) — *registered; returns OK, streams nothing*
 - [x] `SYNC` / `PSYNC` — internal replication commands (stub)

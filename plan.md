@@ -141,7 +141,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `TYPE key`
 - [x] `OBJECT ENCODING key`, `OBJECT REFCOUNT key`, `OBJECT IDLETIME key`, `OBJECT FREQ key`, `OBJECT HELP`
 - [x] `COPY source destination [DB destination-db] [REPLACE]`
-- [ ] `DUMP key`, `RESTORE key ttl serialized-value [REPLACE] [ABSTTL]` — *registered but returns error*
+- [x] `DUMP key`, `RESTORE key ttl serialized-value [REPLACE] [ABSTTL]` — *rCache-native payload (not Redis-portable); IDLETIME accepted but not applied*
 - [x] `TOUCH key [key ...]`
 - [x] `SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC|DESC] [ALPHA] [STORE dest]`
 - [x] `SORT_RO`

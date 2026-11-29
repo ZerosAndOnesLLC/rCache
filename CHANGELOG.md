@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- **DUMP / RESTORE / RESTORE-ASKING** — serialize and restore keys of every type.
+  Supports `REPLACE`, `ABSTTL`, `IDLETIME`, `FREQ`. Payloads carry a version and
+  CRC64 and are portable between rCache instances (not to/from Redis).
+
+### Maintenance
+- Dependencies updated to latest compatible releases; removed unused `thiserror`.
+- RDB value encoding factored into reusable `write_value` / `read_value` (no format change).
+
 ## 0.10.3 (2026-04-07)
 
 ### Bug Fixes

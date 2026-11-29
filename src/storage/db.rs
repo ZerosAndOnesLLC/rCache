@@ -515,6 +515,19 @@ impl Database {
         }
     }
 
+    /// Set the LFU counter for an existing key (RESTORE ... FREQ).
+    pub fn set_lfu(&mut self, key: &Bytes, counter: u8) {
+        if self.data.contains_key(key) {
+            self.lfu_map.insert(
+                key.clone(),
+                LfuCounter {
+                    counter,
+                    decr_time: current_minutes(),
+                },
+            );
+        }
+    }
+
     /// Get the LFU counter value for a key.
     pub fn lfu_of(&self, key: &Bytes) -> Option<u8> {
         self.lfu_map.get(key).map(|c| c.counter)
