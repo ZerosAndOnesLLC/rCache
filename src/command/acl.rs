@@ -199,8 +199,8 @@ fn cmd_acl_setuser(ctx: &mut CommandContext) -> RespValue {
         });
 
         // Parse rules
-        for i in 3..ctx.args.len() {
-            let rule = String::from_utf8_lossy(&ctx.args[i]).to_string();
+        for arg in ctx.args.iter().skip(3) {
+            let rule = String::from_utf8_lossy(arg).to_string();
             match rule.as_str() {
                 "on" => user.enabled = true,
                 "off" => user.enabled = false,
@@ -401,8 +401,8 @@ fn cmd_acl_deluser(ctx: &mut CommandContext) -> RespValue {
 
     let mut deleted = 0i64;
     if let Ok(mut users) = ACL_USERS.lock() {
-        for i in 2..ctx.args.len() {
-            let username = String::from_utf8_lossy(&ctx.args[i]).to_string();
+        for arg in ctx.args.iter().skip(2) {
+            let username = String::from_utf8_lossy(arg).to_string();
             if username == "default" {
                 return RespValue::error("ERR The 'default' user cannot be removed");
             }

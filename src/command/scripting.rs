@@ -137,8 +137,8 @@ pub fn cmd_function(ctx: &mut CommandContext) -> RespValue {
             // Check for REPLACE flag
             let mut replace = false;
             let mut code_idx = 2;
-            for i in 2..ctx.args.len() {
-                let arg = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
+            for (i, raw) in ctx.args.iter().enumerate().skip(2) {
+                let arg = String::from_utf8_lossy(raw).to_uppercase();
                 if arg == "REPLACE" {
                     replace = true;
                     code_idx = i + 1;

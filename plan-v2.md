@@ -6,216 +6,216 @@
 
 Commands that are handled in connection.rs but not registered (clients probing via COMMAND INFO will think they're missing):
 
-- [ ] Register `AUTH` (currently handled in connection layer only)
-- [ ] Register `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` (handled in connection layer)
-- [ ] Register `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB` (handled in connection layer)
-- [ ] Register `QUIT` (handled in connection layer)
+- [x] Register `AUTH` (currently handled in connection layer only)
+- [x] Register `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH` (handled in connection layer)
+- [x] Register `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB` (handled in connection layer)
+- [x] Register `QUIT` (handled in connection layer)
 
 Missing aliases and deprecated commands (trivial to add):
 
-- [ ] `HMSET` — alias for `HSET` (deprecated but widely used)
-- [ ] `RPOPLPUSH` — alias for `LMOVE src dst RIGHT LEFT` (deprecated)
-- [ ] `BRPOPLPUSH` — alias for `BLMOVE src dst RIGHT LEFT timeout` (deprecated)
-- [ ] `HSTRLEN` — return string length of hash field value
-- [ ] `GEORADIUS` / `GEORADIUSBYMEMBER` — deprecated, wrap `GEOSEARCH`
-- [ ] `GEORADIUS_RO` / `GEORADIUSBYMEMBER_RO` — read-only variants
-- [ ] `ZRANGEBYLEX`, `ZREVRANGEBYLEX` — deprecated, wrap `ZRANGE BYLEX`
-- [ ] `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE` — missing removal commands
-- [ ] `XSETID` — set stream last ID without adding entry
-- [ ] `MOVE key db` — move key to another database
-- [ ] `ROLE` — return replication role info (master, list of replicas)
-- [ ] `SHUTDOWN [NOSAVE|SAVE]` — graceful server shutdown
-- [ ] `DUMP` / `RESTORE` / `RESTORE-ASKING` — serialize/deserialize keys
-- [ ] `MIGRATE` — transfer key to another server
-- [ ] `MONITOR` — stream all commands (connection-level, like pub/sub)
-- [ ] `SYNC` / `PSYNC` — internal replication commands (stub)
-- [ ] `FAILOVER` — trigger manual failover (stub)
-- [ ] `WAITAOF` — wait for AOF fsync confirmation
-- [ ] `EVAL_RO` / `EVALSHA_RO` — read-only script execution variants (stub)
-- [ ] `SPUBLISH`, `SSUBSCRIBE`, `SUNSUBSCRIBE` — sharded pub/sub (stub)
-- [ ] `COMMANDLOG` — command logging (Valkey 8+ replacement for SLOWLOG)
-- [ ] `PFDEBUG`, `PFSELFTEST` — HyperLogLog internal debug commands (stub)
+- [x] `HMSET` — alias for `HSET` (deprecated but widely used)
+- [x] `RPOPLPUSH` — alias for `LMOVE src dst RIGHT LEFT` (deprecated)
+- [x] `BRPOPLPUSH` — alias for `BLMOVE src dst RIGHT LEFT timeout` (deprecated)
+- [x] `HSTRLEN` — return string length of hash field value
+- [x] `GEORADIUS` / `GEORADIUSBYMEMBER` — deprecated, wrap `GEOSEARCH`
+- [x] `GEORADIUS_RO` / `GEORADIUSBYMEMBER_RO` — read-only variants
+- [x] `ZRANGEBYLEX`, `ZREVRANGEBYLEX` — deprecated, wrap `ZRANGE BYLEX`
+- [x] `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE` — missing removal commands
+- [x] `XSETID` — set stream last ID without adding entry
+- [x] `MOVE key db` — move key to another database
+- [x] `ROLE` — return replication role info (master, list of replicas) — *static master reply until A10*
+- [x] `SHUTDOWN [NOSAVE|SAVE]` — graceful server shutdown
+- [ ] `DUMP` / `RESTORE` / `RESTORE-ASKING` — serialize/deserialize keys — *registered but returns error*
+- [ ] `MIGRATE` — transfer key to another server — *not registered*
+- [ ] `MONITOR` — stream all commands (connection-level, like pub/sub) — *registered; returns OK, streams nothing*
+- [x] `SYNC` / `PSYNC` — internal replication commands (stub)
+- [x] `FAILOVER` — trigger manual failover (stub)
+- [ ] `WAITAOF` — wait for AOF fsync confirmation — *STUB: always returns [0,0]*
+- [x] `EVAL_RO` / `EVALSHA_RO` — read-only script execution variants (stub)
+- [x] `SPUBLISH`, `SSUBSCRIBE`, `SUNSUBSCRIBE` — sharded pub/sub (stub)
+- [x] `COMMANDLOG` — command logging (Valkey 8+ replacement for SLOWLOG)
+- [x] `PFDEBUG`, `PFSELFTEST` — HyperLogLog internal debug commands (stub)
 
 ### A2: RESP3 Protocol
 
-- [ ] Add RESP3 types to `RespValue`: Null, Double, Boolean, BlobError, VerbatimString, BigNumber, Map, Set, Push, Attribute
-- [ ] RESP3 serializer alongside RESP2
-- [ ] Per-connection protocol version tracking (`resp_version: u8`)
-- [ ] `HELLO 3` upgrades connection to RESP3
-- [ ] RESP3-aware response formatting (maps instead of flat arrays for HGETALL, etc.)
-- [ ] Push messages (`>` type) for pub/sub in RESP3 mode
+- [x] Add RESP3 types to `RespValue`: Null, Double, Boolean, BlobError, VerbatimString, BigNumber, Map, Set, Push, Attribute — *Attribute type not implemented*
+- [x] RESP3 serializer alongside RESP2
+- [x] Per-connection protocol version tracking (`resp_version: u8`)
+- [x] `HELLO 3` upgrades connection to RESP3
+- [ ] RESP3-aware response formatting (maps instead of flat arrays for HGETALL, etc.) — *convert_to_resp3 only maps Null; HGETALL etc. still flat arrays*
+- [x] Push messages (`>` type) for pub/sub in RESP3 mode
 
 ### A3: Blocking Operations (Full Implementation)
 
 Replace non-blocking stubs with real blocking infrastructure:
 
-- [ ] Blocking waitlist in SharedState: `HashMap<(db_index, key), Vec<BlockedClient>>`
-- [ ] `BlockedClient` struct: client_id, oneshot sender, timeout, operation type
-- [ ] On LPUSH/RPUSH: check waitlist, wake first blocked client with the pushed value
-- [ ] On ZADD: check waitlist for BZPOPMIN/BZPOPMAX
-- [ ] On XADD: check waitlist for XREAD BLOCK/XREADGROUP BLOCK
-- [ ] Timeout handling: tokio::time::timeout wrapping the blocked wait
-- [ ] `BLPOP key [key ...] timeout` — full blocking implementation
-- [ ] `BRPOP key [key ...] timeout`
-- [ ] `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout`
-- [ ] `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]`
-- [ ] `BZPOPMIN key [key ...] timeout`
-- [ ] `BZPOPMAX key [key ...] timeout`
-- [ ] `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]`
-- [ ] `XREAD ... BLOCK ms ...` — full blocking
-- [ ] `XREADGROUP ... BLOCK ms ...` — full blocking
-- [ ] `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]`
+- [ ] Blocking waitlist in SharedState: `HashMap<(db_index, key), Vec<BlockedClient>>` — *not implemented (current commands are non-blocking)*
+- [ ] `BlockedClient` struct: client_id, oneshot sender, timeout, operation type — *not implemented (current commands are non-blocking)*
+- [ ] On LPUSH/RPUSH: check waitlist, wake first blocked client with the pushed value — *not implemented (current commands are non-blocking)*
+- [ ] On ZADD: check waitlist for BZPOPMIN/BZPOPMAX — *not implemented (current commands are non-blocking)*
+- [ ] On XADD: check waitlist for XREAD BLOCK/XREADGROUP BLOCK — *not implemented (current commands are non-blocking)*
+- [ ] Timeout handling: tokio::time::timeout wrapping the blocked wait — *not implemented (current commands are non-blocking)*
+- [ ] `BLPOP key [key ...] timeout` — full blocking implementation — *STUB: returns immediately, timeout ignored*
+- [ ] `BRPOP key [key ...] timeout` — *not implemented (current commands are non-blocking)*
+- [ ] `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout` — *not implemented (current commands are non-blocking)*
+- [ ] `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]` — *not implemented (current commands are non-blocking)*
+- [ ] `BZPOPMIN key [key ...] timeout` — *not implemented (current commands are non-blocking)*
+- [ ] `BZPOPMAX key [key ...] timeout` — *not implemented (current commands are non-blocking)*
+- [ ] `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]` — *not implemented (current commands are non-blocking)*
+- [ ] `XREAD ... BLOCK ms ...` — full blocking — *BLOCK arg parsed and ignored*
+- [ ] `XREADGROUP ... BLOCK ms ...` — full blocking — *BLOCK arg parsed and ignored*
+- [ ] `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]` — *not implemented*
 
 ### A4: Lua Scripting
 
-- [ ] Add `mlua` dependency (Lua 5.4 runtime)
-- [ ] Sandbox creation: limited Lua environment (no os, io, file access)
-- [ ] `redis.call(cmd, ...)` — execute Redis command from Lua, propagate errors
-- [ ] `redis.pcall(cmd, ...)` — protected call, return error as table
-- [ ] `redis.log(level, message)` — server logging from scripts
-- [ ] `redis.error_reply(msg)` / `redis.status_reply(msg)` — response helpers
-- [ ] KEYS/ARGV binding: pass declared keys and arguments to script
-- [ ] `EVAL script numkeys key [key ...] arg [arg ...]` — full execution
-- [ ] `EVALSHA sha1 numkeys ...` — execute cached script by SHA1
-- [ ] `EVAL_RO` / `EVALSHA_RO` — read-only variants
-- [ ] SHA1-based script cache (`HashMap<String, String>`)
-- [ ] `SCRIPT LOAD script` — cache and return SHA1
-- [ ] `SCRIPT EXISTS sha1 [sha1 ...]` — check cache
-- [ ] `SCRIPT FLUSH [ASYNC|SYNC]` — clear cache
-- [ ] `SCRIPT KILL` — interrupt running read-only script
-- [ ] `lua-time-limit` config (default 5000ms)
-- [ ] Atomic execution: script holds command lock for duration
-- [ ] Type conversion: Lua -> RESP and RESP -> Lua
+- [x] Add `mlua` dependency (Lua 5.4 runtime)
+- [x] Sandbox creation: limited Lua environment (no os, io, file access)
+- [x] `redis.call(cmd, ...)` — execute Redis command from Lua, propagate errors
+- [x] `redis.pcall(cmd, ...)` — protected call, return error as table
+- [x] `redis.log(level, message)` — server logging from scripts
+- [x] `redis.error_reply(msg)` / `redis.status_reply(msg)` — response helpers
+- [x] KEYS/ARGV binding: pass declared keys and arguments to script
+- [x] `EVAL script numkeys key [key ...] arg [arg ...]` — full execution
+- [x] `EVALSHA sha1 numkeys ...` — execute cached script by SHA1
+- [x] `EVAL_RO` / `EVALSHA_RO` — read-only variants — *aliases; read-only not enforced*
+- [x] SHA1-based script cache (`HashMap<String, String>`)
+- [x] `SCRIPT LOAD script` — cache and return SHA1
+- [x] `SCRIPT EXISTS sha1 [sha1 ...]` — check cache
+- [x] `SCRIPT FLUSH [ASYNC|SYNC]` — clear cache
+- [ ] `SCRIPT KILL` — interrupt running read-only script — *no-op OK*
+- [ ] `lua-time-limit` config (default 5000ms) — *not implemented*
+- [x] Atomic execution: script holds command lock for duration
+- [x] Type conversion: Lua -> RESP and RESP -> Lua
 
 ### A5: Redis Functions
 
-- [ ] Function library storage: `HashMap<String, FunctionLibrary>`
-- [ ] `FUNCTION LOAD [REPLACE] library-code` — parse and register Lua functions
-- [ ] `FCALL function numkeys key [key ...] arg [arg ...]` — call named function
-- [ ] `FCALL_RO` — read-only variant
-- [ ] `FUNCTION LIST [LIBRARYNAME pattern] [WITHCODE]`
-- [ ] `FUNCTION DELETE library-name`
-- [ ] `FUNCTION DUMP` / `FUNCTION RESTORE` — serialize/deserialize
-- [ ] `FUNCTION STATS` — execution statistics
-- [ ] `FUNCTION FLUSH [ASYNC|SYNC]`
-- [ ] Persist functions in RDB and AOF
+- [x] Function library storage: `HashMap<String, FunctionLibrary>`
+- [x] `FUNCTION LOAD [REPLACE] library-code` — parse and register Lua functions
+- [x] `FCALL function numkeys key [key ...] arg [arg ...]` — call named function
+- [x] `FCALL_RO` — read-only variant
+- [x] `FUNCTION LIST [LIBRARYNAME pattern] [WITHCODE]`
+- [x] `FUNCTION DELETE library-name`
+- [ ] `FUNCTION DUMP` / `FUNCTION RESTORE` — serialize/deserialize — *DUMP returns empty, RESTORE errors*
+- [ ] `FUNCTION STATS` — execution statistics — *returns static reply*
+- [x] `FUNCTION FLUSH [ASYNC|SYNC]`
+- [ ] Persist functions in RDB and AOF — *not implemented*
 
 ### A6: Full ACL System
 
-- [ ] User registry: `HashMap<String, AclUser>`
-- [ ] `AclUser` struct: enabled, passwords (hashed), allowed_commands (bitmask), allowed_categories, key_patterns, channel_patterns
-- [ ] Command category bitmasks (@read, @write, @admin, @dangerous, @slow, @fast, etc.)
-- [ ] ACL check on every command dispatch (before execution)
-- [ ] Key pattern matching: `~pattern`, `%R~pattern` (read-only), `%W~pattern` (write-only)
-- [ ] Channel pattern matching: `&pattern`
-- [ ] `ACL SETUSER username [rules ...]` — full rule parsing
-- [ ] `ACL GETUSER username` — return user details
-- [ ] `ACL DELUSER username [username ...]`
-- [ ] `ACL GENPASS [bits]` — generate random password
-- [ ] `ACL DRYRUN username command [args ...]` — test permission without executing
-- [ ] `ACL SAVE` / `ACL LOAD` — persist to/from file
-- [ ] `AUTH username password` — full multi-user auth
+- [x] User registry: `HashMap<String, AclUser>`
+- [x] `AclUser` struct: enabled, passwords (hashed), allowed_commands (bitmask), allowed_categories, key_patterns, channel_patterns — *SHA-256 hashed passwords*
+- [x] Command category bitmasks (@read, @write, @admin, @dangerous, @slow, @fast, etc.)
+- [x] ACL check on every command dispatch (before execution)
+- [ ] Key pattern matching: `~pattern`, `%R~pattern` (read-only), `%W~pattern` (write-only) — *`~pattern` done; `%R~`/`%W~` missing*
+- [x] Channel pattern matching: `&pattern`
+- [x] `ACL SETUSER username [rules ...]` — full rule parsing
+- [x] `ACL GETUSER username` — return user details
+- [x] `ACL DELUSER username [username ...]`
+- [x] `ACL GENPASS [bits]` — generate random password
+- [ ] `ACL DRYRUN username command [args ...]` — test permission without executing — *not implemented*
+- [ ] `ACL SAVE` / `ACL LOAD` — persist to/from file — *not implemented*
+- [x] `AUTH username password` — full multi-user auth
 
 ### A7: Persistence Hardening
 
-- [ ] Standard RDB format compatibility (match Redis/Valkey wire format)
-- [ ] CRC64 checksum generation and verification
-- [ ] Background BGSAVE via `libc::fork()` (true copy-on-write)
-- [ ] `save` config directive: periodic auto-save based on changes + time
-- [ ] Save on graceful SHUTDOWN
-- [ ] Multi-Part AOF (MP-AOF): base file + incremental files + manifest
-- [ ] `aof-use-rdb-preamble yes` — hybrid AOF format
-- [ ] `WAITAOF numlocal numreplicas timeout`
+- [ ] Standard RDB format compatibility (match Redis/Valkey wire format) — *uses REDIS0011 header but custom body encoding*
+- [x] CRC64 checksum generation and verification
+- [ ] Background BGSAVE via `libc::fork()` (true copy-on-write) — *not implemented; fork requires unsafe (needs approval)*
+- [ ] `save` config directive: periodic auto-save based on changes + time — *not implemented*
+- [x] Save on graceful SHUTDOWN — *SHUTDOWN command only; no signal handler*
+- [ ] Multi-Part AOF (MP-AOF): base file + incremental files + manifest — *not implemented*
+- [ ] `aof-use-rdb-preamble yes` — hybrid AOF format — *not implemented*
+- [ ] `WAITAOF numlocal numreplicas timeout` — *STUB*
 
 ### A8: Compact Memory Encodings
 
-- [ ] `listpack` encoding for small lists, sets, hashes, sorted sets (< 128 entries, < 64 bytes each)
-- [ ] `quicklist` encoding for large lists (linked list of listpacks)
-- [ ] `intset` encoding for small integer-only sets
-- [ ] Automatic encoding promotion when thresholds are exceeded
-- [ ] `list-max-listpack-size`, `set-max-listpack-entries`, `hash-max-listpack-entries`, `zset-max-listpack-entries` configs
+- [ ] `listpack` encoding for small lists, sets, hashes, sorted sets (< 128 entries, < 64 bytes each) — *not implemented (encodings reported only)*
+- [ ] `quicklist` encoding for large lists (linked list of listpacks) — *not implemented (encodings reported only)*
+- [ ] `intset` encoding for small integer-only sets — *not implemented (encodings reported only)*
+- [ ] Automatic encoding promotion when thresholds are exceeded — *not implemented (encodings reported only)*
+- [ ] `list-max-listpack-size`, `set-max-listpack-entries`, `hash-max-listpack-entries`, `zset-max-listpack-entries` configs — *not implemented (encodings reported only)*
 
 ### A9: LFU Eviction
 
-- [ ] LFU counter: 8-bit logarithmic counter + 16-bit decay timestamp
-- [ ] Probabilistic increment: `1 / (counter * lfu-log-factor + 1)`
-- [ ] Time-based decay: decrement based on `lfu-decay-time` minutes
-- [ ] `allkeys-lfu` policy
-- [ ] `volatile-lfu` policy
-- [ ] `OBJECT FREQ key` — return LFU frequency counter
-- [ ] Eviction pool: maintain 16 best eviction candidates across sampling rounds
+- [x] LFU counter: 8-bit logarithmic counter + 16-bit decay timestamp
+- [x] Probabilistic increment: `1 / (counter * lfu-log-factor + 1)`
+- [x] Time-based decay: decrement based on `lfu-decay-time` minutes
+- [x] `allkeys-lfu` policy
+- [x] `volatile-lfu` policy
+- [x] `OBJECT FREQ key` — return LFU frequency counter
+- [x] Eviction pool: maintain 16 best eviction candidates across sampling rounds
 
 ### A10: Replication
 
-- [ ] Replication state machine per replica: handshake -> full sync -> streaming
-- [ ] Replication backlog: circular buffer of serialized write commands
-- [ ] Replication ID (40-char random hex) + offset tracking
-- [ ] Second replication ID for failover continuity
-- [ ] Full sync: generate RDB, stream to replica, send buffered writes
-- [ ] Partial resync: `PSYNC repl-id offset` — resume from backlog
-- [ ] Command propagation: every write appended to backlog + sent to replicas
-- [ ] `REPLICAOF host port` — initiate replication as replica
-- [ ] `REPLICAOF NO ONE` — promote to master
-- [ ] `WAIT numreplicas timeout` — block until N replicas ack
-- [ ] `replica-read-only yes` enforcement
-- [ ] `replica-serve-stale-data` configuration
-- [ ] `min-replicas-to-write`, `min-replicas-max-lag`
-- [ ] Replica-side expiry: wait for master DEL, don't independently expire
-- [ ] `ROLE` command with proper replication info
+- [ ] Replication state machine per replica: handshake -> full sync -> streaming — *not implemented*
+- [ ] Replication backlog: circular buffer of serialized write commands — *not implemented*
+- [ ] Replication ID (40-char random hex) + offset tracking — *not implemented*
+- [ ] Second replication ID for failover continuity — *not implemented*
+- [ ] Full sync: generate RDB, stream to replica, send buffered writes — *not implemented*
+- [ ] Partial resync: `PSYNC repl-id offset` — resume from backlog — *not implemented*
+- [ ] Command propagation: every write appended to backlog + sent to replicas — *not implemented*
+- [ ] `REPLICAOF host port` — initiate replication as replica — *not implemented*
+- [ ] `REPLICAOF NO ONE` — promote to master — *not implemented*
+- [ ] `WAIT numreplicas timeout` — block until N replicas ack — *STUB: always returns 0*
+- [ ] `replica-read-only yes` enforcement — *not implemented*
+- [ ] `replica-serve-stale-data` configuration — *not implemented*
+- [ ] `min-replicas-to-write`, `min-replicas-max-lag` — *not implemented*
+- [ ] Replica-side expiry: wait for master DEL, don't independently expire — *not implemented*
+- [ ] `ROLE` command with proper replication info — *not implemented*
 
 ### A11: Cluster Mode
 
-- [ ] Cluster config: `cluster-enabled yes`
-- [ ] Hash slot ownership table: `[Option<NodeId>; 16384]`
-- [ ] Cluster bus: separate TCP port (port + 10000) for node-to-node gossip
-- [ ] Binary gossip protocol: PING/PONG with node state, slot bitmap, flags
-- [ ] `CLUSTER MEET ip port` — node discovery
-- [ ] Failure detection: PFAIL (suspected) -> FAIL (confirmed by majority)
-- [ ] `-MOVED slot host:port` redirections
-- [ ] `-ASK slot host:port` for in-progress migrations
-- [ ] `ASKING` + single-command passthrough
-- [ ] `-CROSSSLOTS` error for multi-key commands spanning slots
-- [ ] `CLUSTER ADDSLOTS` / `DELSLOTS` / `ADDSLOTSRANGE` / `DELSLOTSRANGE`
-- [ ] `CLUSTER SETSLOT slot MIGRATING|IMPORTING|NODE|STABLE`
-- [ ] `MIGRATE` command for slot migration
-- [ ] Raft-like leader election for automatic failover
-- [ ] Epoch-based configuration versioning
-- [ ] `CLUSTER FAILOVER [FORCE|TAKEOVER]`
-- [ ] `CLUSTER REPLICATE node-id`
-- [ ] Sharded pub/sub: `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`
-- [ ] `READONLY` / `READWRITE` — read from replicas in cluster
+- [ ] Cluster config: `cluster-enabled yes` — *not implemented*
+- [ ] Hash slot ownership table: `[Option<NodeId>; 16384]` — *not implemented*
+- [ ] Cluster bus: separate TCP port (port + 10000) for node-to-node gossip — *not implemented*
+- [ ] Binary gossip protocol: PING/PONG with node state, slot bitmap, flags — *not implemented*
+- [ ] `CLUSTER MEET ip port` — node discovery — *not implemented*
+- [ ] Failure detection: PFAIL (suspected) -> FAIL (confirmed by majority) — *not implemented*
+- [ ] `-MOVED slot host:port` redirections — *not implemented*
+- [ ] `-ASK slot host:port` for in-progress migrations — *not implemented*
+- [ ] `ASKING` + single-command passthrough — *registered as no-op OK*
+- [ ] `-CROSSSLOTS` error for multi-key commands spanning slots — *not implemented*
+- [ ] `CLUSTER ADDSLOTS` / `DELSLOTS` / `ADDSLOTSRANGE` / `DELSLOTSRANGE` — *not implemented*
+- [ ] `CLUSTER SETSLOT slot MIGRATING|IMPORTING|NODE|STABLE` — *not implemented*
+- [ ] `MIGRATE` command for slot migration — *not implemented*
+- [ ] Raft-like leader election for automatic failover — *not implemented*
+- [ ] Epoch-based configuration versioning — *not implemented*
+- [ ] `CLUSTER FAILOVER [FORCE|TAKEOVER]` — *not implemented*
+- [ ] `CLUSTER REPLICATE node-id` — *not implemented*
+- [ ] Sharded pub/sub: `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH` — *registered as stubs only*
+- [ ] `READONLY` / `READWRITE` — read from replicas in cluster — *registered as no-op OK*
 
 ### A12: Keyspace Notifications
 
-- [ ] `notify-keyspace-events` config (K, E, g, $, l, s, h, z, x, e, t, m flags)
-- [ ] Publish on `__keyevent@<db>__:<event>` channels on key mutation
-- [ ] Publish on `__keyspace@<db>__:<key>` channels on key mutation
-- [ ] Integrate with pub/sub system
-- [ ] Notification on: SET, DEL, EXPIRE, RENAME, eviction, expiration
+- [x] `notify-keyspace-events` config (K, E, g, $, l, s, h, z, x, e, t, m flags) — *config parsed*
+- [ ] Publish on `__keyevent@<db>__:<event>` channels on key mutation — *notify() exists in src/notification.rs but has no call sites*
+- [ ] Publish on `__keyspace@<db>__:<key>` channels on key mutation — *notify() has no call sites*
+- [ ] Integrate with pub/sub system — *not wired into command execution*
+- [ ] Notification on: SET, DEL, EXPIRE, RENAME, eviction, expiration — *not wired*
 
 ### A13: Client-Side Caching
 
-- [ ] Track which keys each client has read (per-client key set)
-- [ ] On key mutation: send invalidation message to tracking clients
-- [ ] `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]`
-- [ ] Broadcasting mode: subscribe to key prefixes, invalidate on any match
-- [ ] OPTIN/OPTOUT modes: per-command tracking control
-- [ ] `CLIENT CACHING YES|NO`
-- [ ] RESP3 push invalidation messages
+- [x] Track which keys each client has read (per-client key set)
+- [x] On key mutation: send invalidation message to tracking clients
+- [ ] `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]` — *only ON|OFF; options ignored*
+- [ ] Broadcasting mode: subscribe to key prefixes, invalidate on any match — *not implemented*
+- [ ] OPTIN/OPTOUT modes: per-command tracking control — *not implemented*
+- [ ] `CLIENT CACHING YES|NO` — *no-op OK*
+- [x] RESP3 push invalidation messages
 
 ### A14: Module / Plugin System
 
-- [ ] `RCacheModule` trait for Rust-based plugins
-- [ ] Dynamic library loading via `libloading` crate
-- [ ] Command registration from modules
-- [ ] Custom data type registration with RDB save/load, AOF rewrite, memory reporting
-- [ ] Timer API: schedule callbacks at intervals
-- [ ] Event hooks: key mutations, client connect/disconnect, server lifecycle
-- [ ] Thread-safe context for background operations
-- [ ] `MODULE LOAD path [arg ...]`
-- [ ] `MODULE UNLOAD name`
-- [ ] `MODULE LIST`
-- [ ] `MODULE LOADEX path [CONFIG name value ...] [ARGS arg ...]`
+- [ ] `RCacheModule` trait for Rust-based plugins — *not implemented*
+- [ ] Dynamic library loading via `libloading` crate — *not implemented*
+- [ ] Command registration from modules — *not implemented*
+- [ ] Custom data type registration with RDB save/load, AOF rewrite, memory reporting — *not implemented*
+- [ ] Timer API: schedule callbacks at intervals — *not implemented*
+- [ ] Event hooks: key mutations, client connect/disconnect, server lifecycle — *not implemented*
+- [ ] Thread-safe context for background operations — *not implemented*
+- [ ] `MODULE LOAD path [arg ...]` — *not implemented*
+- [ ] `MODULE UNLOAD name` — *not implemented*
+- [ ] `MODULE LIST` — *not implemented*
+- [ ] `MODULE LOADEX path [CONFIG name value ...] [ARGS arg ...]` — *not implemented*
 
 ---
 
@@ -225,142 +225,142 @@ Replace non-blocking stubs with real blocking infrastructure:
 
 Built-in JSON support (equivalent to RedisJSON module, but native):
 
-- [ ] `JSON.SET key path value` — set JSON value at path
-- [ ] `JSON.GET key [path ...]` — get JSON value(s)
-- [ ] `JSON.DEL key [path]` — delete JSON value at path
-- [ ] `JSON.NUMINCRBY key path value` — increment number
-- [ ] `JSON.STRAPPEND key path value` — append to string
-- [ ] `JSON.ARRAPPEND key path value [value ...]` — append to array
-- [ ] `JSON.ARRLEN key [path]` — array length
-- [ ] `JSON.ARRPOP key [path [index]]` — pop from array
-- [ ] `JSON.TYPE key [path]` — return JSON type
-- [ ] `JSON.OBJKEYS key [path]` — object keys
-- [ ] `JSON.OBJLEN key [path]` — object key count
-- [ ] JSONPath query support
-- [ ] Stored as `RedisObject::Json(serde_json::Value)`
-- [ ] Indexes on JSON fields for fast lookups
+- [x] `JSON.SET key path value` — set JSON value at path
+- [x] `JSON.GET key [path ...]` — get JSON value(s)
+- [x] `JSON.DEL key [path]` — delete JSON value at path
+- [x] `JSON.NUMINCRBY key path value` — increment number
+- [x] `JSON.STRAPPEND key path value` — append to string
+- [x] `JSON.ARRAPPEND key path value [value ...]` — append to array
+- [x] `JSON.ARRLEN key [path]` — array length
+- [x] `JSON.ARRPOP key [path [index]]` — pop from array
+- [x] `JSON.TYPE key [path]` — return JSON type
+- [x] `JSON.OBJKEYS key [path]` — object keys
+- [x] `JSON.OBJLEN key [path]` — object key count
+- [ ] JSONPath query support — *simple paths only ($.a.b, [N]); no wildcards/filters/recursive descent*
+- [x] Stored as `RedisObject::Json(serde_json::Value)`
+- [ ] Indexes on JSON fields for fast lookups — *not implemented*
 
 ### B2: Probabilistic Data Structures
 
 Built-in (equivalent to RedisBloom module):
 
-- [ ] `BF.ADD key item` / `BF.EXISTS key item` — Bloom filter
-- [ ] `BF.MADD` / `BF.MEXISTS` — multi-item variants
-- [ ] `BF.RESERVE key error_rate capacity` — create with parameters
-- [ ] `BF.INFO key` — filter stats
-- [ ] `CF.ADD` / `CF.EXISTS` / `CF.DEL` — Cuckoo filter (supports deletion)
-- [ ] `CF.RESERVE`, `CF.INFO`
-- [ ] `CMS.INCRBY key item increment` — Count-Min Sketch
-- [ ] `CMS.QUERY key item [item ...]` — query frequency
-- [ ] `CMS.MERGE destkey numkeys src [src ...]`
-- [ ] `TOPK.ADD key item [item ...]` — Top-K tracking
-- [ ] `TOPK.QUERY key item [item ...]` — check if in top-k
-- [ ] `TOPK.LIST key [WITHCOUNT]` — list top-k items
-- [ ] `TOPK.RESERVE key topk [width depth decay]`
+- [x] `BF.ADD key item` / `BF.EXISTS key item` — Bloom filter
+- [x] `BF.MADD` / `BF.MEXISTS` — multi-item variants
+- [x] `BF.RESERVE key error_rate capacity` — create with parameters
+- [x] `BF.INFO key` — filter stats
+- [ ] `CF.ADD` / `CF.EXISTS` / `CF.DEL` — Cuckoo filter (supports deletion) — *not implemented*
+- [ ] `CF.RESERVE`, `CF.INFO` — *not implemented*
+- [x] `CMS.INCRBY key item increment` — Count-Min Sketch
+- [x] `CMS.QUERY key item [item ...]` — query frequency
+- [x] `CMS.MERGE destkey numkeys src [src ...]`
+- [x] `TOPK.ADD key item [item ...]` — Top-K tracking
+- [x] `TOPK.QUERY key item [item ...]` — check if in top-k
+- [x] `TOPK.LIST key [WITHCOUNT]` — list top-k items
+- [x] `TOPK.RESERVE key topk [width depth decay]`
 
 ### B3: Time Series Data Type
 
 Built-in (equivalent to RedisTimeSeries module):
 
-- [ ] `TS.CREATE key [RETENTION ms] [LABELS label value ...]`
-- [ ] `TS.ADD key timestamp value [LABELS ...]`
-- [ ] `TS.MADD key timestamp value [key timestamp value ...]`
-- [ ] `TS.GET key` — latest sample
-- [ ] `TS.RANGE key fromTimestamp toTimestamp [COUNT count] [AGGREGATION type timeBucket]`
-- [ ] `TS.REVRANGE` — reverse range
-- [ ] `TS.MRANGE` / `TS.MREVRANGE` — multi-key with label filters
-- [ ] Aggregation types: avg, sum, min, max, count, first, last, std.p, std.s, var.p, var.s
-- [ ] Automatic downsampling rules: `TS.CREATERULE src dst AGGREGATION type timeBucket`
-- [ ] Retention policy: auto-delete samples older than threshold
-- [ ] Label-based indexing for `TS.MRANGE` queries
+- [ ] `TS.CREATE key [RETENTION ms] [LABELS label value ...]` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `TS.ADD key timestamp value [LABELS ...]` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `TS.MADD key timestamp value [key timestamp value ...]` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `TS.GET key` — latest sample — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `TS.RANGE key fromTimestamp toTimestamp [COUNT count] [AGGREGATION type timeBucket]` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `TS.REVRANGE` — reverse range — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `TS.MRANGE` / `TS.MREVRANGE` — multi-key with label filters — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Aggregation types: avg, sum, min, max, count, first, last, std.p, std.s, var.p, var.s — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Automatic downsampling rules: `TS.CREATERULE src dst AGGREGATION type timeBucket` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Retention policy: auto-delete samples older than threshold — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Label-based indexing for `TS.MRANGE` queries — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
 
 ### B4: Vector Similarity Search
 
 For AI/ML embedding workloads:
 
-- [ ] `VEC.CREATE key DIM dimensions DISTANCE_METRIC [COSINE|L2|IP] [CAPACITY initial_cap]`
-- [ ] `VEC.ADD key id vector [PAYLOAD json]` — add vector with optional metadata
-- [ ] `VEC.DEL key id` — remove vector
-- [ ] `VEC.SEARCH key vector K [FILTER expression]` — K-nearest neighbors
-- [ ] `VEC.INFO key` — index statistics
-- [ ] HNSW index for approximate nearest neighbor
-- [ ] Flat (brute-force) index for exact search
-- [ ] Filter expressions on payload fields
-- [ ] Stored as `RedisObject::VectorIndex(VectorData)`
-- [ ] Batch insertion: `VEC.MADD`
+- [ ] `VEC.CREATE key DIM dimensions DISTANCE_METRIC [COSINE|L2|IP] [CAPACITY initial_cap]` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `VEC.ADD key id vector [PAYLOAD json]` — add vector with optional metadata — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `VEC.DEL key id` — remove vector — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `VEC.SEARCH key vector K [FILTER expression]` — K-nearest neighbors — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] `VEC.INFO key` — index statistics — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] HNSW index for approximate nearest neighbor — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Flat (brute-force) index for exact search — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Filter expressions on payload fields — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Stored as `RedisObject::VectorIndex(VectorData)` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
+- [ ] Batch insertion: `VEC.MADD` — *not implemented (CHANGELOG 0.10.0 claims it; no code exists)*
 
 ### B5: Built-in HTTP/REST API
 
 Serve an HTTP API alongside RESP protocol:
 
-- [ ] `--http-port 8080` config option
-- [ ] `GET /api/v1/{key}` — get key value
-- [ ] `PUT /api/v1/{key}` — set key value (body = value)
-- [ ] `DELETE /api/v1/{key}` — delete key
-- [ ] `POST /api/v1/command` — execute arbitrary command (JSON body)
-- [ ] `GET /api/v1/health` — health check
-- [ ] `GET /api/v1/info` — server info
-- [ ] `GET /metrics` — Prometheus-compatible metrics endpoint
-- [ ] JSON request/response format
-- [ ] Optional auth via Bearer token (maps to requirepass)
-- [ ] CORS support
+- [x] `--http-port 8080` config option
+- [x] `GET /api/v1/{key}` — get key value
+- [x] `PUT /api/v1/{key}` — set key value (body = value)
+- [x] `DELETE /api/v1/{key}` — delete key
+- [x] `POST /api/v1/command` — execute arbitrary command (JSON body)
+- [x] `GET /api/v1/health` — health check — *served at /health*
+- [x] `GET /api/v1/info` — server info
+- [x] `GET /metrics` — Prometheus-compatible metrics endpoint
+- [x] JSON request/response format
+- [x] Optional auth via Bearer token (maps to requirepass)
+- [ ] CORS support — *not implemented*
 
 ### B6: Built-in TLS
 
 Native TLS support without external proxy:
 
-- [ ] `--tls-port 6380` config
-- [ ] `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file`
-- [ ] `rustls` based (no OpenSSL dependency)
-- [ ] Support TLS on both RESP and HTTP ports
-- [ ] `--tls-auth-clients yes|no|optional` — mutual TLS
+- [x] `--tls-port 6380` config
+- [ ] `--tls-cert-file`, `--tls-key-file`, `--tls-ca-cert-file` — *cert/key done; CA cert missing*
+- [x] `rustls` based (no OpenSSL dependency)
+- [ ] Support TLS on both RESP and HTTP ports — *RESP only*
+- [ ] `--tls-auth-clients yes|no|optional` — mutual TLS — *not implemented (no client auth)*
 
 ### B7: Multi-Tenancy / Namespaces
 
 Isolated keyspaces beyond the 16 database limit:
 
-- [ ] `NAMESPACE CREATE name [MAXMEMORY bytes]` — create isolated namespace
-- [ ] `NAMESPACE SELECT name` — switch to namespace (connection-scoped)
-- [ ] `NAMESPACE LIST` — list namespaces
-- [ ] `NAMESPACE DELETE name` — delete namespace and all keys
-- [ ] `NAMESPACE INFO name` — stats per namespace
-- [ ] Per-namespace maxmemory limits
-- [ ] Per-namespace ACL: restrict users to specific namespaces
-- [ ] Full keyspace isolation (no cross-namespace access)
+- [ ] `NAMESPACE CREATE name [MAXMEMORY bytes]` — create isolated namespace — *CREATE works; MAXMEMORY not supported*
+- [x] `NAMESPACE SELECT name` — switch to namespace (connection-scoped) — *bookkeeping only; see isolation item*
+- [x] `NAMESPACE LIST` — list namespaces — *bookkeeping only; see isolation item*
+- [x] `NAMESPACE DELETE name` — delete namespace and all keys — *bookkeeping only; see isolation item*
+- [x] `NAMESPACE INFO name` — stats per namespace — *bookkeeping only; see isolation item*
+- [ ] Per-namespace maxmemory limits — *not implemented*
+- [ ] Per-namespace ACL: restrict users to specific namespaces — *not implemented*
+- [ ] Full keyspace isolation (no cross-namespace access) — *selected namespace is never applied to key access*
 
 ### B8: Built-in Rate Limiting
 
 First-class rate limiting primitives:
 
-- [ ] `RATELIMIT.CHECK key limit window_ms` — check if under limit, increment counter
-- [ ] `RATELIMIT.GET key` — get current count and remaining
-- [ ] `RATELIMIT.RESET key` — reset counter
-- [ ] Sliding window algorithm (more accurate than fixed window)
-- [ ] Token bucket variant: `RATELIMIT.ACQUIRE key rate capacity`
-- [ ] Lua-free atomic rate limiting (single command, no race conditions)
+- [x] `RATELIMIT.CHECK key limit window_ms` — check if under limit, increment counter
+- [x] `RATELIMIT.GET key` — get current count and remaining
+- [x] `RATELIMIT.RESET key` — reset counter
+- [x] Sliding window algorithm (more accurate than fixed window)
+- [x] Token bucket variant: `RATELIMIT.ACQUIRE key rate capacity`
+- [x] Lua-free atomic rate limiting (single command, no race conditions)
 
 ### B9: Observability
 
 Built-in monitoring beyond INFO:
 
-- [ ] `GET /metrics` — Prometheus metrics (commands_processed, connections, memory, keyspace_hits/misses, latency histograms)
-- [ ] `--metrics-port 9090` or combined with HTTP API
-- [ ] Per-command latency tracking (p50, p95, p99)
-- [ ] Slow command log with configurable threshold
-- [ ] Connection tracking (per-client command count, bytes in/out)
-- [ ] Real-time MONITOR streaming via WebSocket
+- [x] `GET /metrics` — Prometheus metrics (commands_processed, connections, memory, keyspace_hits/misses, latency histograms) — *no latency histograms*
+- [x] `--metrics-port 9090` or combined with HTTP API — *combined with HTTP port*
+- [ ] Per-command latency tracking (p50, p95, p99) — *count/total/min/max only; no percentiles*
+- [x] Slow command log with configurable threshold
+- [ ] Connection tracking (per-client command count, bytes in/out) — *not implemented*
+- [ ] Real-time MONITOR streaming via WebSocket — *not implemented*
 
 ### B10: Data Compression
 
 Transparent compression for large values:
 
-- [ ] Auto-compress values above configurable threshold (default 1KB)
-- [ ] LZ4 compression (fast, good ratio for typical workloads)
-- [ ] `--compression-threshold 1024` config
-- [ ] `--compression-algorithm lz4|zstd|none`
-- [ ] Transparent to clients (decompress on read, compress on write)
-- [ ] MEMORY USAGE reports compressed vs uncompressed size
-- [ ] Skip compression for values that don't compress well (< 10% savings)
+- [ ] Auto-compress values above configurable threshold (default 1KB) — *codec exists but never applied to writes*
+- [ ] LZ4 compression (fast, good ratio for typical workloads) — *codec in src/compression.rs, not wired*
+- [x] `--compression-threshold 1024` config
+- [ ] `--compression-algorithm lz4|zstd|none` — *not implemented*
+- [ ] Transparent to clients (decompress on read, compress on write) — *not wired*
+- [x] MEMORY USAGE reports compressed vs uncompressed size — *reports original size for compressed values*
+- [ ] Skip compression for values that don't compress well (< 10% savings) — *not implemented*
 
 ---
 
