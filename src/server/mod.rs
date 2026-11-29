@@ -1,5 +1,6 @@
 mod connection;
 pub(crate) mod migrate;
+mod monitor;
 
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
@@ -224,6 +225,8 @@ pub struct SharedState {
     /// eliminates lock-ordering hazards and lets writes consult the reverse
     /// index in O(1) instead of iterating every tracked client.
     pub tracking: Mutex<TrackingState>,
+    /// Clients in MONITOR mode.
+    pub monitors: monitor::MonitorRegistry,
 }
 
 #[derive(Default)]
@@ -342,6 +345,7 @@ impl Server {
             slowlog_next_id: AtomicU64::new(0),
             namespaces: Mutex::new(HashMap::new()),
             tracking: Mutex::new(TrackingState::default()),
+            monitors: monitor::MonitorRegistry::default(),
             auth_failures: Mutex::new(HashMap::new()),
         });
 
@@ -441,7 +445,7 @@ impl Server {
                                     stream,
                                     state.clone(),
                                     client_id,
-                                    Some(addr.ip()),
+                                    Some(addr),
                                 );
                                 if let Err(e) = conn.handle().await {
                                     tracing::debug!("TLS connection {} error: {}", addr, e);
@@ -494,7 +498,7 @@ impl Server {
                 tracing::debug!("New connection from {} (client_id={})", addr, client_id);
                 let stream = connection::MaybeTls::Plain(socket);
                 let mut conn =
-                    connection::Connection::new(stream, state.clone(), client_id, Some(addr.ip()));
+                    connection::Connection::new(stream, state.clone(), client_id, Some(addr));
                 if let Err(e) = conn.handle().await {
                     tracing::debug!("Connection {} error: {}", addr, e);
                 }

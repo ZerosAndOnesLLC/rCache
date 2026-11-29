@@ -9,6 +9,10 @@
 - **MIGRATE** — transfer keys to another rCache instance. Supports `COPY`,
   `REPLACE`, `AUTH`, `AUTH2`, `KEYS`, destination db and timeout. The store lock
   is not held during network I/O; source keys modified mid-transfer are kept.
+- **MONITOR** — streams every processed command in Redis format
+  (`<ts> [<db> <ip:port>] "cmd" "arg" ...`). Admin commands are skipped and
+  AUTH / HELLO AUTH / MIGRATE AUTH secrets are redacted. Zero cost when no
+  monitor is connected beyond one atomic load. `RESET` leaves monitor mode.
 
 ### Maintenance
 - Dependencies updated to latest compatible releases; removed unused `thiserror`.

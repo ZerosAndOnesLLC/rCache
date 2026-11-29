@@ -70,9 +70,9 @@ pub fn cmd_migrate_stub(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR MIGRATE is not supported inside MULTI")
 }
 
-/// MONITOR - stub that returns OK then does nothing
+/// MONITOR - handled at connection level. Reached only when queued inside MULTI.
 pub fn cmd_monitor(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::ok()
+    RespValue::error("ERR MONITOR is not allowed inside MULTI")
 }
 
 /// WAITAOF - stub returning [0, 0]

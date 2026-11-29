@@ -103,6 +103,10 @@ pub struct Connection {
     namespace: Option<String>,
     // Peer IP, used for per-IP AUTH brute-force backoff that survives reconnects.
     peer_ip: Option<std::net::IpAddr>,
+    // "ip:port" shown in MONITOR output.
+    peer_addr: String,
+    // MONITOR mode: command lines arrive on the pubsub channel.
+    monitoring: bool,
 }
 
 impl Connection {
@@ -110,7 +114,7 @@ impl Connection {
         stream: MaybeTls,
         state: Arc<SharedState>,
         client_id: u64,
-        peer_ip: Option<std::net::IpAddr>,
+        peer_addr: Option<std::net::SocketAddr>,
     ) -> Self {
         let authenticated = state.config.requirepass.is_none();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -138,14 +142,17 @@ impl Connection {
             tracking_tx: Some(tracking_tx),
             tracking_rx: Some(tracking_rx),
             namespace: None,
-            peer_ip,
+            peer_ip: peer_addr.map(|a| a.ip()),
+            peer_addr: peer_addr.map(|a| a.to_string()).unwrap_or_default(),
+            monitoring: false,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
-            let in_pubsub =
-                !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty();
+            let in_pubsub = self.monitoring
+                || !self.subscribed_channels.is_empty()
+                || !self.subscribed_patterns.is_empty();
 
             if in_pubsub {
                 // In pub/sub mode: select between incoming commands and pub/sub messages
@@ -197,7 +204,10 @@ impl Connection {
                 // the pub/sub channel via select!, rather than blocking on the
                 // socket read below — otherwise a published message sits unread
                 // in pubsub_rx until the client happens to send more data.
-                if !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty() {
+                if self.monitoring
+                    || !self.subscribed_channels.is_empty()
+                    || !self.subscribed_patterns.is_empty()
+                {
                     continue;
                 }
 
@@ -236,6 +246,9 @@ impl Connection {
     }
 
     async fn cleanup_pubsub(&mut self) {
+        if self.monitoring {
+            self.state.monitors.remove(self.client_id);
+        }
         let mut pubsub = self.state.pubsub.lock().await;
         pubsub.remove_client(self.client_id);
         drop(pubsub);
@@ -372,6 +385,8 @@ impl Connection {
 
         // Handle AUTH
         if cmd_name == "AUTH" {
+            // Fed (with the password redacted) whether or not it succeeds, as in Redis.
+            self.feed_monitors(&cmd_name, &args);
             return self.handle_auth(&args).await;
         }
 
@@ -419,6 +434,9 @@ impl Connection {
                 }
             }
         }
+
+        // Feed MONITOR clients (only commands that passed auth and ACL checks).
+        self.feed_monitors(&cmd_name, &args);
 
         // ACL WHOAMI reflects the actual authenticated user (the command handler
         // has no connection state, so it is answered here).
@@ -514,6 +532,14 @@ impl Connection {
 
         if cmd_name == "MIGRATE" {
             return self.handle_migrate(&args).await;
+        }
+
+        if cmd_name == "MONITOR" {
+            if let Some(tx) = self.pubsub_tx.clone() {
+                self.state.monitors.add(self.client_id, tx);
+                self.monitoring = true;
+            }
+            return RespValue::ok();
         }
 
         // Handle SELECT specially (modifies connection state)
@@ -618,6 +644,10 @@ impl Connection {
             self.watch_keys.clear();
             self.db_index = 0;
             self.resp_version = 2;
+            if self.monitoring {
+                self.state.monitors.remove(self.client_id);
+                self.monitoring = false;
+            }
             // Unsubscribe from all channels and patterns with a single lock acquisition
             {
                 let channels: Vec<Bytes> = self.subscribed_channels.iter().cloned().collect();
@@ -791,6 +821,16 @@ impl Connection {
         match outcome.error {
             Some(e) => RespValue::error(e),
             None => RespValue::ok(),
+        }
+    }
+
+    /// Send this command to MONITOR clients, if any are connected.
+    fn feed_monitors(&self, cmd_name: &str, args: &[Bytes]) {
+        if self.state.monitors.is_active()
+            && let Some(line) =
+                super::monitor::format_line(cmd_name, self.db_index, &self.peer_addr, args)
+        {
+            self.state.monitors.broadcast(line);
         }
     }
 

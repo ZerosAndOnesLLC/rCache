@@ -27,7 +27,7 @@ Missing aliases and deprecated commands (trivial to add):
 - [x] `SHUTDOWN [NOSAVE|SAVE]` — graceful server shutdown
 - [x] `DUMP` / `RESTORE` / `RESTORE-ASKING` — serialize/deserialize keys — *rCache-native payload (not Redis-portable); IDLETIME accepted but not applied*
 - [x] `MIGRATE` — transfer key to another server — *rCache→rCache only; not available inside MULTI*
-- [ ] `MONITOR` — stream all commands (connection-level, like pub/sub) — *registered; returns OK, streams nothing*
+- [x] `MONITOR` — stream all commands (connection-level, like pub/sub) — *admin commands skipped, secrets redacted; HTTP API and Lua-issued commands not fed*
 - [x] `SYNC` / `PSYNC` — internal replication commands (stub)
 - [x] `FAILOVER` — trigger manual failover (stub)
 - [ ] `WAITAOF` — wait for AOF fsync confirmation — *STUB: always returns [0,0]*
