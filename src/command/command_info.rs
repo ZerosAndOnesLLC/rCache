@@ -406,27 +406,27 @@ fn docs_reply(full: &str, def: &Value) -> RespValue {
     RespValue::Map(m)
 }
 
-/// Commands (`NAME` or `NAME|SUB`) flagged READONLY in Redis's table.
-static READONLY: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+/// Commands (`NAME` or `NAME|SUB`) carrying `flag` in Redis's table.
+fn flagged(flag: &str) -> std::collections::HashSet<String> {
     TABLE
         .iter()
-        .filter(|(_, def)| {
-            strings(def.get("command_flags"))
-                .iter()
-                .any(|f| f == "READONLY")
-        })
+        .filter(|(_, def)| strings(def.get("command_flags")).iter().any(|f| f == flag))
         .map(|(name, _)| name.clone())
         .collect()
-});
+}
 
-/// Whether the command in `args` is flagged READONLY (for a container
-/// command such as OBJECT, its subcommand decides).
-pub fn is_readonly(args: &[Bytes]) -> bool {
+static READONLY: LazyLock<std::collections::HashSet<String>> =
+    LazyLock::new(|| flagged("READONLY"));
+static DENYOOM: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| flagged("DENYOOM"));
+
+/// Whether the command in `args` is in `set` (for a container command such
+/// as OBJECT, its subcommand decides).
+fn in_set(set: &std::collections::HashSet<String>, args: &[Bytes]) -> bool {
     let Some(first) = args.first() else {
         return false;
     };
     let name = String::from_utf8_lossy(first).to_ascii_uppercase();
-    if READONLY.contains(&name) {
+    if set.contains(&name) {
         return true;
     }
     match args.get(1) {
@@ -436,9 +436,29 @@ pub fn is_readonly(args: &[Bytes]) -> bool {
                 name,
                 String::from_utf8_lossy(sub).to_ascii_uppercase()
             );
-            READONLY.contains(&full)
+            set.contains(&full)
         }
         None => false,
+    }
+}
+
+/// Whether the command in `args` is flagged READONLY.
+pub fn is_readonly(args: &[Bytes]) -> bool {
+    in_set(&READONLY, args)
+}
+
+/// Whether the command in `args` is refused while over maxmemory (Redis's
+/// DENYOOM flag). Commands Redis doesn't have (rCache's own data types)
+/// are refused when they write.
+pub fn is_denyoom(args: &[Bytes]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let name = String::from_utf8_lossy(first).to_ascii_uppercase();
+    if TABLE.contains_key(&name) {
+        in_set(&DENYOOM, args)
+    } else {
+        crate::persistence::propagate::is_write_command(&name)
     }
 }
 

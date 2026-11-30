@@ -4,6 +4,7 @@
 use bytes::Bytes;
 
 use super::SharedState;
+use super::pubsub::SubKind;
 
 impl crate::command::acl::ClientControl for SharedState {
     fn kill_clients_of(&self, users: &dyn Fn(&str) -> bool) {
@@ -26,15 +27,10 @@ impl crate::command::acl::ClientControl for SharedState {
         }
         let pubsub = self.pubsub();
         for h in candidates {
-            let of_client =
-                |m: &std::collections::HashMap<Bytes, std::collections::HashSet<u64>>| {
-                    m.iter()
-                        .filter(|(_, ids)| ids.contains(&h.id))
-                        .map(|(c, _)| c.clone())
-                        .collect::<Vec<Bytes>>()
-                };
-            let channels = of_client(&pubsub.channels);
-            let patterns = of_client(&pubsub.patterns);
+            // Shard channels are checked like channels, as in Redis.
+            let mut channels = pubsub.client_subscriptions(SubKind::Channel, h.id);
+            channels.extend(pubsub.client_subscriptions(SubKind::Shard, h.id));
+            let patterns = pubsub.client_subscriptions(SubKind::Pattern, h.id);
             if !allowed(&channels, &patterns) {
                 h.kill();
             }

@@ -27,7 +27,8 @@ pub struct Store {
 }
 
 /// Publishes a message on a channel, returning the number of receivers.
-pub type Publisher = std::sync::Arc<dyn Fn(&Bytes, &Bytes) -> i64 + Send + Sync>;
+/// Publishes `(channel, message, shard)`; `shard` selects SPUBLISH.
+pub type Publisher = std::sync::Arc<dyn Fn(&Bytes, &Bytes, bool) -> i64 + Send + Sync>;
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -59,7 +60,16 @@ impl Store {
 
     /// PUBLISH: deliver to subscribers, returning how many received it.
     pub fn publish(&self, channel: &Bytes, message: &Bytes) -> i64 {
-        self.publisher.as_ref().map_or(0, |p| p(channel, message))
+        self.publisher
+            .as_ref()
+            .map_or(0, |p| p(channel, message, false))
+    }
+
+    /// SPUBLISH: deliver to shard-channel subscribers.
+    pub fn spublish(&self, channel: &Bytes, message: &Bytes) -> i64 {
+        self.publisher
+            .as_ref()
+            .map_or(0, |p| p(channel, message, true))
     }
 
     pub fn db(&self, index: usize) -> &Database {

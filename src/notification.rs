@@ -239,7 +239,12 @@ mod tests {
         // Publishing on both channels.
         let mut pubsub = PubSubManager::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        pubsub.psubscribe(1, Bytes::from_static(b"*"), tx);
+        pubsub.subscribe(
+            crate::server::pubsub::SubKind::Pattern,
+            1,
+            Bytes::from_static(b"*"),
+            &tx,
+        );
         publish(&mut pubsub, &[(3, "set", key.clone())]);
 
         // Disabled classes record nothing.

@@ -40,6 +40,7 @@ const ALL_SECTIONS: &[&str] = &[
 pub struct Extra {
     pub pubsub_channels: usize,
     pub pubsub_patterns: usize,
+    pub pubsubshard_channels: usize,
     pub tcp_port: u16,
 }
 
@@ -212,7 +213,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      expired_keys:{expired}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
                      evicted_keys:{evicted}\r\nevicted_clients:0\r\nkeyspace_hits:{hits}\r\n\
                      keyspace_misses:{misses}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\
-                     pubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
+                     pubsubshard_channels:{}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
                      migrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\n\
                      tracking_total_keys:{}\r\ntracking_total_items:{}\r\ntracking_total_prefixes:{}\r\n\
                      unexpected_error_replies:0\r\ntotal_error_replies:{}\r\ndump_payload_sanitizations:0\r\n\
@@ -224,6 +225,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.commands_processed.load(Ordering::Relaxed),
                     extra.pubsub_channels,
                     extra.pubsub_patterns,
+                    extra.pubsubshard_channels,
                     tracking.keys,
                     tracking.items,
                     tracking.prefixes,

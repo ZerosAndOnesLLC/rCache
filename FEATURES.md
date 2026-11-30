@@ -107,7 +107,7 @@ The full list of recognised commands is generated from the source on the
 | `ROLE` | Partial | Always reports a primary with no replicas |
 | `MIGRATE` | Yes | Between rCache instances |
 | Cluster mode, `CLUSTER` slot management | No | `CLUSTER KEYSLOT`, `INFO`, `NODES`, `SLOTS` answer for a single node |
-| Sharded pub/sub (`SPUBLISH`) | Accepted | |
+| Sharded pub/sub (`SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`, `PUBSUB SHARDCHANNELS/SHARDNUMSUB`) | Yes | Single node: shard channels are their own namespace, delivered as `smessage` |
 
 ## Beyond Redis
 

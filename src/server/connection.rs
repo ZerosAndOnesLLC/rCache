@@ -9,10 +9,10 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use super::SharedState;
+use super::pubsub::SubKind;
 use super::tracking::{TrackingOptions, TrackingPush};
 use crate::command::CommandContext;
 use crate::protocol::RespValue;
-use crate::storage::db::glob_match;
 
 /// Maximum size of a connection's unprocessed query buffer. A single bulk
 /// argument may be up to 512 MB (the parser's `MAX_BULK_LEN`), so this ceiling
@@ -94,6 +94,8 @@ pub struct Connection {
     // Pub/Sub state
     subscribed_channels: HashSet<Bytes>,
     subscribed_patterns: HashSet<Bytes>,
+    /// Shard channels (SSUBSCRIBE); counted separately from the others.
+    subscribed_shard: HashSet<Bytes>,
     pubsub_rx: Option<mpsc::UnboundedReceiver<RespValue>>,
     pubsub_tx: Option<mpsc::UnboundedSender<RespValue>>,
     // Transaction state
@@ -305,6 +307,7 @@ impl Connection {
             resp_version: 2,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
+            subscribed_shard: HashSet::new(),
             pubsub_rx: Some(rx),
             pubsub_tx: Some(tx),
             in_multi: false,
@@ -335,9 +338,7 @@ impl Connection {
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
-            let in_pubsub = self.monitoring
-                || !self.subscribed_channels.is_empty()
-                || !self.subscribed_patterns.is_empty();
+            let in_pubsub = self.monitoring || self.in_pubsub_mode();
 
             if in_pubsub {
                 // In pub/sub mode: select between incoming commands and pub/sub messages
@@ -404,10 +405,7 @@ impl Connection {
                 // the pub/sub channel via select!, rather than blocking on the
                 // socket read below — otherwise a published message sits unread
                 // in pubsub_rx until the client happens to send more data.
-                if self.monitoring
-                    || !self.subscribed_channels.is_empty()
-                    || !self.subscribed_patterns.is_empty()
-                {
+                if self.monitoring || self.in_pubsub_mode() {
                     continue;
                 }
 
@@ -520,7 +518,9 @@ impl Connection {
 
     /// Subscribed to any channel or pattern.
     fn in_pubsub_mode(&self) -> bool {
-        !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty()
+        !self.subscribed_channels.is_empty()
+            || !self.subscribed_patterns.is_empty()
+            || !self.subscribed_shard.is_empty()
     }
 
     /// Reads of the next command are remembered for this client: tracking
@@ -617,7 +617,12 @@ impl Connection {
                 // (Un)subscribe confirmations are push messages, even in RESP2.
                 let pubsub_push = matches!(
                     cmd_name.as_str(),
-                    "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE"
+                    "SUBSCRIBE"
+                        | "PSUBSCRIBE"
+                        | "SSUBSCRIBE"
+                        | "UNSUBSCRIBE"
+                        | "PUNSUBSCRIBE"
+                        | "SUNSUBSCRIBE"
                 ) && matches!(response, RespValue::Array(_));
                 let response = if pubsub_push {
                     self.pubsub_frame(response)
@@ -737,10 +742,8 @@ impl Connection {
             .store(self.subscribed_channels.len(), Ordering::Relaxed);
         h.psub
             .store(self.subscribed_patterns.len(), Ordering::Relaxed);
-        h.set_flag(
-            flag::PUBSUB,
-            !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty(),
-        );
+        h.ssub.store(self.subscribed_shard.len(), Ordering::Relaxed);
+        h.set_flag(flag::PUBSUB, self.in_pubsub_mode());
         h.set_flag(flag::MULTI, self.in_multi);
         h.multi.store(
             if self.in_multi {
@@ -902,6 +905,13 @@ impl Connection {
             return self.reject(&cmd_name, crate::runtime_config::NOREPLICAS.to_string());
         }
 
+        // Over maxmemory (after evicting what the policy allows): refuse
+        // DENYOOM commands, and anything but EXEC/DISCARD/QUIT/RESET while
+        // queuing a transaction, as Redis does.
+        if let Some(e) = self.oom_refusal(&cmd_name, &args).await {
+            return self.reject(&cmd_name, e);
+        }
+
         // CLIENT PAUSE: like Redis, every command (ALL) or every write
         // (WRITE) is held back until the pause ends — after argument checks,
         // so malformed commands still get their error immediately.
@@ -964,24 +974,14 @@ impl Connection {
         // Handle connection-level commands that need special handling
 
         // Pub/Sub commands handled in connection layer
-        if cmd_name == "SUBSCRIBE" {
-            return self.handle_subscribe(&args).await;
-        }
-        if cmd_name == "UNSUBSCRIBE" {
-            return self.handle_unsubscribe(&args).await;
-        }
-        if cmd_name == "PSUBSCRIBE" {
-            return self.handle_psubscribe(&args).await;
-        }
-        if cmd_name == "PUNSUBSCRIBE" {
-            return self.handle_punsubscribe(&args).await;
+        if let Some((kind, subscribe)) = subscription_command(&cmd_name) {
+            return self.handle_subscription(kind, subscribe, &args).await;
         }
         if cmd_name == "PUBSUB" {
             return self.handle_pubsub_cmd(&args).await;
         }
 
-        let subscribed =
-            !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty();
+        let subscribed = self.in_pubsub_mode();
 
         // RESP2 clients in subscribed mode get PING as a pub/sub-style reply.
         if subscribed && cmd_name == "PING" && self.resp_version < 3 && args.len() <= 2 {
@@ -1157,21 +1157,12 @@ impl Connection {
                 self.state.monitors.remove(self.client_id);
                 self.monitoring = false;
             }
-            // Unsubscribe from all channels and patterns with a single lock acquisition
-            {
-                let channels: Vec<Bytes> = self.subscribed_channels.iter().cloned().collect();
-                let patterns: Vec<Bytes> = self.subscribed_patterns.iter().cloned().collect();
-                if !channels.is_empty() || !patterns.is_empty() {
-                    let mut pubsub = self.state.pubsub();
-                    for ch in &channels {
-                        pubsub.unsubscribe(self.client_id, ch);
-                    }
-                    for pat in &patterns {
-                        pubsub.punsubscribe(self.client_id, pat);
-                    }
-                }
+            // Drop every channel, pattern and shard-channel subscription.
+            if self.in_pubsub_mode() {
+                self.state.pubsub().remove_client(self.client_id);
                 self.subscribed_channels.clear();
                 self.subscribed_patterns.clear();
+                self.subscribed_shard.clear();
             }
             return RespValue::simple_string("RESET");
         }
@@ -1222,11 +1213,12 @@ impl Connection {
                 )
                 .is_err();
             // Keys evicted ahead of the command are invalidated before its
-            // reply.
+            // reply. Refusing DENYOOM commands happens in execute_command;
+            // this covers commands that ran out of memory since then.
             self.process_tracking(&mut store, false);
-            if over && is_write && !is_script_command(&cmd_name) {
+            if over && crate::command::command_info::is_denyoom(&args) {
                 self.rejected = true;
-                return RespValue::error("OOM command not allowed when used memory > 'maxmemory'.");
+                return RespValue::error(OOM_ERROR);
             }
         }
 
@@ -1695,13 +1687,18 @@ impl Connection {
             .iter()
             .map(|a| String::from_utf8_lossy(a).to_string())
             .collect();
-        let (pubsub_channels, pubsub_patterns) = {
+        let (pubsub_channels, pubsub_patterns, pubsubshard_channels) = {
             let pubsub = self.state.pubsub();
-            (pubsub.channels.len(), pubsub.patterns.len())
+            (
+                pubsub.channel_count(SubKind::Channel),
+                pubsub.channel_count(SubKind::Pattern),
+                pubsub.channel_count(SubKind::Shard),
+            )
         };
         let extra = super::info::Extra {
             pubsub_channels,
             pubsub_patterns,
+            pubsubshard_channels,
             tcp_port: self.state.config.port,
         };
         self.text_reply(super::info::build(&self.state, store, &sections, &extra))
@@ -2478,157 +2475,76 @@ impl Connection {
 
     // === Pub/Sub handlers ===
 
-    async fn handle_subscribe(&mut self, args: &[Bytes]) -> RespValue {
-        if args.len() < 2 {
-            return RespValue::error("ERR wrong number of arguments for 'subscribe' command");
-        }
-        let channels: Vec<Bytes> = args[1..].to_vec();
-        let mut responses = Vec::new();
-
-        for channel in channels {
-            self.subscribed_channels.insert(channel.clone());
-            let mut pubsub = self.state.pubsub();
-            let tx = self.pubsub_tx.clone().unwrap();
-            pubsub.subscribe(self.client_id, channel.clone(), tx);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("subscribe")),
-                RespValue::bulk_string(channel),
-                RespValue::integer(sub_count as i64),
-            ]));
-        }
-
-        // Return the last subscribe acknowledgment (Redis sends one per channel)
-        // We need to write all of them
-        if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            // Write all but the last directly, return the last
-            for resp in &responses[..responses.len() - 1] {
-                let data = self.pubsub_frame(resp.clone()).serialize();
-                let _ = self.stream.write_all(&data).await;
-            }
-            responses.into_iter().last().unwrap()
+    fn subscription_set(&mut self, kind: SubKind) -> &mut HashSet<Bytes> {
+        match kind {
+            SubKind::Channel => &mut self.subscribed_channels,
+            SubKind::Pattern => &mut self.subscribed_patterns,
+            SubKind::Shard => &mut self.subscribed_shard,
         }
     }
 
-    async fn handle_unsubscribe(&mut self, args: &[Bytes]) -> RespValue {
-        let channels: Vec<Bytes> = if args.len() > 1 {
+    /// The count Redis reports in (un)subscribe replies: channels plus
+    /// patterns, or shard channels for the shard commands.
+    fn subscription_count(&self, kind: SubKind) -> usize {
+        match kind {
+            SubKind::Shard => self.subscribed_shard.len(),
+            _ => self.subscribed_channels.len() + self.subscribed_patterns.len(),
+        }
+    }
+
+    /// (P|S)SUBSCRIBE and (P|S)UNSUBSCRIBE: one reply per name; without
+    /// names, UNSUBSCRIBE forms drop every subscription of their kind.
+    async fn handle_subscription(
+        &mut self,
+        kind: SubKind,
+        subscribe: bool,
+        args: &[Bytes],
+    ) -> RespValue {
+        let verb = kind.verb(subscribe);
+        if subscribe && args.len() < 2 {
+            return RespValue::wrong_arity(verb);
+        }
+        let names: Vec<Bytes> = if args.len() > 1 {
             args[1..].to_vec()
         } else {
-            self.subscribed_channels.iter().cloned().collect()
+            self.subscription_set(kind).iter().cloned().collect()
         };
-
-        let mut responses = Vec::new();
-
-        for channel in channels {
-            self.subscribed_channels.remove(&channel);
-            let mut pubsub = self.state.pubsub();
-            pubsub.unsubscribe(self.client_id, &channel);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("unsubscribe")),
-                RespValue::bulk_string(channel),
-                RespValue::integer(sub_count as i64),
-            ]));
-        }
-
-        if responses.is_empty() {
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("unsubscribe")),
+        if names.is_empty() {
+            return RespValue::array(vec![
+                RespValue::bulk_string(Bytes::from_static(verb.as_bytes())),
                 RespValue::Null,
                 RespValue::integer(0),
-            ])
-        } else if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            for resp in &responses[..responses.len() - 1] {
-                let data = self.pubsub_frame(resp.clone()).serialize();
-                let _ = self.stream.write_all(&data).await;
+            ]);
+        }
+
+        let mut responses = Vec::with_capacity(names.len());
+        {
+            let state = Arc::clone(&self.state);
+            let mut pubsub = state.pubsub();
+            for name in names {
+                if subscribe {
+                    let tx = self.pubsub_tx.clone().expect("pub/sub sender is set");
+                    pubsub.subscribe(kind, self.client_id, name.clone(), &tx);
+                    self.subscription_set(kind).insert(name.clone());
+                } else {
+                    pubsub.unsubscribe(kind, self.client_id, &name);
+                    self.subscription_set(kind).remove(&name);
+                }
+                responses.push(RespValue::array(vec![
+                    RespValue::bulk_string(Bytes::from_static(verb.as_bytes())),
+                    RespValue::bulk_string(name),
+                    RespValue::integer(self.subscription_count(kind) as i64),
+                ]));
             }
-            responses.into_iter().last().unwrap()
-        }
-    }
-
-    async fn handle_psubscribe(&mut self, args: &[Bytes]) -> RespValue {
-        if args.len() < 2 {
-            return RespValue::error("ERR wrong number of arguments for 'psubscribe' command");
-        }
-        let patterns: Vec<Bytes> = args[1..].to_vec();
-        let mut responses = Vec::new();
-
-        for pattern in patterns {
-            self.subscribed_patterns.insert(pattern.clone());
-            let mut pubsub = self.state.pubsub();
-            let tx = self.pubsub_tx.clone().unwrap();
-            pubsub.psubscribe(self.client_id, pattern.clone(), tx);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("psubscribe")),
-                RespValue::bulk_string(pattern),
-                RespValue::integer(sub_count as i64),
-            ]));
         }
 
-        if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            for resp in &responses[..responses.len() - 1] {
-                let data = self.pubsub_frame(resp.clone()).serialize();
-                let _ = self.stream.write_all(&data).await;
-            }
-            responses.into_iter().last().unwrap()
+        // Every reply but the last is written here; the last is returned.
+        let last = responses.pop().expect("at least one name");
+        for resp in responses {
+            let data = self.pubsub_frame(resp).serialize();
+            let _ = self.stream.write_all(&data).await;
         }
-    }
-
-    async fn handle_punsubscribe(&mut self, args: &[Bytes]) -> RespValue {
-        let patterns: Vec<Bytes> = if args.len() > 1 {
-            args[1..].to_vec()
-        } else {
-            self.subscribed_patterns.iter().cloned().collect()
-        };
-
-        let mut responses = Vec::new();
-
-        for pattern in patterns {
-            self.subscribed_patterns.remove(&pattern);
-            let mut pubsub = self.state.pubsub();
-            pubsub.punsubscribe(self.client_id, &pattern);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("punsubscribe")),
-                RespValue::bulk_string(pattern),
-                RespValue::integer(sub_count as i64),
-            ]));
-        }
-
-        if responses.is_empty() {
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("punsubscribe")),
-                RespValue::Null,
-                RespValue::integer(0),
-            ])
-        } else if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            for resp in &responses[..responses.len() - 1] {
-                let data = self.pubsub_frame(resp.clone()).serialize();
-                let _ = self.stream.write_all(&data).await;
-            }
-            responses.into_iter().last().unwrap()
-        }
+        last
     }
 
     async fn handle_pubsub_cmd(&self, args: &[Bytes]) -> RespValue {
@@ -2655,50 +2571,77 @@ impl Connection {
                 ],
             );
         }
-        let pubsub = self.state.pubsub();
-
-        match subcmd.as_str() {
-            "CHANNELS" => {
-                let pattern = if args.len() > 2 {
-                    Some(String::from_utf8_lossy(&args[2]).to_string())
-                } else {
-                    None
-                };
-
-                let channels: Vec<RespValue> = pubsub
-                    .channels
-                    .keys()
-                    .filter(|ch| {
-                        if let Some(ref pat) = pattern {
-                            let ch_str = String::from_utf8_lossy(ch);
-                            glob_match(pat, &ch_str)
-                        } else {
-                            true
-                        }
-                    })
-                    .map(|ch| RespValue::bulk_string(ch.clone()))
-                    .collect();
-                RespValue::array(channels)
-            }
-            "NUMSUB" => {
-                let mut result = Vec::new();
-                for ch_name in &args[2..] {
-                    result.push(RespValue::bulk_string(ch_name.clone()));
-                    let count = pubsub.channels.get(ch_name).map(|s| s.len()).unwrap_or(0);
-                    result.push(RespValue::integer(count as i64));
-                }
-                RespValue::array(result)
-            }
-            "NUMPAT" => {
-                // Unique patterns, however many clients share each.
-                let count = pubsub.patterns.values().filter(|s| !s.is_empty()).count();
-                RespValue::integer(count as i64)
-            }
-            _ => RespValue::error(format!(
+        let bad_arity = || {
+            RespValue::error(format!(
                 "ERR unknown subcommand or wrong number of arguments for 'pubsub|{}'",
                 subcmd.to_lowercase()
-            )),
+            ))
+        };
+        let pubsub = self.state.pubsub();
+        let channels = |kind: SubKind| {
+            let pattern = args.get(2).map(|p| String::from_utf8_lossy(p).into_owned());
+            RespValue::array(
+                pubsub
+                    .active(kind, pattern.as_deref())
+                    .into_iter()
+                    .map(RespValue::bulk_string)
+                    .collect(),
+            )
+        };
+        let numsub = |kind: SubKind| {
+            let mut out = Vec::with_capacity((args.len() - 2) * 2);
+            for name in &args[2..] {
+                out.push(RespValue::bulk_string(name.clone()));
+                out.push(RespValue::integer(pubsub.subscribers(kind, name) as i64));
+            }
+            RespValue::array(out)
+        };
+        match subcmd.as_str() {
+            "CHANNELS" if args.len() <= 3 => channels(SubKind::Channel),
+            "SHARDCHANNELS" if args.len() <= 3 => channels(SubKind::Shard),
+            "NUMSUB" => numsub(SubKind::Channel),
+            "SHARDNUMSUB" => numsub(SubKind::Shard),
+            // Unique patterns, however many clients share each.
+            "NUMPAT" if args.len() == 2 => RespValue::integer(pubsub.pattern_count() as i64),
+            _ => bad_arity(),
         }
+    }
+
+    /// The OOM error if `args` must be refused for lack of memory.
+    async fn oom_refusal(&mut self, cmd_name: &str, args: &[Bytes]) -> Option<String> {
+        let cfg = crate::runtime_config::get();
+        let max = cfg.maxmemory();
+        if max == 0 || crate::memory::used() <= max {
+            return None;
+        }
+        let refused = if cmd_name == "EXEC" {
+            self.in_multi
+                && self
+                    .tx_queue
+                    .iter()
+                    .any(|q| crate::command::command_info::is_denyoom(q))
+        } else if self.in_multi {
+            !matches!(cmd_name, "DISCARD" | "QUIT" | "RESET")
+        } else {
+            crate::command::command_info::is_denyoom(args)
+        };
+        if !refused {
+            return None;
+        }
+        // Give the eviction policy a chance first.
+        let state = Arc::clone(&self.state);
+        let mut store = state.store.lock().await;
+        let over = store
+            .check_memory_limit(
+                max,
+                &cfg.maxmemory_policy(),
+                cfg.maxmemory_samples(),
+                cfg.lfu_log_factor(),
+                cfg.lfu_decay_time(),
+            )
+            .is_err();
+        self.process_tracking(&mut store, false);
+        over.then(|| OOM_ERROR.to_string())
     }
 
     // === Transaction handlers ===
@@ -2804,14 +2747,11 @@ impl Connection {
                 self.handle_client(&args).await
             } else if name == "INFO" {
                 self.info_with_store(&store, &args).await
-            } else if name == "SUBSCRIBE" {
-                self.handle_subscribe(&args).await
-            } else if name == "UNSUBSCRIBE" {
-                self.handle_unsubscribe(&args).await
-            } else if name == "PSUBSCRIBE" {
-                self.handle_psubscribe(&args).await
-            } else if name == "PUNSUBSCRIBE" {
-                self.handle_punsubscribe(&args).await
+            } else if name == "SSUBSCRIBE" {
+                // Redis denies it to clients that expect one reply per command.
+                RespValue::error("ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client")
+            } else if let Some((kind, subscribe)) = subscription_command(&name) {
+                self.handle_subscription(kind, subscribe, &args).await
             } else {
                 let mut ctx = CommandContext {
                     store: &mut store,
@@ -3013,3 +2953,19 @@ fn is_script_command(cmd_name: &str) -> bool {
         "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
     )
 }
+
+/// The pub/sub (un)subscribe commands: their namespace and whether they
+/// subscribe.
+fn subscription_command(cmd: &str) -> Option<(SubKind, bool)> {
+    Some(match cmd {
+        "SUBSCRIBE" => (SubKind::Channel, true),
+        "UNSUBSCRIBE" => (SubKind::Channel, false),
+        "PSUBSCRIBE" => (SubKind::Pattern, true),
+        "PUNSUBSCRIBE" => (SubKind::Pattern, false),
+        "SSUBSCRIBE" => (SubKind::Shard, true),
+        "SUNSUBSCRIBE" => (SubKind::Shard, false),
+        _ => return None,
+    })
+}
+
+const OOM_ERROR: &str = "OOM command not allowed when used memory > 'maxmemory'.";

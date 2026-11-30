@@ -6,11 +6,12 @@ mod connection;
 mod info;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
+pub(crate) mod pubsub;
 mod resp3;
 pub(crate) mod tracking;
 
 use bytes::Bytes;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -20,148 +21,11 @@ use tokio::sync::Mutex;
 use crate::command::CommandRegistry;
 use crate::config::Config;
 use crate::persistence::aof::{AofWriter, FsyncMode};
-use crate::protocol::RespValue;
 use crate::scripting_engine::{FunctionLibrary, ScriptCache};
 use crate::storage::ExpirationManager;
 use crate::storage::Store;
 
-// MaybeTls is used internally by the server module for TLS support.
-
-pub struct PubSubManager {
-    /// channel -> set of client IDs subscribed to it
-    pub channels: HashMap<Bytes, HashSet<u64>>,
-    /// pattern -> set of client IDs subscribed to it
-    pub patterns: HashMap<Bytes, HashSet<u64>>,
-    /// client ID -> sender for pushing messages
-    pub subscribers: HashMap<u64, tokio::sync::mpsc::UnboundedSender<RespValue>>,
-}
-
-impl PubSubManager {
-    pub fn new() -> Self {
-        Self {
-            channels: HashMap::new(),
-            patterns: HashMap::new(),
-            subscribers: HashMap::new(),
-        }
-    }
-
-    pub fn subscribe(
-        &mut self,
-        client_id: u64,
-        channel: Bytes,
-        sender: tokio::sync::mpsc::UnboundedSender<RespValue>,
-    ) {
-        self.channels.entry(channel).or_default().insert(client_id);
-        self.subscribers.entry(client_id).or_insert(sender);
-    }
-
-    pub fn unsubscribe(&mut self, client_id: u64, channel: &Bytes) {
-        if let Some(subs) = self.channels.get_mut(channel) {
-            subs.remove(&client_id);
-            if subs.is_empty() {
-                self.channels.remove(channel);
-            }
-        }
-    }
-
-    pub fn psubscribe(
-        &mut self,
-        client_id: u64,
-        pattern: Bytes,
-        sender: tokio::sync::mpsc::UnboundedSender<RespValue>,
-    ) {
-        self.patterns.entry(pattern).or_default().insert(client_id);
-        self.subscribers.entry(client_id).or_insert(sender);
-    }
-
-    pub fn punsubscribe(&mut self, client_id: u64, pattern: &Bytes) {
-        if let Some(subs) = self.patterns.get_mut(pattern) {
-            subs.remove(&client_id);
-            if subs.is_empty() {
-                self.patterns.remove(pattern);
-            }
-        }
-    }
-
-    /// Publish to channel + matching patterns. Returns the number of clients
-    /// that received the message. Also opportunistically prunes subscribers
-    /// whose receiver has been dropped (abrupt disconnect path).
-    pub fn publish(&mut self, channel: &Bytes, message: &Bytes) -> i64 {
-        let mut count = 0i64;
-        let mut dead: Vec<u64> = Vec::new();
-
-        if let Some(subs) = self.channels.get(channel) {
-            for client_id in subs {
-                if let Some(sender) = self.subscribers.get(client_id) {
-                    let msg = RespValue::array(vec![
-                        RespValue::bulk_string(Bytes::from("message")),
-                        RespValue::bulk_string(channel.clone()),
-                        RespValue::bulk_string(message.clone()),
-                    ]);
-                    if sender.send(msg).is_ok() {
-                        count += 1;
-                    } else {
-                        dead.push(*client_id);
-                    }
-                }
-            }
-        }
-
-        let channel_str = String::from_utf8_lossy(channel);
-        for (pattern, subs) in &self.patterns {
-            let pattern_str = String::from_utf8_lossy(pattern);
-            if crate::storage::db::glob_match(&pattern_str, &channel_str) {
-                for client_id in subs {
-                    if let Some(sender) = self.subscribers.get(client_id) {
-                        let msg = RespValue::array(vec![
-                            RespValue::bulk_string(Bytes::from("pmessage")),
-                            RespValue::bulk_string(pattern.clone()),
-                            RespValue::bulk_string(channel.clone()),
-                            RespValue::bulk_string(message.clone()),
-                        ]);
-                        if sender.send(msg).is_ok() {
-                            count += 1;
-                        } else {
-                            dead.push(*client_id);
-                        }
-                    }
-                }
-            }
-        }
-
-        for client_id in dead {
-            self.remove_client(client_id);
-        }
-
-        count
-    }
-
-    pub fn remove_client(&mut self, client_id: u64) {
-        self.subscribers.remove(&client_id);
-        self.channels.retain(|_, subs| {
-            subs.remove(&client_id);
-            !subs.is_empty()
-        });
-        self.patterns.retain(|_, subs| {
-            subs.remove(&client_id);
-            !subs.is_empty()
-        });
-    }
-
-    pub fn client_channel_count(&self, client_id: u64) -> usize {
-        self.channels
-            .values()
-            .filter(|subs| subs.contains(&client_id))
-            .count()
-    }
-
-    pub fn client_pattern_count(&self, client_id: u64) -> usize {
-        self.patterns
-            .values()
-            .filter(|subs| subs.contains(&client_id))
-            .count()
-    }
-}
+pub use pubsub::PubSubManager;
 
 /// Per-command latency tracking.
 #[derive(Debug, Clone, Default)]
@@ -361,12 +225,16 @@ impl Server {
         store.set_log_removals(aof_active);
         let pubsub = Arc::new(std::sync::Mutex::new(PubSubManager::new()));
         let for_handlers = Arc::clone(&pubsub);
-        store.set_publisher(Arc::new(move |channel: &Bytes, message: &Bytes| {
-            for_handlers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .publish(channel, message)
-        }));
+        store.set_publisher(Arc::new(
+            move |channel: &Bytes, message: &Bytes, shard: bool| {
+                let mut pubsub = for_handlers.lock().unwrap_or_else(|e| e.into_inner());
+                if shard {
+                    pubsub.spublish(channel, message)
+                } else {
+                    pubsub.publish(channel, message)
+                }
+            },
+        ));
 
         let state = Arc::new(SharedState {
             store: Mutex::new(store),

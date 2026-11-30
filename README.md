@@ -21,7 +21,7 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
   `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
 - **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
-- **Pub/Sub** — channels and patterns, RESP3 push messages
+- **Pub/Sub** — channels, patterns and sharded channels (SSUBSCRIBE/SPUBLISH), RESP3 push messages
 - **Persistence** — RDB snapshots and an append-only file (AOF) with `always`, `everysec` and `no`
   fsync policies. AOF replay runs through the normal command handlers, logs expiries as absolute
   times, applies `MULTI`/`EXEC` blocks atomically and tolerates a truncated tail. `BGREWRITEAOF`

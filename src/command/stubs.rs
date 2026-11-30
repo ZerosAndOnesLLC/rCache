@@ -81,9 +81,10 @@ pub fn cmd_waitaof(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR WAITAOF is not allowed inside MULTI")
 }
 
-/// SPUBLISH channel message - sharded pub/sub stub
-pub fn cmd_spublish(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(0)
+/// SPUBLISH shardchannel message
+pub fn cmd_spublish(ctx: &mut CommandContext) -> RespValue {
+    let (channel, message) = (ctx.args[1].clone(), ctx.args[2].clone());
+    RespValue::integer(ctx.store.spublish(&channel, &message))
 }
 
 /// SSUBSCRIBE - sharded subscribe stub

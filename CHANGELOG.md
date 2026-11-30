@@ -21,6 +21,13 @@
   fast/slow). Checks run on precomputed per-user command bitmaps; a user with
   `+@all ~* &*` (the default user) skips them entirely.
 
+- **Sharded pub/sub** — `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH` and
+  `PUBSUB SHARDCHANNELS`/`SHARDNUMSUB` work as on a single Redis node
+  (`smessage` deliveries, separate subscription counts, `ssub=` in CLIENT
+  LIST, `pubsubshard_channels` in INFO, ACL channel rules apply).
+- **Redis test-suite scripts** — `scripts/redis-suite/` runs the Redis 7.2 Tcl
+  suite against rCache, including units the harness must start itself (ACL).
+
 ### Security fixes
 - Category rules granted or denied almost nothing: `+@all` allowed no
   commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,
@@ -39,6 +46,12 @@
   16 KB per request, as in Redis.
 
 ### Fixes
+- Out of memory, only commands Redis flags DENYOOM are refused (plus
+  queuing inside MULTI), so `DEL`, `UNLINK` and reads keep working to recover
+  memory; previously every write, including `DEL`, was refused. SUBSCRIBE
+  family commands are now refused too, as in Redis.
+- Pub/sub subscription counts and disconnect cleanup no longer scan every
+  channel on the server.
 - `AUTH` with too many arguments is a syntax error; `AUTH <password>` with no
   password configured returns Redis's error text. `HELLO` applies only the
   last `AUTH`/`SETNAME` option, sets the name only after authentication and
