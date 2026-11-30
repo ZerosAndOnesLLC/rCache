@@ -228,6 +228,9 @@ pub struct RuntimeConfig {
     slowlog_max_len: AtomicUsize,
     min_replicas_to_write: AtomicI64,
     min_replicas_max_lag: AtomicI64,
+    /// zset-max-listpack-entries / -value, read when a sorted set grows.
+    zset_max_listpack_entries: AtomicI64,
+    zset_max_listpack_value: AtomicI64,
     values: RwLock<BTreeMap<&'static str, String>>,
 }
 
@@ -408,6 +411,8 @@ impl RuntimeConfig {
             slowlog_max_len: AtomicUsize::new(cfg.slowlog_max_len),
             min_replicas_to_write: AtomicI64::new(0),
             min_replicas_max_lag: AtomicI64::new(10),
+            zset_max_listpack_entries: AtomicI64::new(128),
+            zset_max_listpack_value: AtomicI64::new(64),
             values: RwLock::new(v),
         }
     }
@@ -426,6 +431,13 @@ impl RuntimeConfig {
     }
     pub fn slowlog_log_slower_than(&self) -> i64 {
         self.slowlog_log_slower_than.load(Ordering::Relaxed)
+    }
+    /// (zset-max-listpack-entries, zset-max-listpack-value).
+    pub fn zset_listpack_limits(&self) -> (i64, i64) {
+        (
+            self.zset_max_listpack_entries.load(Ordering::Relaxed),
+            self.zset_max_listpack_value.load(Ordering::Relaxed),
+        )
     }
     pub fn slowlog_max_len(&self) -> usize {
         self.slowlog_max_len.load(Ordering::Relaxed)
@@ -643,6 +655,12 @@ impl RuntimeConfig {
                 "min-replicas-max-lag" => self
                     .min_replicas_max_lag
                     .store(v.parse().unwrap_or(10), Ordering::Relaxed),
+                "zset-max-listpack-entries" => self
+                    .zset_max_listpack_entries
+                    .store(v.parse().unwrap_or(128), Ordering::Relaxed),
+                "zset-max-listpack-value" => self
+                    .zset_max_listpack_value
+                    .store(v.parse().unwrap_or(64), Ordering::Relaxed),
                 "notify-keyspace-events" => {
                     crate::notification::set_flags(notify_flags.unwrap_or(0))
                 }

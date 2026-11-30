@@ -789,7 +789,9 @@ fn object_type_with(value: &RedisObject) -> u8 {
             _ => RDB_TYPE_SET,
         },
         RedisObject::SortedSet(z) => {
-            if crate::storage::encoding::zset_encoding(z.hw_len, z.hw_elem) == "listpack" {
+            if !z.converted
+                && crate::storage::encoding::zset_encoding(z.hw_len, z.hw_elem) == "listpack"
+            {
                 RDB_TYPE_ZSET_LISTPACK
             } else {
                 RDB_TYPE_ZSET_2
