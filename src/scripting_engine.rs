@@ -27,6 +27,7 @@ pub(crate) mod run;
 mod shebang;
 pub(crate) mod stats;
 mod structlib;
+mod tailcall;
 mod vm;
 
 pub use compat::{FunctionLibrary, ScriptCache};

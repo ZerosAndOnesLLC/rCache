@@ -328,7 +328,7 @@ mod tests {
         assert!(e.contains("Attempt to modify a readonly table"), "{e}");
         let e = err_text(eval(&mut s, &["EVAL", "redis.call('nosuch')", "0"]));
         assert!(
-            e.starts_with("ERR Unknown Redis command called from script script: f_"),
+            e.starts_with("ERR Unknown Redis command called from script script: "),
             "{e}"
         );
         let e = err_text(eval(&mut s, &["EVAL_RO", "redis.call('del', 'x')", "0"]));

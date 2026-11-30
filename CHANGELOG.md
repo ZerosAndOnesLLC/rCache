@@ -51,6 +51,9 @@
   16 KB per request, as in Redis.
 
 ### Fixes
+- Script errors raised by `return redis.call(...)` now end with
+  ` script: <sha>, on @user_script:<line>.` like Redis, and EVAL errors name
+  the script by its bare SHA1 (was `f_<sha>`).
 - Out of memory, only commands Redis flags DENYOOM are refused (plus
   queuing inside MULTI), so `DEL`, `UNLINK` and reads keep working to recover
   memory; previously every write, including `DEL`, was refused. SUBSCRIBE

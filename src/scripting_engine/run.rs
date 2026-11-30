@@ -645,7 +645,15 @@ pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespVa
         };
         let reply = match outcome {
             Ok((true, val)) => lua_to_resp(&val, state.borrow().resp3),
-            Ok((false, err)) => error_reply(&err, &spec.name),
+            // EVAL errors name the script by its bare SHA1, as Redis does.
+            Ok((false, err)) => {
+                let shown = if spec.is_eval {
+                    spec.name.strip_prefix("f_").unwrap_or(&spec.name)
+                } else {
+                    &spec.name
+                };
+                error_reply(&err, shown)
+            }
             Err(e) => RespValue::Error(sanitize(&format!(
                 "ERR Error running script {}, {}",
                 spec.name,

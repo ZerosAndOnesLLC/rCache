@@ -139,10 +139,12 @@ impl ScriptVm {
     }
 
     /// Compile a chunk with Redis's chunk name (`@user_script` or
-    /// `@user_function`). Binary chunks are refused.
+    /// `@user_function`). Binary chunks are refused. `return redis.call(...)`
+    /// is compiled as a non-tail call so its errors report the script line.
     pub(crate) fn compile(&self, code: &[u8], chunk_name: &str) -> Result<Function, String> {
+        let code = super::tailcall::no_redis_tail_calls(code);
         self.lua
-            .load(code)
+            .load(code.as_ref())
             .set_name(chunk_name)
             .set_mode(mlua::chunk::ChunkMode::Text)
             .into_function()
