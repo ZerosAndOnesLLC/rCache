@@ -205,12 +205,8 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
                 Err(e) => RespValue::error(e),
             }
         }
-        "RESETSTAT" if ctx.args.len() == 2 => {
-            if let Ok(mut log) = GLOBAL_SLOWLOG.lock() {
-                log.clear();
-            }
-            RespValue::ok()
-        }
+        // Handled by the connection, which owns the statistics.
+        "RESETSTAT" if ctx.args.len() == 2 => RespValue::ok(),
         // rCache has no config file to rewrite.
         "REWRITE" if ctx.args.len() == 2 => {
             RespValue::error("ERR The server is running without a config file")

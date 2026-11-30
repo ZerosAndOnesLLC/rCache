@@ -313,6 +313,11 @@ impl Database {
         self.lfu_map.remove(key);
         self.versions.remove(key);
         if let Some(obj) = self.data.remove(key) {
+            // Deleting a key wakes clients blocked on it (XREADGROUP must
+            // learn its stream is gone).
+            if !self.watched.is_empty() && self.watched.contains_key(key) {
+                self.ready.push(key.clone());
+            }
             let size = key.len() + obj.estimate_memory() + 64;
             self.used_memory = self.used_memory.saturating_sub(size);
             Some(obj)
@@ -400,7 +405,17 @@ impl Database {
         self.expires.clear();
         self.lru_map.clear();
         self.lfu_map.clear();
+        self.versions.clear();
         self.used_memory = 0;
+        self.ready.extend(self.watched.keys().cloned());
+    }
+
+    /// CONFIG RESETSTAT: clear hit/miss and expiry/eviction counters.
+    pub fn reset_stats(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+        self.expired_count = 0;
+        self.evicted_count = 0;
     }
 
     /// Active expiration: sample random keys with TTL and delete expired ones.

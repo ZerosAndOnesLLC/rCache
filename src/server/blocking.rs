@@ -49,7 +49,9 @@ impl Waiter {
 
 #[derive(Default)]
 struct Inner {
-    by_key: HashMap<(usize, Bytes), Vec<u64>>,
+    /// (db, key) -> blocked clients, each with whether it wants to be woken
+    /// when the key is deleted (XREADGROUP: "blocked on nokey").
+    by_key: HashMap<(usize, Bytes), Vec<(u64, bool)>>,
     clients: HashMap<u64, Arc<Waiter>>,
 }
 
@@ -59,7 +61,13 @@ pub struct BlockingRegistry {
 }
 
 impl BlockingRegistry {
-    pub fn register(&self, client_id: u64, db: usize, keys: &[Bytes]) -> Arc<Waiter> {
+    pub fn register(
+        &self,
+        client_id: u64,
+        db: usize,
+        keys: &[Bytes],
+        on_nokey: bool,
+    ) -> Arc<Waiter> {
         let waiter = Arc::new(Waiter {
             notify: Notify::new(),
             unblock: AtomicU8::new(Unblock::None as u8),
@@ -70,7 +78,7 @@ impl BlockingRegistry {
                     .by_key
                     .entry((db, key.clone()))
                     .or_default()
-                    .push(client_id);
+                    .push((client_id, on_nokey));
             }
             inner.clients.insert(client_id, Arc::clone(&waiter));
         }
@@ -82,7 +90,7 @@ impl BlockingRegistry {
             for key in keys {
                 let k = (db, key.clone());
                 if let Some(ids) = inner.by_key.get_mut(&k) {
-                    ids.retain(|&id| id != client_id);
+                    ids.retain(|&(id, _)| id != client_id);
                     if ids.is_empty() {
                         inner.by_key.remove(&k);
                     }
@@ -92,14 +100,35 @@ impl BlockingRegistry {
         }
     }
 
-    /// Wake every client waiting on any of `ready`, in registration order.
+    /// A key changed: wake the longest-waiting client on it. Clients are
+    /// served one at a time in arrival order (like Redis); each passes the
+    /// turn on with [`pass_on`](Self::pass_on) after its attempt.
     pub fn signal(&self, ready: &[(usize, Bytes)]) {
         let Ok(inner) = self.inner.lock() else { return };
         for k in ready {
-            for id in inner.by_key.get(k).into_iter().flatten() {
-                if let Some(w) = inner.clients.get(id) {
-                    w.notify.notify_one();
-                }
+            if let Some((id, _)) = inner.by_key.get(k).and_then(|w| w.first())
+                && let Some(w) = inner.clients.get(id)
+            {
+                w.notify.notify_one();
+            }
+        }
+    }
+
+    /// After `client_id`'s attempt, wake the next client queued behind it on
+    /// each of `keys`, so every waiter gets a turn in order.
+    pub fn pass_on(&self, client_id: u64, db: usize, keys: &[Bytes]) {
+        let Ok(inner) = self.inner.lock() else { return };
+        for key in keys {
+            let Some(waiters) = inner.by_key.get(&(db, key.clone())) else {
+                continue;
+            };
+            let next = waiters
+                .iter()
+                .skip_while(|(id, _)| *id != client_id)
+                .nth(1)
+                .map(|(id, _)| *id);
+            if let Some(w) = next.and_then(|id| inner.clients.get(&id)) {
+                w.notify.notify_one();
             }
         }
     }
@@ -107,6 +136,20 @@ impl BlockingRegistry {
     /// Number of distinct keys clients are blocked on (INFO total_blocking_keys).
     pub fn keys_count(&self) -> usize {
         self.inner.lock().map(|i| i.by_key.len()).unwrap_or(0)
+    }
+
+    /// Keys with at least one client that is woken by the key's deletion
+    /// (INFO total_blocking_keys_on_nokey).
+    pub fn nokey_keys_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|i| {
+                i.by_key
+                    .values()
+                    .filter(|w| w.iter().any(|(_, nk)| *nk))
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     /// `CLIENT UNBLOCK`: returns false if the client is not blocked.
@@ -366,7 +409,7 @@ mod tests {
     #[test]
     fn signal_wakes_registered_waiter_and_unblock_sets_reason() {
         let reg = BlockingRegistry::default();
-        let w = reg.register(1, 0, &args(&["k"]));
+        let w = reg.register(1, 0, &args(&["k"]), false);
         reg.signal(&[(0, Bytes::from("other"))]);
         reg.signal(&[(0, Bytes::from("k"))]);
         // A permit is stored, so this completes immediately.

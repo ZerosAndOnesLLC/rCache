@@ -286,6 +286,18 @@ impl SharedState {
         self.pause_notify.notified().await;
     }
 
+    /// CONFIG RESETSTAT: reset INFO statistics (not the slowlog).
+    pub async fn reset_stats(&self) {
+        self.latency_stats.lock().await.clear();
+        if let Ok(mut e) = self.error_stats.lock() {
+            e.clear();
+        }
+        self.total_error_replies.store(0, Ordering::Relaxed);
+        self.commands_processed.store(0, Ordering::Relaxed);
+        self.connections_total.store(0, Ordering::Relaxed);
+        self.store.lock().await.reset_stats();
+    }
+
     /// Count an error reply under its prefix (`ERR`, `WRONGTYPE`, ...).
     pub fn record_error(&self, msg: &str) {
         self.total_error_replies.fetch_add(1, Ordering::Relaxed);

@@ -152,13 +152,14 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     "# Clients\r\nconnected_clients:{}\r\ncluster_connections:0\r\nmaxclients:{}\r\n\
                      client_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\n\
                      blocked_clients:{}\r\ntracking_clients:{}\r\nclients_in_timeout_table:{}\r\n\
-                     total_blocking_keys:{}\r\ntotal_blocking_keys_on_nokey:0\r\n",
+                     total_blocking_keys:{}\r\ntotal_blocking_keys_on_nokey:{}\r\n",
                     state.clients.count(),
                     rc.int("maxclients"),
                     state.clients.count_flag(flag::BLOCKED),
                     state.clients.count_flag(flag::TRACKING),
                     state.clients.count_flag(flag::BLOCKED),
                     state.blocking.keys_count(),
+                    state.blocking.nokey_keys_count(),
                 );
             }
             "memory" => {

@@ -787,6 +787,11 @@ impl Connection {
             return self.handle_info(&args).await;
         }
 
+        if cmd_name == "CONFIG" && args.len() == 2 && args[1].eq_ignore_ascii_case(b"RESETSTAT") {
+            self.state.reset_stats().await;
+            return RespValue::ok();
+        }
+
         // Handle NAMESPACE commands
         if cmd_name == "NAMESPACE" {
             return self.handle_namespace(&args).await;
@@ -1207,12 +1212,27 @@ impl Connection {
                 database.watch_blocking(key);
             }
         }
-        let waiter = self.state.blocking.register(self.client_id, db, &spec.keys);
+        let waiter =
+            self.state
+                .blocking
+                .register(self.client_id, db, &spec.keys, cmd_name == "XREADGROUP");
         self.handle.set_flag(super::clients::flag::BLOCKED, true);
 
+        let mut first_attempt = true;
         let reply = loop {
             let result = self.run_command(cmd_name.clone(), args.clone()).await;
-            if !blocking::is_empty_reply(&result) {
+            // On a wake-up, a key that changed to another type does not
+            // release the client (Redis serves only keys of the right type);
+            // XREADGROUP is the exception and reports the error.
+            let wrong_type_on_retry = !first_attempt
+                && cmd_name != "XREADGROUP"
+                && matches!(&result, RespValue::Error(e) if e.starts_with("WRONGTYPE"));
+            if !first_attempt {
+                // Our turn is over: let the next client in line try.
+                self.state.blocking.pass_on(self.client_id, db, &spec.keys);
+            }
+            first_attempt = false;
+            if !blocking::is_empty_reply(&result) && !wrong_type_on_retry {
                 break result;
             }
 

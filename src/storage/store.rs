@@ -126,6 +126,13 @@ impl Store {
         self.saved_modifications = self.modifications();
     }
 
+    /// CONFIG RESETSTAT: reset per-database counters.
+    pub fn reset_stats(&mut self) {
+        for db in &mut self.databases {
+            db.reset_stats();
+        }
+    }
+
     /// Totals across databases: (hits, misses, expired, evicted).
     pub fn key_stats(&self) -> (u64, u64, u64, u64) {
         self.databases.iter().fold((0, 0, 0, 0), |acc, db| {
