@@ -459,7 +459,10 @@ fn flag_list(flags: &[&str]) -> Vec<String> {
 pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, String> {
     let name = String::from_utf8_lossy(&args[0]).to_uppercase();
     let (full, def) = match TABLE.get(&name) {
-        Some(d) if args.len() > 1 && !subcommands(&name).is_empty() => {
+        // Container commands have no key specs of their own; look up the
+        // subcommand directly (scanning for subcommands would cost a pass
+        // over the whole table on every ACL key check).
+        Some(d) if args.len() > 1 && d.get("key_specs").is_none() => {
             let sub = format!(
                 "{}|{}",
                 name,
