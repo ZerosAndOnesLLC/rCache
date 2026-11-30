@@ -333,6 +333,8 @@ impl CommandRegistry {
         self.register("XRANGE", super::stream::cmd_xrange, -4);
         self.register("XREVRANGE", super::stream::cmd_xrevrange, -4);
         self.register("XDEL", super::stream::cmd_xdel, -3);
+        self.register("XDELEX", super::stream::cmd_xdelex, -5);
+        self.register("XACKDEL", super::stream::cmd_xackdel, -6);
         self.register("XTRIM", super::stream::cmd_xtrim, -4);
         self.register("XREAD", super::stream::cmd_xread, -4);
         self.register("XINFO", super::stream::cmd_xinfo, -2);

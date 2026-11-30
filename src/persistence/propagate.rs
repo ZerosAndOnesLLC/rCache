@@ -46,7 +46,7 @@ pub fn is_write_command(cmd: &str) -> bool {
             | "ZRANGESTORE" | "ZREMRANGEBYLEX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
             // streams
             | "XADD" | "XDEL" | "XTRIM" | "XSETID" | "XGROUP" | "XREADGROUP" | "XACK"
-            | "XCLAIM" | "XAUTOCLAIM"
+            | "XCLAIM" | "XAUTOCLAIM" | "XDELEX" | "XACKDEL"
             // bitmaps, hyperloglog, geo
             | "SETBIT" | "BITOP" | "BITFIELD" | "PFADD" | "PFMERGE" | "GEOADD"
             | "GEOSEARCHSTORE" | "GEORADIUS" | "GEORADIUSBYMEMBER"
