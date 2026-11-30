@@ -93,12 +93,12 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count]`
 
 ### 2.2 Blocking List Operations
-- [ ] Blocking waitlist: per-key queue of waiting clients — *STUB: BLPOP/BRPOP/etc. return immediately, timeout ignored*
+- [x] Blocking waitlist: per-key queue of waiting clients — *BlockingRegistry keyed by (db, key); wake-ups via Database ready-key signalling*
 - [x] `BLPOP key [key ...] timeout`
 - [x] `BRPOP key [key ...] timeout`
 - [x] `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout`
 - [x] `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]`
-- [ ] Wake blocked clients on LPUSH/RPUSH to watched keys — *not implemented*
+- [x] Wake blocked clients on LPUSH/RPUSH to watched keys — *any modification of a watched key wakes its waiters*
 
 ### 2.3 Sets
 - [x] Internal representation: `HashSet<Bytes>`
@@ -363,7 +363,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 ### 9.2 Stream Reading
 - [x] `XREAD [COUNT count] [BLOCK ms] STREAMS key [key ...] id [id ...]`
 - [x] Special ID `$` (new entries only)
-- [ ] Blocking XREAD with wake-on-XADD — *BLOCK arg parsed and ignored*
+- [x] Blocking XREAD with wake-on-XADD — *`$` pinned at block time*
 
 ### 9.3 Consumer Groups
 - [x] Per-group state: last delivered ID, PEL (pending entries list)

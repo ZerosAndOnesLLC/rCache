@@ -604,6 +604,24 @@ impl Connection {
                 "ID" => {
                     return RespValue::integer(self.client_id as i64);
                 }
+                "UNBLOCK" => {
+                    let Some(id) = args
+                        .get(2)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        return RespValue::error("ERR value is not an integer or out of range");
+                    };
+                    if args.len() > 4 {
+                        return RespValue::wrong_arity("client|unblock");
+                    }
+                    let Some(reason) = super::blocking::parse_unblock_reason(args.get(3)) else {
+                        return RespValue::error(
+                            "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR",
+                        );
+                    };
+                    return RespValue::integer(i64::from(self.state.blocking.unblock(id, reason)));
+                }
                 _ => {} // fall through to registry
             }
         }
@@ -691,6 +709,16 @@ impl Connection {
             return RespValue::simple_string("RESET");
         }
 
+        if super::blocking::is_blocking(&cmd_name) {
+            return self.handle_blocking(cmd_name, args).await;
+        }
+        self.run_command(cmd_name, args).await
+    }
+
+    /// Execute one command through the registry under the store lock, with
+    /// eviction, AOF logging, blocked-client wake-ups, client-side caching and
+    /// RESP3 shaping.
+    async fn run_command(&mut self, cmd_name: String, args: Vec<Bytes>) -> RespValue {
         // Only clone args for AOF/tracking when this is a write command or the
         // connection is in client-tracking mode — saves a Vec<Bytes> clone per
         // read for every connection (P7 from the audit). cmd_name is always
@@ -740,6 +768,8 @@ impl Connection {
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;
+
+        super::blocking::signal_ready(&self.state, &mut store);
 
         // Log to the AOF while still holding the store lock so AOF order
         // matches execution order across connections. Reads are included:
@@ -873,6 +903,80 @@ impl Connection {
             Some(e) => RespValue::error(e),
             None => RespValue::ok(),
         }
+    }
+
+    /// Run a blocking command: retry its non-blocking form whenever one of its
+    /// keys is modified, until it yields data, times out, is released by
+    /// CLIENT UNBLOCK, or the client disconnects.
+    async fn handle_blocking(&mut self, cmd_name: String, mut args: Vec<Bytes>) -> RespValue {
+        use super::blocking::{self, Unblock};
+
+        let spec = match blocking::parse(&cmd_name, &args) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return self.run_command(cmd_name, args).await,
+            Err(e) => return e,
+        };
+        let deadline = spec.timeout.map(|t| tokio::time::Instant::now() + t);
+        let db = self.db_index;
+
+        // Register before the first attempt so no write can slip between the
+        // attempt and the wait.
+        {
+            let mut store = self.state.store.lock().await;
+            if cmd_name == "XREAD" {
+                blocking::pin_xread_ids(&mut args, &store, db);
+            }
+            let database = store.db_mut(db);
+            for key in &spec.keys {
+                database.watch_blocking(key);
+            }
+        }
+        let waiter = self.state.blocking.register(self.client_id, db, &spec.keys);
+
+        let reply = loop {
+            let result = self.run_command(cmd_name.clone(), args.clone()).await;
+            if !blocking::is_empty_reply(&result) {
+                break result;
+            }
+
+            // Wait for a wake-up, the deadline, or the client going away.
+            // Pipelined input arriving meanwhile is buffered for later.
+            let woke = loop {
+                let sleep = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = waiter.notified() => break true,
+                    _ = sleep => break false,
+                    read = self.stream.read_buf(&mut self.buffer) => {
+                        if !matches!(read, Ok(n) if n > 0) {
+                            break false; // disconnected: reply is never delivered
+                        }
+                    }
+                }
+            };
+            match (woke, waiter.unblock_reason()) {
+                (true, Unblock::None) => continue,
+                (true, Unblock::Error) => {
+                    break RespValue::error("UNBLOCKED client unblocked via CLIENT UNBLOCK");
+                }
+                _ => break spec.timeout_reply.clone(),
+            }
+        };
+
+        self.state
+            .blocking
+            .unregister(self.client_id, db, &spec.keys);
+        let mut store = self.state.store.lock().await;
+        let database = store.db_mut(db);
+        for key in &spec.keys {
+            database.unwatch_blocking(key);
+        }
+        drop(store);
+        reply
     }
 
     /// WAITAOF numlocal numreplicas timeout
@@ -1544,6 +1648,8 @@ impl Connection {
                 None => result,
             });
         }
+
+        super::blocking::signal_ready(&self.state, &mut store);
 
         // Appended as MULTI ... EXEC while the store lock is held, so replay
         // applies the transaction atomically and in execution order.

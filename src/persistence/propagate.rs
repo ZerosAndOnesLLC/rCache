@@ -139,6 +139,35 @@ pub fn aof_entries(
     }
     let key = &args[1];
 
+    // Pops and reads that found nothing changed nothing (e.g. each empty
+    // attempt of a blocked BLPOP).
+    if matches!(result, RespValue::Null | RespValue::NullArray)
+        && matches!(
+            cmd,
+            "LPOP"
+                | "RPOP"
+                | "LMOVE"
+                | "RPOPLPUSH"
+                | "LMPOP"
+                | "BLPOP"
+                | "BRPOP"
+                | "BLMOVE"
+                | "BRPOPLPUSH"
+                | "BLMPOP"
+                | "ZPOPMIN"
+                | "ZPOPMAX"
+                | "ZMPOP"
+                | "BZPOPMIN"
+                | "BZPOPMAX"
+                | "BZMPOP"
+                | "XREADGROUP"
+                | "GETDEL"
+                | "SPOP"
+        )
+    {
+        return Vec::new();
+    }
+
     match cmd {
         // Expiry changes: log the resulting absolute state, or nothing if no-op.
         "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" => {

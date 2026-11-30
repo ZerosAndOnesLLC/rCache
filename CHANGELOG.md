@@ -18,6 +18,8 @@
   `numreplicas > 0` the call waits out its timeout, as Redis does.
 
 ### Bug Fixes
+- `RENAME` and `COPY` now bump the destination key's version, so `WATCH`
+  detects them.
 - `ZMPOP` / `BZMPOP` now reply with `[member, score]` pairs instead of a flat
   member/score list, matching Redis.
 - `SINTERSTORE`, `SDIFFSTORE`, `SUNIONSTORE`, `ZUNIONSTORE`, `ZINTERSTORE`,
@@ -61,6 +63,14 @@
   ZMSCORE), `[member, score]` pairs for WITHSCORES / ZPOPMIN / ZPOPMAX /
   ZMPOP / BZPOP*, HRANDFIELD WITHVALUES pairs, verbatim INFO, and RESP3 nulls
   at any depth. Applies inside EXEC too. RESP2 replies are unchanged.
+
+- **Blocking commands** — BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP, BZPOPMIN,
+  BZPOPMAX, BZMPOP, XREAD BLOCK and XREADGROUP BLOCK now block until data
+  arrives, the timeout expires (0 = forever), or `CLIENT UNBLOCK
+  id [TIMEOUT|ERROR]` releases them. Any change to a watched key (push, ZADD,
+  XADD, RENAME, COPY, SWAPDB, scripts, HTTP API) wakes its waiters; each element
+  goes to exactly one client. `XREAD ... $` is pinned when the client blocks.
+  Inside MULTI they keep their non-blocking behaviour, as in Redis.
 
 ### Maintenance
 - Dependencies updated to latest compatible releases; removed unused `thiserror`.

@@ -1,4 +1,5 @@
 pub(crate) mod aof_log;
+pub(crate) mod blocking;
 mod connection;
 pub(crate) mod migrate;
 mod monitor;
@@ -231,6 +232,8 @@ pub struct SharedState {
     pub tracking: Mutex<TrackingState>,
     /// Clients in MONITOR mode.
     pub monitors: monitor::MonitorRegistry,
+    /// Clients blocked in BLPOP, XREAD BLOCK, etc.
+    pub blocking: blocking::BlockingRegistry,
 }
 
 #[derive(Default)]
@@ -356,6 +359,7 @@ impl Server {
             namespaces: Mutex::new(HashMap::new()),
             tracking: Mutex::new(TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),
+            blocking: blocking::BlockingRegistry::default(),
             auth_failures: Mutex::new(HashMap::new()),
         });
 

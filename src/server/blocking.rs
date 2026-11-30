@@ -1,0 +1,386 @@
+//! Blocking commands (BLPOP, BZPOPMIN, XREAD BLOCK, ...).
+//!
+//! A blocked client registers interest in its keys (both here, to receive a
+//! wake-up, and on the `Database`, which records "ready" keys whenever one of
+//! them is modified). After every command the server drains ready keys and
+//! wakes their waiters, which then retry the non-blocking form of the command.
+//! Registration happens before the first attempt, and wake-ups are
+//! `Notify` permits, so a write landing between the attempt and the wait is
+//! never missed.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::sync::Notify;
+
+use super::SharedState;
+use crate::protocol::RespValue;
+use crate::storage::{RedisObject, Store};
+
+/// How a blocked client was released by `CLIENT UNBLOCK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unblock {
+    None = 0,
+    Timeout = 1,
+    Error = 2,
+}
+
+pub struct Waiter {
+    notify: Notify,
+    unblock: AtomicU8,
+}
+
+impl Waiter {
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    pub fn unblock_reason(&self) -> Unblock {
+        match self.unblock.load(Ordering::Acquire) {
+            1 => Unblock::Timeout,
+            2 => Unblock::Error,
+            _ => Unblock::None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    by_key: HashMap<(usize, Bytes), Vec<u64>>,
+    clients: HashMap<u64, Arc<Waiter>>,
+}
+
+#[derive(Default)]
+pub struct BlockingRegistry {
+    inner: Mutex<Inner>,
+}
+
+impl BlockingRegistry {
+    pub fn register(&self, client_id: u64, db: usize, keys: &[Bytes]) -> Arc<Waiter> {
+        let waiter = Arc::new(Waiter {
+            notify: Notify::new(),
+            unblock: AtomicU8::new(Unblock::None as u8),
+        });
+        if let Ok(mut inner) = self.inner.lock() {
+            for key in keys {
+                inner
+                    .by_key
+                    .entry((db, key.clone()))
+                    .or_default()
+                    .push(client_id);
+            }
+            inner.clients.insert(client_id, Arc::clone(&waiter));
+        }
+        waiter
+    }
+
+    pub fn unregister(&self, client_id: u64, db: usize, keys: &[Bytes]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            for key in keys {
+                let k = (db, key.clone());
+                if let Some(ids) = inner.by_key.get_mut(&k) {
+                    ids.retain(|&id| id != client_id);
+                    if ids.is_empty() {
+                        inner.by_key.remove(&k);
+                    }
+                }
+            }
+            inner.clients.remove(&client_id);
+        }
+    }
+
+    /// Wake every client waiting on any of `ready`, in registration order.
+    pub fn signal(&self, ready: &[(usize, Bytes)]) {
+        let Ok(inner) = self.inner.lock() else { return };
+        for k in ready {
+            for id in inner.by_key.get(k).into_iter().flatten() {
+                if let Some(w) = inner.clients.get(id) {
+                    w.notify.notify_one();
+                }
+            }
+        }
+    }
+
+    /// `CLIENT UNBLOCK`: returns false if the client is not blocked.
+    pub fn unblock(&self, client_id: u64, reason: Unblock) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        match inner.clients.get(&client_id) {
+            Some(w) => {
+                w.unblock.store(reason as u8, Ordering::Release);
+                w.notify.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Wake clients blocked on keys modified by the command that just ran. Call
+/// with the store lock held, after executing a command.
+pub fn signal_ready(state: &SharedState, store: &mut Store) {
+    let ready = store.take_ready();
+    if !ready.is_empty() {
+        state.blocking.signal(&ready);
+    }
+}
+
+pub fn is_blocking(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "BLPOP"
+            | "BRPOP"
+            | "BLMOVE"
+            | "BRPOPLPUSH"
+            | "BLMPOP"
+            | "BZPOPMIN"
+            | "BZPOPMAX"
+            | "BZMPOP"
+            | "XREAD"
+            | "XREADGROUP"
+    )
+}
+
+/// A parsed blocking request.
+pub struct BlockSpec {
+    pub keys: Vec<Bytes>,
+    /// `None` blocks forever.
+    pub timeout: Option<Duration>,
+    /// Reply when the timeout expires.
+    pub timeout_reply: RespValue,
+}
+
+fn seconds_timeout(arg: &Bytes) -> Result<Option<Duration>, RespValue> {
+    let secs: f64 = std::str::from_utf8(arg)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|v: &f64| v.is_finite())
+        .ok_or_else(|| RespValue::error("ERR timeout is not a float or out of range"))?;
+    if secs < 0.0 {
+        return Err(RespValue::error("ERR timeout is negative"));
+    }
+    Ok((secs > 0.0).then(|| Duration::from_secs_f64(secs)))
+}
+
+fn upper(arg: &Bytes) -> String {
+    String::from_utf8_lossy(arg).to_ascii_uppercase()
+}
+
+/// Parse a blocking command. `Ok(None)` means "run it as a normal command"
+/// (malformed arity, which the handler reports, or XREAD without BLOCK, or
+/// XREADGROUP reading history).
+pub fn parse(cmd: &str, args: &[Bytes]) -> Result<Option<BlockSpec>, RespValue> {
+    let n = args.len();
+    let (keys, timeout, timeout_reply) = match cmd {
+        "BLPOP" | "BRPOP" | "BZPOPMIN" | "BZPOPMAX" if n >= 3 => (
+            args[1..n - 1].to_vec(),
+            seconds_timeout(&args[n - 1])?,
+            RespValue::NullArray,
+        ),
+        "BLMOVE" if n == 6 => (
+            vec![args[1].clone()],
+            seconds_timeout(&args[5])?,
+            RespValue::Null,
+        ),
+        "BRPOPLPUSH" if n == 4 => (
+            vec![args[1].clone()],
+            seconds_timeout(&args[3])?,
+            RespValue::Null,
+        ),
+        "BLMPOP" | "BZMPOP" if n >= 5 => {
+            let timeout = seconds_timeout(&args[1])?;
+            let numkeys: usize = match std::str::from_utf8(&args[2])
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                Some(k) if k > 0 && 3 + k <= n => k,
+                _ => return Ok(None),
+            };
+            (args[3..3 + numkeys].to_vec(), timeout, RespValue::NullArray)
+        }
+        "XREAD" | "XREADGROUP" => {
+            let Some(streams_at) = args.iter().position(|a| a.eq_ignore_ascii_case(b"STREAMS"))
+            else {
+                return Ok(None);
+            };
+            let block_at = args[..streams_at]
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(b"BLOCK"));
+            let Some(block_at) = block_at else {
+                return Ok(None);
+            };
+            let Some(ms_arg) = args.get(block_at + 1) else {
+                return Ok(None);
+            };
+            let ms: i64 = std::str::from_utf8(ms_arg)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| RespValue::error("ERR timeout is not an integer or out of range"))?;
+            if ms < 0 {
+                return Err(RespValue::error("ERR timeout is negative"));
+            }
+            let rest = &args[streams_at + 1..];
+            if rest.is_empty() || !rest.len().is_multiple_of(2) {
+                return Ok(None);
+            }
+            let (keys, ids) = rest.split_at(rest.len() / 2);
+            // XREADGROUP only blocks when reading new messages (">").
+            if cmd == "XREADGROUP" && ids.iter().any(|id| id.as_ref() != b">") {
+                return Ok(None);
+            }
+            (
+                keys.to_vec(),
+                (ms > 0).then(|| Duration::from_millis(ms as u64)),
+                RespValue::NullArray,
+            )
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(BlockSpec {
+        keys,
+        timeout,
+        timeout_reply,
+    }))
+}
+
+/// XREAD: replace `$` IDs with each stream's current last ID, so retries only
+/// return entries added after the client blocked.
+pub fn pin_xread_ids(args: &mut [Bytes], store: &Store, db: usize) {
+    let Some(streams_at) = args.iter().position(|a| a.eq_ignore_ascii_case(b"STREAMS")) else {
+        return;
+    };
+    let half = (args.len() - streams_at - 1) / 2;
+    for i in 0..half {
+        let id_at = streams_at + 1 + half + i;
+        if args[id_at].as_ref() != b"$" {
+            continue;
+        }
+        let key = &args[streams_at + 1 + i];
+        let pinned = match store.db(db).peek(key) {
+            Some(RedisObject::Stream(s)) => format!("{}-{}", s.last_id.ms, s.last_id.seq),
+            _ => "0-0".to_string(),
+        };
+        args[id_at] = Bytes::from(pinned);
+    }
+}
+
+/// True if a blocking command's reply means "nothing available yet".
+pub fn is_empty_reply(v: &RespValue) -> bool {
+    matches!(
+        v,
+        RespValue::Null | RespValue::NullArray | RespValue::Resp3Null
+    ) || matches!(v, RespValue::Array(a) if a.is_empty())
+        || matches!(v, RespValue::Map(m) if m.is_empty())
+}
+
+pub fn parse_unblock_reason(arg: Option<&Bytes>) -> Option<Unblock> {
+    match arg.map(upper).as_deref() {
+        None | Some("TIMEOUT") => Some(Unblock::Timeout),
+        Some("ERROR") => Some(Unblock::Error),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(parts: &[&str]) -> Vec<Bytes> {
+        parts.iter().map(|s| Bytes::from(s.to_string())).collect()
+    }
+
+    #[test]
+    fn parses_keys_and_timeouts() {
+        let s = parse("BLPOP", &args(&["BLPOP", "a", "b", "1.5"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.keys, args(&["a", "b"]));
+        assert_eq!(s.timeout, Some(Duration::from_millis(1500)));
+
+        let s = parse("BLMPOP", &args(&["BLMPOP", "0", "2", "a", "b", "LEFT"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.keys, args(&["a", "b"]));
+        assert_eq!(s.timeout, None);
+
+        let s = parse(
+            "XREAD",
+            &args(&["XREAD", "BLOCK", "100", "STREAMS", "s1", "s2", "$", "0"]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.keys, args(&["s1", "s2"]));
+        assert_eq!(s.timeout, Some(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn non_blocking_forms_run_normally() {
+        assert!(
+            parse("XREAD", &args(&["XREAD", "STREAMS", "s", "0"]))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse(
+                "XREADGROUP",
+                &args(&[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "BLOCK",
+                    "0",
+                    "STREAMS",
+                    "s",
+                    "0"
+                ])
+            )
+            .unwrap()
+            .is_none(),
+            "XREADGROUP with an explicit ID reads history and never blocks"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_timeouts() {
+        assert!(parse("BLPOP", &args(&["BLPOP", "a", "-1"])).is_err());
+        assert!(parse("BLPOP", &args(&["BLPOP", "a", "x"])).is_err());
+        assert!(
+            parse(
+                "XREAD",
+                &args(&["XREAD", "BLOCK", "-5", "STREAMS", "s", "$"])
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn signal_wakes_registered_waiter_and_unblock_sets_reason() {
+        let reg = BlockingRegistry::default();
+        let w = reg.register(1, 0, &args(&["k"]));
+        reg.signal(&[(0, Bytes::from("other"))]);
+        reg.signal(&[(0, Bytes::from("k"))]);
+        // A permit is stored, so this completes immediately.
+        block_on_with_timeout(w.notified());
+        assert!(reg.unblock(1, Unblock::Error));
+        assert_eq!(w.unblock_reason(), Unblock::Error);
+        reg.unregister(1, 0, &args(&["k"]));
+        assert!(!reg.unblock(1, Unblock::Timeout));
+    }
+
+    fn block_on_with_timeout<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(1), f)
+                    .await
+                    .expect("waiter was not notified")
+            })
+    }
+}

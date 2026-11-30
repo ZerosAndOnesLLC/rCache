@@ -58,6 +58,11 @@ pub struct Database {
     /// the log never grows without a consumer.
     log_removals: bool,
     removed_log: Vec<Bytes>,
+    /// Keys that blocked clients wait on (refcounted), and those among them
+    /// modified since the last drain. Checked on every version bump; empty
+    /// (one branch) when no client is blocked.
+    watched: HashMap<Bytes, u32>,
+    ready: Vec<Bytes>,
 }
 
 impl Database {
@@ -74,7 +79,29 @@ impl Database {
             loading: false,
             log_removals: false,
             removed_log: Vec::new(),
+            watched: HashMap::new(),
+            ready: Vec::new(),
         }
+    }
+
+    /// Register interest in `key` for a blocked client.
+    pub fn watch_blocking(&mut self, key: &Bytes) {
+        *self.watched.entry(key.clone()).or_insert(0) += 1;
+    }
+
+    /// Drop one blocked client's interest in `key`.
+    pub fn unwatch_blocking(&mut self, key: &Bytes) {
+        if let Some(n) = self.watched.get_mut(key) {
+            *n -= 1;
+            if *n == 0 {
+                self.watched.remove(key);
+            }
+        }
+    }
+
+    /// Take watched keys modified since the last call.
+    pub fn take_ready(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.ready)
     }
 
     pub(crate) fn set_loading(&mut self, loading: bool) {
@@ -111,6 +138,9 @@ impl Database {
     fn bump_version(&mut self, key: &Bytes) {
         self.version_clock = self.version_clock.wrapping_add(1);
         self.versions.insert(key.clone(), self.version_clock);
+        if !self.watched.is_empty() && self.watched.contains_key(key) {
+            self.ready.push(key.clone());
+        }
     }
 
     /// Monotonic key version. Returns None if the key doesn't exist.
@@ -161,9 +191,7 @@ impl Database {
         }
         self.touch_lru(key);
         self.touch_lfu(key);
-
-        self.version_clock = self.version_clock.wrapping_add(1);
-        self.versions.insert(key.clone(), self.version_clock);
+        self.bump_version(key);
 
         use std::collections::hash_map::Entry;
         match self.data.entry(key.clone()) {
@@ -417,6 +445,9 @@ impl Database {
             // [C1] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
+            // The destination changed: WATCH and blocked clients must see it.
+            self.versions.remove(from);
+            self.bump_version(&to);
             true
         } else {
             false
@@ -439,6 +470,9 @@ impl Database {
         std::mem::swap(&mut self.lfu_map, &mut other.lfu_map);
         // [M4] Also swap used_memory
         std::mem::swap(&mut self.used_memory, &mut other.used_memory);
+        // Every watched key may now hold different data.
+        self.ready.extend(self.watched.keys().cloned());
+        other.ready.extend(other.watched.keys().cloned());
     }
 
     /// Copy a key to a destination. Returns false if source doesn't exist.
@@ -470,6 +504,7 @@ impl Database {
             // [C4] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
+            self.bump_version(&to);
             true
         } else {
             false

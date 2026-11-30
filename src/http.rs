@@ -495,6 +495,7 @@ async fn handle_command(
         start_time: state.start_time,
     };
     let result = state.registry.execute(&mut ctx);
+    crate::server::blocking::signal_ready(state, &mut store);
     if let Some(aof_args) = aof_args {
         let entries =
             crate::server::aof_log::command_entries(&mut store, 0, &cmd_name, &aof_args, &result);

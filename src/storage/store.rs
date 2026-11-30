@@ -59,6 +59,16 @@ impl Store {
         }
     }
 
+    /// Take keys that blocked clients wait on and that were modified since
+    /// the last call, as (db_index, key) pairs.
+    pub fn take_ready(&mut self) -> Vec<(usize, Bytes)> {
+        let mut out = Vec::new();
+        for (i, db) in self.databases.iter_mut().enumerate() {
+            out.extend(db.take_ready().into_iter().map(|k| (i, k)));
+        }
+        out
+    }
+
     /// Drain recorded implicit removals as (db_index, keys) pairs.
     pub fn take_removed(&mut self) -> Vec<(usize, Vec<Bytes>)> {
         self.databases

@@ -49,22 +49,22 @@ Missing aliases and deprecated commands (trivial to add):
 
 Replace non-blocking stubs with real blocking infrastructure:
 
-- [ ] Blocking waitlist in SharedState: `HashMap<(db_index, key), Vec<BlockedClient>>` — *not implemented (current commands are non-blocking)*
-- [ ] `BlockedClient` struct: client_id, oneshot sender, timeout, operation type — *not implemented (current commands are non-blocking)*
-- [ ] On LPUSH/RPUSH: check waitlist, wake first blocked client with the pushed value — *not implemented (current commands are non-blocking)*
-- [ ] On ZADD: check waitlist for BZPOPMIN/BZPOPMAX — *not implemented (current commands are non-blocking)*
-- [ ] On XADD: check waitlist for XREAD BLOCK/XREADGROUP BLOCK — *not implemented (current commands are non-blocking)*
-- [ ] Timeout handling: tokio::time::timeout wrapping the blocked wait — *not implemented (current commands are non-blocking)*
-- [ ] `BLPOP key [key ...] timeout` — full blocking implementation — *STUB: returns immediately, timeout ignored*
-- [ ] `BRPOP key [key ...] timeout` — *not implemented (current commands are non-blocking)*
-- [ ] `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout` — *not implemented (current commands are non-blocking)*
-- [ ] `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]` — *not implemented (current commands are non-blocking)*
-- [ ] `BZPOPMIN key [key ...] timeout` — *not implemented (current commands are non-blocking)*
-- [ ] `BZPOPMAX key [key ...] timeout` — *not implemented (current commands are non-blocking)*
-- [ ] `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]` — *not implemented (current commands are non-blocking)*
-- [ ] `XREAD ... BLOCK ms ...` — full blocking — *BLOCK arg parsed and ignored*
-- [ ] `XREADGROUP ... BLOCK ms ...` — full blocking — *BLOCK arg parsed and ignored*
-- [ ] `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]` — *not implemented*
+- [x] Blocking waitlist in SharedState: `HashMap<(db_index, key), Vec<BlockedClient>>` — *BlockingRegistry (server/blocking.rs)*
+- [x] `BlockedClient` struct: client_id, oneshot sender, timeout, operation type — *Waiter: Notify + CLIENT UNBLOCK reason*
+- [x] On LPUSH/RPUSH: check waitlist, wake first blocked client with the pushed value — *generic: version bump on watched key marks it ready; all waiters retry*
+- [x] On ZADD: check waitlist for BZPOPMIN/BZPOPMAX
+- [x] On XADD: check waitlist for XREAD BLOCK/XREADGROUP BLOCK
+- [x] Timeout handling: tokio::time::timeout wrapping the blocked wait — *sleep_until deadline; 0 = forever*
+- [x] `BLPOP key [key ...] timeout` — full blocking implementation
+- [x] `BRPOP key [key ...] timeout`
+- [x] `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout`
+- [x] `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]`
+- [x] `BZPOPMIN key [key ...] timeout`
+- [x] `BZPOPMAX key [key ...] timeout`
+- [x] `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]`
+- [x] `XREAD ... BLOCK ms ...` — full blocking — *`$` pinned at block time*
+- [x] `XREADGROUP ... BLOCK ms ...` — full blocking — *blocks only for `>`*
+- [x] `CLIENT UNBLOCK client-id [TIMEOUT|ERROR]`
 
 ### A4: Lua Scripting
 
