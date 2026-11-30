@@ -193,6 +193,23 @@ impl Database {
         self.data.insert(key, value);
     }
 
+    /// Store the result of a `*STORE` command at `key`: an empty collection
+    /// deletes the destination instead (Redis never keeps empty collections).
+    pub fn store_result(&mut self, key: Bytes, value: RedisObject) {
+        let empty = match &value {
+            RedisObject::List(l) => l.is_empty(),
+            RedisObject::Set(s) => s.is_empty(),
+            RedisObject::Hash(h) => h.is_empty(),
+            RedisObject::SortedSet(z) => z.members.is_empty(),
+            _ => false,
+        };
+        if empty {
+            self.remove(&key);
+        } else {
+            self.set(key, value);
+        }
+    }
+
     /// Set a value, keeping the existing expiration if any.
     pub fn set_keep_ttl(&mut self, key: Bytes, value: RedisObject) {
         self.touch_lru(&key);

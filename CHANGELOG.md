@@ -18,6 +18,10 @@
   `numreplicas > 0` the call waits out its timeout, as Redis does.
 
 ### Bug Fixes
+- `SINTERSTORE`, `SDIFFSTORE`, `SUNIONSTORE`, `ZUNIONSTORE`, `ZINTERSTORE`,
+  `ZDIFFSTORE`, `SORT ... STORE` and `BITOP` now delete the destination when the
+  result is empty instead of storing an empty collection/string.
+- `SORT` on a missing key now honours `STORE` (returns 0, deletes destination).
 - **AOF persistence reworked** — restarting from the AOF now reproduces the
   pre-restart dataset:
   - Replay runs every logged command through the normal command handlers

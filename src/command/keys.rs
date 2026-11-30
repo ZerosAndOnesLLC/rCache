@@ -400,7 +400,8 @@ pub fn cmd_sort(ctx: &mut CommandContext) -> RespValue {
             return RespValue::wrong_type();
         }
         Some(_) => return RespValue::wrong_type(),
-        None => return RespValue::array(vec![]),
+        // Missing key sorts as empty; options (incl. STORE) still apply.
+        None => Vec::new(),
     };
 
     let mut alpha = false;
@@ -480,7 +481,7 @@ pub fn cmd_sort(ctx: &mut CommandContext) -> RespValue {
     if let Some(dest) = store_dest {
         let list: std::collections::VecDeque<Bytes> = sorted.into_iter().collect();
         let len = list.len() as i64;
-        ctx.db().set(dest, RedisObject::List(list));
+        ctx.db().store_result(dest, RedisObject::List(list));
         RespValue::integer(len)
     } else {
         let items: Vec<RespValue> = sorted.into_iter().map(RespValue::bulk_string).collect();

@@ -807,7 +807,7 @@ fn zstore_op(ctx: &mut CommandContext, op: SetOp) -> RespValue {
     }
 
     let len = result.len() as i64;
-    ctx.db().set(dest, RedisObject::SortedSet(result));
+    ctx.db().store_result(dest, RedisObject::SortedSet(result));
     RespValue::integer(len)
 }
 

@@ -303,7 +303,7 @@ pub fn cmd_sdiffstore(ctx: &mut CommandContext) -> RespValue {
         result = result.difference(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().set(dest, RedisObject::Set(result));
+    ctx.db().store_result(dest, RedisObject::Set(result));
     RespValue::integer(len)
 }
 
@@ -339,7 +339,7 @@ pub fn cmd_sinterstore(ctx: &mut CommandContext) -> RespValue {
         result = result.intersection(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().set(dest, RedisObject::Set(result));
+    ctx.db().store_result(dest, RedisObject::Set(result));
     RespValue::integer(len)
 }
 
@@ -414,7 +414,7 @@ pub fn cmd_sunionstore(ctx: &mut CommandContext) -> RespValue {
         result = result.union(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().set(dest, RedisObject::Set(result));
+    ctx.db().store_result(dest, RedisObject::Set(result));
     RespValue::integer(len)
 }
 

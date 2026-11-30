@@ -71,3 +71,100 @@ fn expire_and_ttl() {
     let ttl: i64 = c.ttl("k").unwrap();
     assert_eq!(ttl, -1, "persist should clear ttl");
 }
+
+#[test]
+fn store_commands_delete_destination_on_empty_result() {
+    let s = Server::spawn();
+    let mut c = s.client().get_connection().unwrap();
+
+    let _: () = c.sadd("a", &["1", "2"]).unwrap();
+    let _: () = c.sadd("b", &["3"]).unwrap();
+    let _: () = c.zadd("za", "x", 1).unwrap();
+    let _: () = c.zadd("zb", "y", 1).unwrap();
+
+    let empty_cases: Vec<(&str, redis::Cmd)> = vec![
+        (
+            "SINTERSTORE",
+            redis::cmd("SINTERSTORE")
+                .arg("dest")
+                .arg("a")
+                .arg("b")
+                .clone(),
+        ),
+        (
+            "SDIFFSTORE",
+            redis::cmd("SDIFFSTORE")
+                .arg("dest")
+                .arg("a")
+                .arg("a")
+                .clone(),
+        ),
+        (
+            "SUNIONSTORE",
+            redis::cmd("SUNIONSTORE").arg("dest").arg("missing").clone(),
+        ),
+        (
+            "ZINTERSTORE",
+            redis::cmd("ZINTERSTORE")
+                .arg("dest")
+                .arg(2)
+                .arg("za")
+                .arg("zb")
+                .clone(),
+        ),
+        (
+            "ZDIFFSTORE",
+            redis::cmd("ZDIFFSTORE")
+                .arg("dest")
+                .arg(2)
+                .arg("za")
+                .arg("za")
+                .clone(),
+        ),
+        (
+            "ZUNIONSTORE",
+            redis::cmd("ZUNIONSTORE")
+                .arg("dest")
+                .arg(1)
+                .arg("missing")
+                .clone(),
+        ),
+        (
+            "SORT STORE",
+            redis::cmd("SORT")
+                .arg("missing")
+                .arg("STORE")
+                .arg("dest")
+                .clone(),
+        ),
+        (
+            "BITOP",
+            redis::cmd("BITOP")
+                .arg("AND")
+                .arg("dest")
+                .arg("missing")
+                .clone(),
+        ),
+    ];
+
+    for (name, cmd) in empty_cases {
+        // A pre-existing destination must be removed, not overwritten with an
+        // empty value.
+        let _: () = c.set("dest", "old").unwrap();
+        let n: i64 = cmd.query(&mut c).unwrap();
+        assert_eq!(n, 0, "{name}: result size");
+        let exists: bool = c.exists("dest").unwrap();
+        assert!(!exists, "{name}: empty result left a destination key");
+    }
+
+    // Non-empty results are still stored.
+    let n: i64 = redis::cmd("SUNIONSTORE")
+        .arg("dest")
+        .arg("a")
+        .arg("b")
+        .query(&mut c)
+        .unwrap();
+    assert_eq!(n, 3);
+    let card: i64 = c.scard("dest").unwrap();
+    assert_eq!(card, 3);
+}
