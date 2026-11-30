@@ -600,14 +600,83 @@ fn loads_and_saves_function_libraries() {
     drop(c);
     drop(s);
     let data = std::fs::read(dir.join("dump.rdb")).unwrap();
-    let first_select = data.iter().position(|&b| b == 0xFE).unwrap();
-    assert!(data[..first_select].contains(&245), "FUNCTION2 opcode");
+    assert!(functions_before_databases(&data), "FUNCTION2 opcode");
     let s = Server::spawn_in(Some(&dir), &["--dbfilename", "dump.rdb"]);
     let mut c = s.client().get_connection().unwrap();
     assert_eq!(function_libraries(&mut c), libs);
     exercise_functions(&mut c, "reloaded");
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Walk the records before the first database (AUX fields, functions) and
+/// report whether a FUNCTION2 record is among them. Parsing instead of
+/// searching for the SELECTDB byte: AUX values such as `ctime` can contain it.
+fn functions_before_databases(data: &[u8]) -> bool {
+    // A length-encoded string: returns the position after it.
+    fn skip_string(data: &[u8], mut i: usize) -> usize {
+        let first = data[i];
+        i += 1;
+        match first >> 6 {
+            0 => i + (first & 0x3F) as usize,
+            1 => i + 1 + (((first & 0x3F) as usize) << 8 | data[i] as usize),
+            2 => {
+                let len = if first == 0x80 {
+                    let n = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+                    i += 4;
+                    n
+                } else {
+                    let n = u64::from_be_bytes(data[i..i + 8].try_into().unwrap()) as usize;
+                    i += 8;
+                    n
+                };
+                i + len
+            }
+            _ => match first & 0x3F {
+                0 => i + 1,
+                1 => i + 2,
+                2 => i + 4,
+                3 => {
+                    // LZF: compressed length, original length, data.
+                    let (clen, j) = read_len(data, i);
+                    let (_, j) = read_len(data, j);
+                    j + clen
+                }
+                other => panic!("unknown string encoding {other}"),
+            },
+        }
+    }
+    fn read_len(data: &[u8], i: usize) -> (usize, usize) {
+        let first = data[i];
+        match first >> 6 {
+            0 => ((first & 0x3F) as usize, i + 1),
+            1 => (
+                (((first & 0x3F) as usize) << 8) | data[i + 1] as usize,
+                i + 2,
+            ),
+            _ if first == 0x80 => (
+                u32::from_be_bytes(data[i + 1..i + 5].try_into().unwrap()) as usize,
+                i + 5,
+            ),
+            _ => (
+                u64::from_be_bytes(data[i + 1..i + 9].try_into().unwrap()) as usize,
+                i + 9,
+            ),
+        }
+    }
+    let mut i = 9; // "REDIS0011" / "VALKEY081"
+    let mut found = false;
+    while i < data.len() {
+        match data[i] {
+            0xFA => i = skip_string(data, skip_string(data, i + 1)), // AUX key, value
+            0xF5 => {
+                found = true;
+                i = skip_string(data, i + 1); // FUNCTION2 library code
+            }
+            _ => break, // SELECTDB, EOF, ...
+        }
+    }
+    found
 }
 
 #[test]
