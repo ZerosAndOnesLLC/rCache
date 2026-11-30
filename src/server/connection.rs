@@ -560,28 +560,29 @@ impl Connection {
         }
 
         loop {
-            let (args, consumed) = match crate::protocol::request::parse(&self.buffer) {
-                crate::protocol::request::Request::Incomplete => return Ok(None),
-                crate::protocol::request::Request::Empty(n) => {
-                    // Empty line or zero-length multibulk: nothing to run.
-                    let _ = self.buffer.split_to(n);
-                    if self.buffer.is_empty() {
-                        return Ok(None);
+            let (args, consumed) =
+                match crate::protocol::request::parse_client(&self.buffer, self.authenticated) {
+                    crate::protocol::request::Request::Incomplete => return Ok(None),
+                    crate::protocol::request::Request::Empty(n) => {
+                        // Empty line or zero-length multibulk: nothing to run.
+                        let _ = self.buffer.split_to(n);
+                        if self.buffer.is_empty() {
+                            return Ok(None);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                crate::protocol::request::Request::Error(msg) => {
-                    // Redis replies and closes the connection: after a
-                    // protocol error the stream can't be resynchronised.
-                    self.buffer.clear();
-                    self.close_after_reply = true;
-                    return Ok(Some(Some(RespValue::error(format!(
-                        "ERR Protocol error: {}",
-                        msg
-                    )))));
-                }
-                crate::protocol::request::Request::Command(args, n) => (args, n),
-            };
+                    crate::protocol::request::Request::Error(msg) => {
+                        // Redis replies and closes the connection: after a
+                        // protocol error the stream can't be resynchronised.
+                        self.buffer.clear();
+                        self.close_after_reply = true;
+                        return Ok(Some(Some(RespValue::error(format!(
+                            "ERR Protocol error: {}",
+                            msg
+                        )))));
+                    }
+                    crate::protocol::request::Request::Command(args, n) => (args, n),
+                };
             {
                 // Query-buffer size while this command runs (CLIENT LIST qbuf).
                 self.report_query_buffer();

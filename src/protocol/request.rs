@@ -36,18 +36,30 @@ fn parse_i64(s: &[u8]) -> Option<i64> {
     std::str::from_utf8(s).ok()?.parse().ok()
 }
 
-pub fn parse(buf: &[u8]) -> Request {
+/// Largest multibulk count / bulk length accepted from a client that has
+/// not authenticated (as in Redis).
+const UNAUTH_MAX_ARGS: i64 = 10;
+const UNAUTH_MAX_BULK: i64 = 16384;
+
+#[cfg(test)]
+fn parse(buf: &[u8]) -> Request {
+    parse_client(buf, true)
+}
+
+/// Parse a request; `authenticated` false applies Redis's tighter limits
+/// for clients that have not authenticated yet.
+pub fn parse_client(buf: &[u8], authenticated: bool) -> Request {
     if buf.is_empty() {
         return Request::Incomplete;
     }
     if buf[0] == b'*' {
-        parse_multibulk(buf)
+        parse_multibulk(buf, authenticated)
     } else {
         parse_inline(buf)
     }
 }
 
-fn parse_multibulk(buf: &[u8]) -> Request {
+fn parse_multibulk(buf: &[u8], authenticated: bool) -> Request {
     let Some(eol) = find_crlf(buf, 0) else {
         return if buf.len() > INLINE_MAX {
             Request::Error("too big mbulk count string".into())
@@ -59,6 +71,9 @@ fn parse_multibulk(buf: &[u8]) -> Request {
         Some(n) if n <= i32::MAX as i64 => n,
         _ => return Request::Error("invalid multibulk length".into()),
     };
+    if !authenticated && count > UNAUTH_MAX_ARGS {
+        return Request::Error("unauthenticated multibulk length".into());
+    }
     let mut pos = eol + 2;
     if count <= 0 {
         return Request::Empty(pos);
@@ -82,6 +97,9 @@ fn parse_multibulk(buf: &[u8]) -> Request {
             Some(n) if (0..=MAX_BULK).contains(&n) => n as usize,
             _ => return Request::Error("invalid bulk length".into()),
         };
+        if !authenticated && len as i64 > UNAUTH_MAX_BULK {
+            return Request::Error("unauthenticated bulk length".into());
+        }
         let start = eol + 2;
         if buf.len() < start + len + 2 {
             return Request::Incomplete;
@@ -208,6 +226,16 @@ mod tests {
     #[test]
     fn multibulk() {
         assert_eq!(parse(b"*1\r\n$4\r\nPING\r\n"), cmd(&["PING"], 14));
+        // Clients that haven't authenticated get tighter limits.
+        assert_eq!(
+            parse_client(b"*100\r\n", false),
+            Request::Error("unauthenticated multibulk length".into())
+        );
+        assert_eq!(
+            parse_client(b"*1\r\n$100000000\r\n", false),
+            Request::Error("unauthenticated bulk length".into())
+        );
+        assert_eq!(parse_client(b"*100\r\n", true), Request::Incomplete);
         assert_eq!(parse(b"*1\r\n$4\r\nPI"), Request::Incomplete);
         assert_eq!(parse(b"*-10\r\n"), Request::Empty(6));
         assert_eq!(
