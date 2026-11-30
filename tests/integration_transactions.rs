@@ -82,6 +82,14 @@ fn exec_writes_are_logged_to_aof_and_survive_restart() {
         .unwrap()
         .as_nanos();
     let aof = format!("target/exec-aof-{}-{}.aof", std::process::id(), nanos);
+    // Removes the AOF even if an assertion panics.
+    struct Cleanup<'a>(&'a str);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _cleanup = Cleanup(&aof);
     let args = [
         "--appendonly",
         "yes",
@@ -128,6 +136,4 @@ fn exec_writes_are_logged_to_aof_and_survive_restart() {
         let l: Vec<String> = c.lrange("tx:list", 0, -1).unwrap();
         assert_eq!(l, vec!["a", "b"]);
     }
-
-    let _ = std::fs::remove_file(&aof);
 }
