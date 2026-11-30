@@ -72,6 +72,28 @@ impl Store {
         out
     }
 
+    /// Take the keyspace notifications recorded since the last call, in the
+    /// order they happened, as (db_index, event, key).
+    pub fn take_events(&mut self) -> Vec<crate::notification::Event> {
+        if !crate::notification::may_have_events() {
+            return Vec::new();
+        }
+        let mut tagged: Vec<(u64, crate::notification::Event)> = Vec::new();
+        let mut dbs_with_events = 0;
+        for (i, db) in self.databases.iter_mut().enumerate() {
+            let events = db.take_events();
+            if !events.is_empty() {
+                dbs_with_events += 1;
+                tagged.extend(events.into_iter().map(|(seq, ev, key)| (seq, (i, ev, key))));
+            }
+        }
+        // Events of one database are already in order.
+        if dbs_with_events > 1 {
+            tagged.sort_by_key(|(seq, _)| *seq);
+        }
+        tagged.into_iter().map(|(_, e)| e).collect()
+    }
+
     /// Drain recorded implicit removals as (db_index, keys) pairs.
     pub fn take_removed(&mut self) -> Vec<(usize, Vec<Bytes>)> {
         self.databases

@@ -116,6 +116,6 @@ The full list of recognised commands is generated from the source on the
 | Cuckoo filters (`CF.*`) | No | |
 | Rate limiting (`RATELIMIT.*`) | Yes | Sliding window and token bucket |
 | HTTP API and Prometheus metrics | Yes | No CORS headers |
-| Keyspace notifications | No | |
+| Keyspace notifications | Yes | All Redis 7.2 classes (`KEg$lshzxetmdnA`); module (`d`) events are never emitted |
 | Namespaces (`NAMESPACE`) | Accepted | Does not isolate keys yet |
 | Time series (`TS.*`), vector search (`VEC.*`) | No | Planned |

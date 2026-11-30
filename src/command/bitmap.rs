@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
 use bytes::Bytes;
@@ -70,6 +71,7 @@ pub fn cmd_setbit(ctx: &mut CommandContext) -> RespValue {
     let db = ctx.db();
     db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
     db.mark_raw_string(&key);
+    db.notify(notify::STRING, "setbit", &key);
     RespValue::integer(old_bit as i64)
 }
 
@@ -358,11 +360,14 @@ pub fn cmd_bitop(ctx: &mut CommandContext) -> RespValue {
     }
 
     let len = result.len() as i64;
+    let db = ctx.db();
     if result.is_empty() {
-        ctx.db().remove(&destkey);
+        if db.remove(&destkey).is_some() {
+            db.notify(notify::GENERIC, "del", &destkey);
+        }
     } else {
-        ctx.db()
-            .set(destkey, RedisObject::String(Bytes::from(result)));
+        db.set(destkey.clone(), RedisObject::String(Bytes::from(result)));
+        db.notify(notify::STRING, "set", &destkey);
     }
     RespValue::integer(len)
 }
@@ -532,6 +537,8 @@ fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
     let mut data = get_or_create_string(ctx, &key);
     let orig_len = data.len();
     let mut changed = false;
+    // Successful SET/INCRBY operations (Redis notifies when there are any).
+    let mut write_ops = 0usize;
     let mut results = Vec::with_capacity(steps.len());
     for s in &steps {
         let old = read_bits(&data, s.offset, s.bits, s.signed);
@@ -571,6 +578,7 @@ fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
                     results.push(RespValue::Null);
                 } else {
                     write_bits(&mut data, s.offset, s.bits, new);
+                    write_ops += 1;
                     changed |= read_bits(&data, s.offset, s.bits, s.signed) != old;
                     results.push(RespValue::integer(reply));
                 }
@@ -594,6 +602,9 @@ fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
             let db = ctx.db();
             db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
             db.mark_raw_string(&key);
+        }
+        if write_ops > 0 {
+            ctx.notify(notify::STRING, "setbit", &key);
         }
     }
     RespValue::array(results)

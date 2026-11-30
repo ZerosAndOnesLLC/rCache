@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::{RedisObject, SetValue};
 use bytes::Bytes;
@@ -41,12 +42,14 @@ fn ensure_set<'a>(ctx: &'a mut CommandContext, key: &Bytes) -> Result<&'a mut Se
     }
 }
 
+/// Delete `key` if it holds an empty set, emitting `del`.
 fn cleanup_empty_set(ctx: &mut CommandContext, key: &Bytes) {
     let db = ctx.db();
     if let Some(RedisObject::Set(s)) = db.get(key)
         && s.is_empty()
     {
         db.remove(key);
+        db.notify(notify::GENERIC, "del", key);
     }
 }
 
@@ -65,6 +68,9 @@ pub fn cmd_sadd(ctx: &mut CommandContext) -> RespValue {
         }
     }
     ctx.db().record_changes(added as u64);
+    if added > 0 {
+        ctx.notify(notify::SET, "sadd", &key);
+    }
     RespValue::integer(added)
 }
 
@@ -80,6 +86,9 @@ pub fn cmd_srem(ctx: &mut CommandContext) -> RespValue {
                 }
             }
             ctx.db().record_changes(removed as u64);
+            if removed > 0 {
+                ctx.notify(notify::SET, "srem", &key);
+            }
             cleanup_empty_set(ctx, &key);
             RespValue::integer(removed)
         }
@@ -233,6 +242,7 @@ pub fn cmd_spop(ctx: &mut CommandContext) -> RespValue {
                 None => {
                     let member = set.iter().choose(&mut rng).unwrap().clone();
                     set.remove(&member);
+                    ctx.notify(notify::SET, "spop", &key);
                     cleanup_empty_set(ctx, &key);
                     RespValue::bulk_string(member)
                 }
@@ -245,6 +255,9 @@ pub fn cmd_spop(ctx: &mut CommandContext) -> RespValue {
                         .collect();
                     for m in &to_pop {
                         set.remove(m);
+                    }
+                    if !to_pop.is_empty() {
+                        ctx.notify(notify::SET, "spop", &key);
                     }
                     cleanup_empty_set(ctx, &key);
                     RespValue::array(to_pop.into_iter().map(RespValue::bulk_string).collect())
@@ -303,7 +316,12 @@ pub fn cmd_sdiffstore(ctx: &mut CommandContext) -> RespValue {
         result = result.difference(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::Set(result.into()));
+    ctx.db().store_result(
+        dest,
+        RedisObject::Set(result.into()),
+        notify::SET,
+        "sdiffstore",
+    );
     RespValue::integer(len)
 }
 
@@ -339,7 +357,12 @@ pub fn cmd_sinterstore(ctx: &mut CommandContext) -> RespValue {
         result = result.intersection(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::Set(result.into()));
+    ctx.db().store_result(
+        dest,
+        RedisObject::Set(result.into()),
+        notify::SET,
+        "sinterstore",
+    );
     RespValue::integer(len)
 }
 
@@ -411,7 +434,12 @@ pub fn cmd_sunionstore(ctx: &mut CommandContext) -> RespValue {
         result = result.union(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::Set(result.into()));
+    ctx.db().store_result(
+        dest,
+        RedisObject::Set(result.into()),
+        notify::SET,
+        "sunionstore",
+    );
     RespValue::integer(len)
 }
 
@@ -440,6 +468,7 @@ pub fn cmd_smove(ctx: &mut CommandContext) -> RespValue {
     if let Some(RedisObject::Set(s)) = db.get_mut(&src) {
         s.remove(&member);
     }
+    ctx.notify(notify::SET, "srem", &src);
     cleanup_empty_set(ctx, &src);
 
     // Only touch the destination when the member is actually added, so a
@@ -451,6 +480,7 @@ pub fn cmd_smove(ctx: &mut CommandContext) -> RespValue {
             }
             Err(e) => return e,
         }
+        ctx.notify(notify::SET, "sadd", &dst);
     }
     RespValue::integer(1)
 }

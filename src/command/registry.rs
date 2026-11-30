@@ -18,6 +18,12 @@ impl<'a> CommandContext<'a> {
     pub fn db(&mut self) -> &mut crate::storage::Database {
         self.store.db_mut(self.db_index)
     }
+
+    /// Record a keyspace notification for `key` in the current database.
+    #[inline]
+    pub fn notify(&mut self, class: u32, event: &'static str, key: &Bytes) {
+        self.store.db_mut(self.db_index).notify(class, event, key);
+    }
 }
 
 type CommandHandler = fn(&mut CommandContext) -> RespValue;
@@ -55,7 +61,15 @@ impl CommandRegistry {
 
     pub fn execute(&self, ctx: &mut CommandContext) -> RespValue {
         match self.lookup(&ctx.args) {
-            Ok(entry) => (entry.handler)(ctx),
+            Ok(entry) => {
+                // Key misses of write commands emit no `keymiss` (only
+                // checked while that event class is enabled).
+                let write = crate::notification::enabled(crate::notification::KEY_MISS)
+                    && crate::persistence::propagate::is_write_command(
+                        &String::from_utf8_lossy(&ctx.args[0]).to_ascii_uppercase(),
+                    );
+                crate::notification::with_write_lookups(write, || (entry.handler)(ctx))
+            }
             Err(e) => e,
         }
     }

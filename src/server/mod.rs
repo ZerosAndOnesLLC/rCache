@@ -491,6 +491,7 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
+                crate::notification::flush(&expire_state, &mut store).await;
                 if expire_state.aof_active {
                     let removed = aof_log::drain_removed(&mut store);
                     aof_log::append(&expire_state, &removed, false).await;

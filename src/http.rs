@@ -376,6 +376,8 @@ async fn handle_put_key(
         key_bytes.clone(),
         crate::storage::RedisObject::String(value.clone()),
     );
+    db.notify(crate::notification::STRING, "set", &key_bytes);
+    crate::notification::flush(state, &mut store).await;
     if state.aof_active {
         let args = [Bytes::from_static(b"SET"), key_bytes, value];
         let entries =
@@ -405,10 +407,12 @@ async fn handle_delete_key(
     let mut store = state.store.lock().await;
     let db = store.db_mut(0);
     let deleted = if db.remove(&key_bytes).is_some() {
+        db.notify(crate::notification::GENERIC, "del", &key_bytes);
         1
     } else {
         0
     };
+    crate::notification::flush(state, &mut store).await;
     if state.aof_active {
         let args = [Bytes::from_static(b"DEL"), key_bytes];
         let result = RespValue::integer(deleted);
@@ -495,6 +499,7 @@ async fn handle_command(
     };
     let result = state.registry.execute(&mut ctx);
     crate::server::blocking::signal_ready(state, &mut store);
+    crate::notification::flush(state, &mut store).await;
     if let Some(aof_args) = aof_args {
         let entries =
             crate::server::aof_log::command_entries(&mut store, 0, &cmd_name, &aof_args, &result);

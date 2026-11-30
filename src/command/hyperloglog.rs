@@ -7,6 +7,7 @@
 //! values are detected the same way, and cardinalities match Redis'.
 
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
 use bytes::Bytes;
@@ -388,6 +389,7 @@ pub fn cmd_pfadd(ctx: &mut CommandContext) -> RespValue {
     if updated {
         hll.invalidate_cache();
         store(ctx, &key, &hll);
+        ctx.notify(notify::STRING, "pfadd", &key);
     }
     RespValue::integer(updated as i64)
 }
@@ -457,6 +459,7 @@ pub fn cmd_pfmerge(ctx: &mut CommandContext) -> RespValue {
     }
     hll.invalidate_cache();
     store(ctx, &dest, &hll);
+    ctx.notify(notify::STRING, "pfadd", &dest);
     RespValue::ok()
 }
 

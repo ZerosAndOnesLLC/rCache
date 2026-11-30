@@ -4,6 +4,7 @@
 //! sets as inputs, scoring their members 1).
 
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
 use crate::storage::types::{ScoreKey, SortedSetData};
@@ -66,12 +67,24 @@ fn peek_zset(ctx: &mut CommandContext, key: &Bytes) -> Result<bool, RespValue> {
     }
 }
 
-fn cleanup_empty_zset(ctx: &mut CommandContext, key: &Bytes) {
+/// Delete `key` if it holds an empty sorted set. Returns true if deleted.
+fn cleanup_empty_zset(ctx: &mut CommandContext, key: &Bytes) -> bool {
     let db = ctx.db();
     if let Some(RedisObject::SortedSet(z)) = db.get(key)
         && z.is_empty()
     {
         db.remove(key);
+        return true;
+    }
+    false
+}
+
+/// After removing members: emit `event`, then delete an emptied set
+/// (emitting `del`).
+fn after_removal(ctx: &mut CommandContext, key: &Bytes, event: &'static str) {
+    ctx.notify(notify::ZSET, event, key);
+    if cleanup_empty_zset(ctx, key) {
+        ctx.notify(notify::GENERIC, "del", key);
     }
 }
 
@@ -426,7 +439,12 @@ fn zrange_generic(
             for (m, s) in items {
                 result.insert(m, s);
             }
-            ctx.db().store_result(dst, RedisObject::SortedSet(result));
+            ctx.db().store_result(
+                dst,
+                RedisObject::SortedSet(result),
+                notify::ZSET,
+                "zrangestore",
+            );
             RespValue::integer(n)
         }
     }
@@ -536,7 +554,12 @@ fn zremrange_generic(ctx: &mut CommandContext, rangetype: RangeType) -> RespValu
             z.remove(m);
         }
     }
-    cleanup_empty_zset(ctx, &key);
+    let event = match rangetype {
+        RangeType::Score => "zremrangebyscore",
+        RangeType::Lex => "zremrangebylex",
+        _ => "zremrangebyrank",
+    };
+    after_removal(ctx, &key, event);
     RespValue::integer(to_remove.len() as i64)
 }
 
@@ -674,6 +697,9 @@ fn zadd_generic(ctx: &mut CommandContext, force_incr: bool) -> RespValue {
     if added == 0 {
         cleanup_empty_zset(ctx, &key);
     }
+    if added > 0 || updated > 0 {
+        ctx.notify(notify::ZSET, if incr { "zincr" } else { "zadd" }, &key);
+    }
     if nan {
         return RespValue::error("ERR resulting score is not a number (NaN)");
     }
@@ -706,7 +732,9 @@ pub fn cmd_zrem(ctx: &mut CommandContext) -> RespValue {
         }
     }
     ctx.db().record_changes(removed as u64);
-    cleanup_empty_zset(ctx, &key);
+    if removed > 0 {
+        after_removal(ctx, &key, "zrem");
+    }
     RespValue::integer(removed)
 }
 
@@ -817,7 +845,15 @@ fn pop_n(ctx: &mut CommandContext, key: &Bytes, wh: Where, count: usize) -> Vec<
             }
         }
     }
-    cleanup_empty_zset(ctx, key);
+    if out.is_empty() {
+        cleanup_empty_zset(ctx, key);
+    } else {
+        let event = match wh {
+            Where::Min => "zpopmin",
+            Where::Max => "zpopmax",
+        };
+        after_removal(ctx, key, event);
+    }
     out
 }
 
@@ -1231,7 +1267,13 @@ fn zsetop_generic(
     match output {
         Output::Store(dst) => {
             let n = zset.len() as i64;
-            ctx.db().store_result(dst, RedisObject::SortedSet(zset));
+            let event = match op {
+                SetOp::Union => "zunionstore",
+                SetOp::Inter => "zinterstore",
+                SetOp::Diff => "zdiffstore",
+            };
+            ctx.db()
+                .store_result(dst, RedisObject::SortedSet(zset), notify::ZSET, event);
             RespValue::integer(n)
         }
         _ => format_items(

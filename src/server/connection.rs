@@ -1190,6 +1190,7 @@ impl Connection {
         self.db_index = ctx.db_index;
 
         super::blocking::signal_ready(&self.state, &mut store);
+        crate::notification::flush(&self.state, &mut store).await;
 
         // Log to the AOF while still holding the store lock so AOF order
         // matches execution order across connections. Reads are included:
@@ -1299,9 +1300,11 @@ impl Connection {
                         && compute_key_version(db, &item.key) == item.version
                         && db.remove(&item.key).is_some()
                     {
+                        db.notify(crate::notification::GENERIC, "del", &item.key);
                         deleted.push(item.key.clone());
                     }
                 }
+                crate::notification::flush(&self.state, &mut store).await;
                 if self.state.aof_active {
                     let mut entries = super::aof_log::drain_removed(&mut store);
                     if !deleted.is_empty() {
@@ -2624,6 +2627,7 @@ impl Connection {
         }
 
         super::blocking::signal_ready(&self.state, &mut store);
+        crate::notification::flush(&self.state, &mut store).await;
 
         // Appended as MULTI ... EXEC while the store lock is held, so replay
         // applies the transaction atomically and in execution order.

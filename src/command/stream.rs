@@ -4,6 +4,7 @@ use bytes::Bytes;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::stream::{AppendError, TrimArgs, TrimStrategy};
 use crate::storage::types::{
@@ -209,14 +210,21 @@ fn lookup_ro<'a>(
 }
 
 /// Make sure `consumer` exists in `group` (`streamCreateConsumer`) and mark
-/// it as seen now.
-fn touch_consumer(group: &mut ConsumerGroup, consumer: &Bytes, now: u64) {
+/// it as seen now. Returns true if the consumer was created.
+fn touch_consumer(group: &mut ConsumerGroup, consumer: &Bytes, now: u64) -> bool {
+    let mut created = false;
     group
         .consumers
         .entry(consumer.clone())
-        .or_insert_with(|| ConsumerData::new(now))
+        .or_insert_with(|| {
+            created = true;
+            ConsumerData::new(now)
+        })
         .seen_time = now;
+    created
 }
+
+const CREATECONSUMER: &str = "xgroup-createconsumer";
 
 /// Remove the PEL entry `id` from the group and its owner.
 fn remove_nack(group: &mut ConsumerGroup, id: &StreamId) {
@@ -419,8 +427,10 @@ pub fn cmd_xadd(ctx: &mut CommandContext) -> RespValue {
             };
         }
     };
-    if let Some(trim) = &parsed.trim {
-        s.trim(trim);
+    let trimmed = parsed.trim.as_ref().is_some_and(|t| s.trim(t) > 0);
+    ctx.notify(notify::STREAM, "xadd", &key);
+    if trimmed {
+        ctx.notify(notify::STREAM, "xtrim", &key);
     }
     id_reply(&id)
 }
@@ -541,6 +551,7 @@ pub fn cmd_xdel(ctx: &mut CommandContext) -> RespValue {
         } else if first_entry && let Some(first) = s.entries.keys().next() {
             s.first_id = first.clone();
         }
+        ctx.notify(notify::STREAM, "xdel", &args[1]);
     }
     RespValue::integer(deleted)
 }
@@ -559,6 +570,9 @@ pub fn cmd_xtrim(ctx: &mut CommandContext) -> RespValue {
         Err(e) => return e,
     };
     let deleted = parsed.trim.as_ref().map(|t| s.trim(t)).unwrap_or(0);
+    if deleted > 0 {
+        ctx.notify(notify::STREAM, "xtrim", &args[1]);
+    }
     RespValue::integer(deleted as i64)
 }
 
@@ -788,6 +802,7 @@ fn xread_generic(ctx: &mut CommandContext, xreadgroup: bool) -> RespValue {
     let now = now_ms();
     let count = count as usize;
     let mut results = Vec::new();
+    let mut created_consumers: Vec<Bytes> = Vec::new();
     for (idx, gt) in ids.into_iter().enumerate() {
         let key = args[streams_arg + idx].clone();
         let entries = match (&groupname, &consumername) {
@@ -798,7 +813,9 @@ fn xread_generic(ctx: &mut CommandContext, xreadgroup: bool) -> RespValue {
                 let Some(group) = s.groups.get_mut(g) else {
                     continue;
                 };
-                touch_consumer(group, consumer, now);
+                if touch_consumer(group, consumer, now) {
+                    created_consumers.push(key.clone());
+                }
                 let last_delivered = group.last_delivered.clone();
                 match gt {
                     Some(id) => {
@@ -842,6 +859,9 @@ fn xread_generic(ctx: &mut CommandContext, xreadgroup: bool) -> RespValue {
         }
     }
 
+    for key in &created_consumers {
+        ctx.notify(notify::STREAM, CREATECONSUMER, key);
+    }
     if results.is_empty() {
         RespValue::NullArray
     } else {
@@ -976,6 +996,7 @@ pub fn cmd_xgroup(ctx: &mut CommandContext) -> RespValue {
             }
             s.groups
                 .insert(grpname, ConsumerGroup::with_entries_read(id, entries_read));
+            ctx.notify(notify::STREAM, "xgroup-create", &key);
             RespValue::ok()
         }
         "setid" if argc == 5 || argc == 7 => {
@@ -994,13 +1015,20 @@ pub fn cmd_xgroup(ctx: &mut CommandContext) -> RespValue {
                 Some(g) => {
                     g.last_delivered = id;
                     g.entries_read = entries_read;
+                    ctx.notify(notify::STREAM, "xgroup-setid", &key);
                     RespValue::ok()
                 }
                 None => no_group(),
             }
         }
         "destroy" => match lookup(ctx, &key) {
-            Ok(Lookup::Found(s)) => RespValue::integer(s.groups.remove(&grpname).is_some() as i64),
+            Ok(Lookup::Found(s)) => {
+                let destroyed = s.groups.remove(&grpname).is_some();
+                if destroyed {
+                    ctx.notify(notify::STREAM, "xgroup-destroy", &key);
+                }
+                RespValue::integer(destroyed as i64)
+            }
             _ => RespValue::integer(0),
         },
         "createconsumer" => {
@@ -1015,6 +1043,7 @@ pub fn cmd_xgroup(ctx: &mut CommandContext) -> RespValue {
                 std::collections::btree_map::Entry::Occupied(_) => RespValue::integer(0),
                 std::collections::btree_map::Entry::Vacant(e) => {
                     e.insert(ConsumerData::new(now_ms()));
+                    ctx.notify(notify::STREAM, CREATECONSUMER, &key);
                     RespValue::integer(1)
                 }
             }
@@ -1031,6 +1060,7 @@ pub fn cmd_xgroup(ctx: &mut CommandContext) -> RespValue {
                     for id in &c.pel {
                         g.pel.remove(id);
                     }
+                    ctx.notify(notify::STREAM, "xgroup-delconsumer", &key);
                     RespValue::integer(c.pel.len() as i64)
                 }
                 None => RespValue::integer(0),
@@ -1103,6 +1133,7 @@ pub fn cmd_xsetid(ctx: &mut CommandContext) -> RespValue {
     if !max_xdel_id.is_zero() {
         s.max_deleted_entry_id = max_xdel_id;
     }
+    ctx.notify(notify::STREAM, "xsetid", &args[1]);
     RespValue::ok()
 }
 
@@ -1350,7 +1381,7 @@ pub fn cmd_xclaim(ctx: &mut CommandContext) -> RespValue {
     if last_id > group.last_delivered {
         group.last_delivered = last_id;
     }
-    touch_consumer(group, &consumer, now as u64);
+    let created = touch_consumer(group, &consumer, now as u64);
 
     let mut out = Vec::new();
     for id in ids {
@@ -1397,6 +1428,9 @@ pub fn cmd_xclaim(ctx: &mut CommandContext) -> RespValue {
         } else if let Some(fields) = s.entries.get(&id) {
             out.push(format_entry(&id, fields));
         }
+    }
+    if created {
+        ctx.notify(notify::STREAM, CREATECONSUMER, &args[1]);
     }
     RespValue::array(out)
 }
@@ -1455,7 +1489,7 @@ pub fn cmd_xautoclaim(ctx: &mut CommandContext) -> RespValue {
     let Some(group) = s.groups.get_mut(&args[2]) else {
         return nogroup();
     };
-    touch_consumer(group, &consumer, now);
+    let created = touch_consumer(group, &consumer, now);
 
     let keys: Vec<StreamId> = group.pel.range(start..).map(|(k, _)| k.clone()).collect();
     let mut attempts = count.saturating_mul(ATTEMPTS_FACTOR);
@@ -1502,6 +1536,9 @@ pub fn cmd_xautoclaim(ctx: &mut CommandContext) -> RespValue {
         }
     }
     let endid = keys.get(i).cloned().unwrap_or_else(StreamId::zero);
+    if created {
+        ctx.notify(notify::STREAM, CREATECONSUMER, &args[1]);
+    }
     RespValue::array(vec![
         id_reply(&endid),
         RespValue::array(claimed),

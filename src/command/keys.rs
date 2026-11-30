@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::clock;
 use bytes::Bytes;
@@ -8,7 +9,10 @@ pub fn cmd_del(ctx: &mut CommandContext) -> RespValue {
     let mut count = 0i64;
     let db = ctx.store.db_mut(ctx.db_index);
     for key in &ctx.args[1..] {
+        // A logically expired key is expired (not deleted) first.
+        db.expire_if_needed(key);
         if db.remove(key).is_some() {
+            db.notify(notify::GENERIC, "del", key);
             count += 1;
         }
     }
@@ -107,8 +111,10 @@ fn expire_generic(ctx: &mut CommandContext, cmd: &str, seconds: bool, relative: 
 
     if when <= clock::now_unix_ms() && !db.is_loading() {
         db.remove(&key);
+        db.notify(notify::GENERIC, "del", &key);
     } else {
         db.set_expire(&key, clock::unix_ms_to_instant(when));
+        db.notify(notify::GENERIC, "expire", &key);
     }
     RespValue::integer(1)
 }
@@ -148,7 +154,8 @@ pub fn cmd_pttl(ctx: &mut CommandContext) -> RespValue {
 
 pub fn cmd_persist(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
-    if ctx.db().persist(&key) {
+    if ctx.db().exists(&key) && ctx.db().persist(&key) {
+        ctx.notify(notify::GENERIC, "persist", &key);
         RespValue::integer(1)
     } else {
         RespValue::integer(0)
@@ -188,7 +195,18 @@ pub fn cmd_type(ctx: &mut CommandContext) -> RespValue {
 pub fn cmd_rename(ctx: &mut CommandContext) -> RespValue {
     let from = ctx.args[1].clone();
     let to = ctx.args[2].clone();
-    if ctx.db().rename(&from, to) {
+    let db = ctx.db();
+    if from == to {
+        // Renaming a key to itself changes nothing.
+        return if db.exists(&from) {
+            RespValue::ok()
+        } else {
+            RespValue::error("ERR no such key")
+        };
+    }
+    if db.rename(&from, to.clone()) {
+        db.notify(notify::GENERIC, "rename_from", &from);
+        db.notify(notify::GENERIC, "rename_to", &to);
         RespValue::ok()
     } else {
         RespValue::error("ERR no such key")
@@ -205,7 +223,9 @@ pub fn cmd_renamenx(ctx: &mut CommandContext) -> RespValue {
     if db.exists(&to) {
         return RespValue::integer(0);
     }
-    db.rename(&from, to);
+    db.rename(&from, to.clone());
+    db.notify(notify::GENERIC, "rename_from", &from);
+    db.notify(notify::GENERIC, "rename_to", &to);
     RespValue::integer(1)
 }
 
@@ -353,7 +373,12 @@ pub fn cmd_copy(ctx: &mut CommandContext) -> RespValue {
     }
 
     if src_db == dst_db {
-        return RespValue::integer(ctx.db().copy_key(&from, to, replace) as i64);
+        let db = ctx.db();
+        let copied = db.copy_key(&from, to.clone(), replace);
+        if copied {
+            db.notify(notify::GENERIC, "copy_to", &to);
+        }
+        return RespValue::integer(copied as i64);
     }
 
     let src = ctx.store.db_mut(src_db);
@@ -377,6 +402,7 @@ pub fn cmd_copy(ctx: &mut CommandContext) -> RespValue {
     if raw {
         dst.mark_raw_string(&to);
     }
+    dst.notify(notify::GENERIC, "copy_to", &to);
     RespValue::integer(1)
 }
 
@@ -407,30 +433,26 @@ pub fn cmd_move(ctx: &mut CommandContext) -> RespValue {
         return RespValue::error("ERR source and destination objects are the same");
     }
 
+    if !ctx.db().exists(&key) || ctx.store.db_mut(target_db).exists(&key) {
+        return RespValue::integer(0);
+    }
     // Capture the expiry before removing from source
     let src_db = ctx.store.db_mut(ctx.db_index);
     let expiry = src_db.get_expire(&key);
-    let obj = match src_db.remove(&key) {
-        Some(o) => o,
-        None => return RespValue::integer(0),
+    let Some(obj) = src_db.remove(&key) else {
+        return RespValue::integer(0);
     };
 
     let dst_db = ctx.store.db_mut(target_db);
-    if dst_db.exists(&key) {
-        // Key exists in destination -- restore data AND expiry to source
-        let src_db = ctx.store.db_mut(ctx.db_index);
-        src_db.set(key.clone(), obj);
-        if let Some(exp) = expiry {
-            src_db.set_expire(&key, exp);
-        }
-        return RespValue::integer(0);
-    }
-
     dst_db.set(key.clone(), obj);
     // Transfer the expiry to the destination db
     if let Some(exp) = expiry {
         dst_db.set_expire(&key, exp);
     }
+    ctx.notify(notify::GENERIC, "move_from", &key);
+    ctx.store
+        .db_mut(target_db)
+        .notify(notify::GENERIC, "move_to", &key);
     RespValue::integer(1)
 }
 
@@ -528,13 +550,17 @@ pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
             ttl
         };
         if remaining_ms <= 0 {
-            ctx.db().remove(&key);
+            if ctx.db().remove(&key).is_some() {
+                ctx.notify(notify::GENERIC, "del", &key);
+            }
             return RespValue::ok();
         }
         Some(Instant::now() + Duration::from_millis(remaining_ms as u64))
     };
 
     let db = ctx.db();
+    // REPLACE deletes the old key: the restored one is a new key.
+    db.remove(&key);
     db.set(key.clone(), value);
     if let Some(when) = expire_at {
         db.set_expire(&key, when);
@@ -545,5 +571,6 @@ pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
     if let Some(f) = freq {
         db.set_lfu(&key, f);
     }
+    db.notify(notify::GENERIC, "restore", &key);
     RespValue::ok()
 }

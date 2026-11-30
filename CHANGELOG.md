@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Features
+- **Keyspace notifications** — `CONFIG SET notify-keyspace-events` now publishes
+  `__keyspace@<db>__:<key>` / `__keyevent@<db>__:<event>` messages with the
+  event names, classes and order of Redis 7.2, including `new`, `expired`,
+  `evicted` and `keymiss`. Disabled by default at no cost.
+
+### Fixes
+- `CONFIG GET notify-keyspace-events` returns the normalized form (`KA` → `AK`).
+- (P)SUBSCRIBE / (P)UNSUBSCRIBE confirmations are delivered under
+  `CLIENT REPLY OFF|SKIP`, also in RESP2, as in Redis 7.2.
+- `DEL` of a logically expired key returns 0 (the key expires instead).
+
 ## 0.12.0 (2026-11-30)
 
 First release published with prebuilt binaries. Highlights: real blocking

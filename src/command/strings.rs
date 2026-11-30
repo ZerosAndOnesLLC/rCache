@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
 use bytes::Bytes;
@@ -121,20 +122,25 @@ pub fn cmd_set(ctx: &mut CommandContext) -> RespValue {
     } else {
         db.set(key.clone(), RedisObject::String(value));
     }
+    db.notify(notify::STRING, "set", &key);
     if let Some(ms) = expire_ms {
         set_expire_or_delete(db, &key, ms);
+        db.notify(notify::GENERIC, "expire", &key);
     }
 
     old_value.unwrap_or(RespValue::ok())
 }
 
 /// Apply an absolute expiry; a time already in the past deletes the key
-/// (except while loading the AOF, where expiry is deferred).
-fn set_expire_or_delete(db: &mut crate::storage::Database, key: &Bytes, ms: i64) {
+/// (except while loading the AOF, where expiry is deferred). Returns true
+/// if the key was deleted.
+fn set_expire_or_delete(db: &mut crate::storage::Database, key: &Bytes, ms: i64) -> bool {
     if ms <= crate::storage::clock::now_unix_ms() && !db.is_loading() {
         db.remove(key);
+        true
     } else {
         db.set_expire(key, crate::storage::clock::unix_ms_to_instant(ms));
+        false
     }
 }
 
@@ -154,7 +160,8 @@ pub fn cmd_setnx(ctx: &mut CommandContext) -> RespValue {
     if db.exists(&key) {
         RespValue::integer(0)
     } else {
-        db.set(key, RedisObject::String(value));
+        db.set(key.clone(), RedisObject::String(value));
+        db.notify(notify::STRING, "set", &key);
         RespValue::integer(1)
     }
 }
@@ -176,7 +183,9 @@ fn setex_generic(ctx: &mut CommandContext, seconds: bool, cmd: &str) -> RespValu
     let value = ctx.args[3].clone();
     let db = ctx.db();
     db.set(key.clone(), RedisObject::String(value));
+    db.notify(notify::STRING, "set", &key);
     set_expire_or_delete(db, &key, ms);
+    db.notify(notify::GENERIC, "expire", &key);
     RespValue::ok()
 }
 
@@ -208,7 +217,9 @@ pub fn cmd_mset(ctx: &mut CommandContext) -> RespValue {
     while i + 1 < n {
         let key = ctx.args[i].clone();
         let value = ctx.args[i + 1].clone();
-        ctx.db().set(key, RedisObject::String(value));
+        let db = ctx.db();
+        db.set(key.clone(), RedisObject::String(value));
+        db.notify(notify::STRING, "set", &key);
         i += 2;
     }
     RespValue::ok()
@@ -233,7 +244,9 @@ pub fn cmd_msetnx(ctx: &mut CommandContext) -> RespValue {
     while i + 1 < n {
         let key = ctx.args[i].clone();
         let value = ctx.args[i + 1].clone();
-        ctx.db().set(key, RedisObject::String(value));
+        let db = ctx.db();
+        db.set(key.clone(), RedisObject::String(value));
+        db.notify(notify::STRING, "set", &key);
         i += 2;
     }
     RespValue::integer(1)
@@ -284,7 +297,11 @@ fn incr_by(ctx: &mut CommandContext, delta: i64) -> RespValue {
     };
 
     let db = ctx.db();
-    db.set_keep_ttl(key, RedisObject::String(Bytes::from(new_val.to_string())));
+    db.set_keep_ttl(
+        key.clone(),
+        RedisObject::String(Bytes::from(new_val.to_string())),
+    );
+    db.notify(notify::STRING, "incrby", &key);
     RespValue::integer(new_val)
 }
 
@@ -311,7 +328,8 @@ pub fn cmd_incrbyfloat(ctx: &mut CommandContext) -> RespValue {
 
     let s = super::parse::format_human_float(new_val);
     let db = ctx.db();
-    db.set_keep_ttl(key, RedisObject::String(Bytes::from(s.clone())));
+    db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(s.clone())));
+    db.notify(notify::STRING, "incrbyfloat", &key);
     RespValue::bulk_string(Bytes::from(s))
 }
 
@@ -327,12 +345,14 @@ pub fn cmd_append(ctx: &mut CommandContext) -> RespValue {
             let len = new_val.len() as i64;
             db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(new_val)));
             db.mark_raw_string(&key);
+            db.notify(notify::STRING, "append", &key);
             RespValue::integer(len)
         }
         Some(_) => RespValue::wrong_type(),
         None => {
             let len = append_value.len() as i64;
-            db.set(key, RedisObject::String(append_value));
+            db.set(key.clone(), RedisObject::String(append_value));
+            db.notify(notify::STRING, "append", &key);
             RespValue::integer(len)
         }
     }
@@ -431,6 +451,7 @@ pub fn cmd_setrange(ctx: &mut CommandContext) -> RespValue {
     let db = ctx.db();
     db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(buf)));
     db.mark_raw_string(&key);
+    db.notify(notify::STRING, "setrange", &key);
     RespValue::integer(len)
 }
 
@@ -441,6 +462,7 @@ pub fn cmd_getdel(ctx: &mut CommandContext) -> RespValue {
         Some(RedisObject::String(b)) => {
             let result = RespValue::bulk_string(b.clone());
             db.remove(&key);
+            db.notify(notify::GENERIC, "del", &key);
             result
         }
         Some(_) => RespValue::wrong_type(),
@@ -488,9 +510,14 @@ pub fn cmd_getex(ctx: &mut CommandContext) -> RespValue {
         None => return RespValue::Null,
     };
     if let Some(ms) = expire_ms {
-        set_expire_or_delete(db, &key, ms);
-    } else if persist {
-        db.persist(&key);
+        let event = if set_expire_or_delete(db, &key, ms) {
+            "del"
+        } else {
+            "expire"
+        };
+        db.notify(notify::GENERIC, event, &key);
+    } else if persist && db.persist(&key) {
+        db.notify(notify::GENERIC, "persist", &key);
     }
     result
 }
@@ -505,6 +532,7 @@ pub fn cmd_getset(ctx: &mut CommandContext) -> RespValue {
         None => RespValue::Null,
     };
     let db = ctx.db();
-    db.set(key, RedisObject::String(new_value));
+    db.set(key.clone(), RedisObject::String(new_value));
+    db.notify(notify::STRING, "set", &key);
     old
 }
