@@ -1,6 +1,6 @@
 [package]
 name = "rcache"
-version = "0.12.0"
+version = "0.12.2"
 edition = "2024"
 description = "Redis-compatible in-memory data store written in Rust (RESP2/RESP3, persistence, blocking commands, Lua, ACL, TLS)"
 license = "MIT"

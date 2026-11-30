@@ -3,6 +3,7 @@
 [![CI](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/ci.yml/badge.svg)](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/ci.yml)
 [![Security audit](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/audit.yml/badge.svg)](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/audit.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/VXCQvUSk4Q)
 
 **rCache is an open-source, Redis-compatible in-memory data store written in Rust.** It speaks the
 Redis wire protocol (RESP2 and RESP3), so existing Redis and Valkey clients, libraries and
@@ -145,6 +146,12 @@ Benchmarks are being re-measured with a reproducible setup and will be published
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as described in
 [SECURITY.md](SECURITY.md).
+
+## Community
+
+Questions, ideas, or want to show what you're running rCache on? Join the
+[Zeros and Ones Discord](https://discord.gg/VXCQvUSk4Q). Ask in the #help forum, or chat in #general.
+Bugs and feature requests go in [GitHub issues](https://github.com/ZerosAndOnesLLC/rCache/issues). Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
