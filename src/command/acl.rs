@@ -726,6 +726,14 @@ pub fn http_authenticate(token: &str) -> Option<String> {
         .map(|(name, _)| name.clone())
 }
 
+/// Whether an ACL user with this name exists (CLIENT KILL USER).
+pub fn user_exists(username: &str) -> bool {
+    ACL_USERS
+        .lock()
+        .map(|u| u.contains_key(username))
+        .unwrap_or(false)
+}
+
 static ACL_USERS: std::sync::LazyLock<Mutex<HashMap<String, AclUserEntry>>> =
     std::sync::LazyLock::new(|| {
         let mut users = HashMap::new();

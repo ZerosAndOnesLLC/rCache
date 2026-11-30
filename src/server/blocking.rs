@@ -104,6 +104,11 @@ impl BlockingRegistry {
         }
     }
 
+    /// Number of distinct keys clients are blocked on (INFO total_blocking_keys).
+    pub fn keys_count(&self) -> usize {
+        self.inner.lock().map(|i| i.by_key.len()).unwrap_or(0)
+    }
+
     /// `CLIENT UNBLOCK`: returns false if the client is not blocked.
     pub fn unblock(&self, client_id: u64, reason: Unblock) -> bool {
         let Ok(inner) = self.inner.lock() else {

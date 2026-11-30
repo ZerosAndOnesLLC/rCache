@@ -47,27 +47,45 @@ impl CommandRegistry {
     }
 
     pub fn execute(&self, ctx: &mut CommandContext) -> RespValue {
-        if ctx.args.is_empty() {
-            return RespValue::error("ERR empty command");
+        match self.lookup(&ctx.args) {
+            Ok(entry) => (entry.handler)(ctx),
+            Err(e) => e,
         }
+    }
 
-        let cmd_name = String::from_utf8_lossy(&ctx.args[0]).to_uppercase();
+    /// Check that a command exists and has a valid number of arguments,
+    /// without running it (MULTI uses this to reject commands at queue time).
+    pub fn validate(&self, args: &[Bytes]) -> Result<(), RespValue> {
+        self.lookup(args).map(|_| ())
+    }
 
-        let entry = match self.commands.get(&cmd_name) {
-            Some(e) => e,
-            None => return RespValue::error(format!("ERR unknown command '{}'", cmd_name)),
+    fn lookup(&self, args: &[Bytes]) -> Result<&CommandEntry, RespValue> {
+        let Some(name) = args.first() else {
+            return Err(RespValue::error("ERR empty command"));
         };
-
-        // Check arity
-        let argc = ctx.args.len() as i32;
-        if entry.arity > 0 && argc != entry.arity {
-            return RespValue::wrong_arity(&cmd_name.to_lowercase());
+        let cmd_name = String::from_utf8_lossy(name).to_uppercase();
+        let Some(entry) = self.commands.get(&cmd_name) else {
+            // Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
+            let mut msg = format!(
+                "ERR unknown command '{}', with args beginning with: ",
+                String::from_utf8_lossy(&name[..name.len().min(128)])
+            );
+            for arg in args.iter().skip(1) {
+                if msg.len() >= 128 {
+                    break;
+                }
+                msg.push_str(&format!(
+                    "'{}' ",
+                    String::from_utf8_lossy(&arg[..arg.len().min(128)])
+                ));
+            }
+            return Err(RespValue::error(msg));
+        };
+        let argc = args.len() as i32;
+        if (entry.arity > 0 && argc != entry.arity) || (entry.arity < 0 && argc < -entry.arity) {
+            return Err(RespValue::wrong_arity(&cmd_name.to_lowercase()));
         }
-        if entry.arity < 0 && argc < -entry.arity {
-            return RespValue::wrong_arity(&cmd_name.to_lowercase());
-        }
-
-        (entry.handler)(ctx)
+        Ok(entry)
     }
 
     #[allow(dead_code)] // public registry introspection API

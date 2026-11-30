@@ -1,6 +1,8 @@
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
+pub(crate) mod clients;
 mod connection;
+mod info;
 pub(crate) mod migrate;
 mod monitor;
 mod resp3;
@@ -166,6 +168,8 @@ pub struct LatencyStats {
     pub total_us: u64,
     pub min_us: u64,
     pub max_us: u64,
+    /// Calls that returned an error (INFO commandstats failed_calls).
+    pub failed: u64,
 }
 
 /// A slow log entry.
@@ -234,6 +238,62 @@ pub struct SharedState {
     pub monitors: monitor::MonitorRegistry,
     /// Clients blocked in BLPOP, XREAD BLOCK, etc.
     pub blocking: blocking::BlockingRegistry,
+    /// Connected clients (CLIENT LIST / KILL, INFO clients).
+    pub clients: clients::ClientRegistry,
+    /// Error replies by prefix (INFO errorstats) and their total.
+    pub error_stats: std::sync::Mutex<HashMap<String, u64>>,
+    pub total_error_replies: AtomicU64,
+    /// CLIENT PAUSE: deadline and whether all commands (vs writes) pause.
+    pause: std::sync::Mutex<Option<(Instant, bool)>>,
+    pause_notify: tokio::sync::Notify,
+    /// Random 40-hex-digit server run id (INFO run_id).
+    pub run_id: String,
+}
+
+impl SharedState {
+    /// CLIENT PAUSE: keep the most restrictive mode and the later deadline of
+    /// an existing pause, as Redis does.
+    pub fn pause(&self, until: Instant, all: bool) {
+        if let Ok(mut p) = self.pause.lock() {
+            let merged = match *p {
+                Some((old_until, old_all)) if old_until > Instant::now() => {
+                    (old_until.max(until), old_all || all)
+                }
+                _ => (until, all),
+            };
+            *p = Some(merged);
+            crate::storage::pause::pause_expiry_until(crate::storage::clock::instant_to_unix_ms(
+                merged.0,
+            ));
+        }
+    }
+
+    pub fn unpause(&self) {
+        if let Ok(mut p) = self.pause.lock() {
+            *p = None;
+        }
+        crate::storage::pause::resume_expiry();
+        self.pause_notify.notify_waiters();
+    }
+
+    /// The active pause, if any: (deadline, pauses all commands).
+    pub fn active_pause(&self) -> Option<(Instant, bool)> {
+        let p = self.pause.lock().ok()?;
+        p.filter(|(until, _)| *until > Instant::now())
+    }
+
+    pub async fn pause_changed(&self) {
+        self.pause_notify.notified().await;
+    }
+
+    /// Count an error reply under its prefix (`ERR`, `WRONGTYPE`, ...).
+    pub fn record_error(&self, msg: &str) {
+        self.total_error_replies.fetch_add(1, Ordering::Relaxed);
+        let prefix = msg.split(' ').next().unwrap_or("ERR").to_string();
+        if let Ok(mut stats) = self.error_stats.lock() {
+            *stats.entry(prefix).or_default() += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -360,6 +420,18 @@ impl Server {
             tracking: Mutex::new(TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),
             blocking: blocking::BlockingRegistry::default(),
+            clients: clients::ClientRegistry::default(),
+            error_stats: std::sync::Mutex::new(HashMap::new()),
+            total_error_replies: AtomicU64::new(0),
+            pause: std::sync::Mutex::new(None),
+            pause_notify: tokio::sync::Notify::new(),
+            run_id: {
+                use rand::RngExt;
+                let mut rng = rand::rng();
+                (0..40)
+                    .map(|_| char::from_digit(rng.random_range(0..16), 16).unwrap_or('0'))
+                    .collect()
+            },
             auth_failures: Mutex::new(HashMap::new()),
         });
 
@@ -443,6 +515,7 @@ impl Server {
                             continue;
                         }
                     };
+                    let local = connection::LocalEnd::of(&socket);
 
                     let state = Arc::clone(&tls_state);
 
@@ -486,6 +559,7 @@ impl Server {
                                     state.clone(),
                                     client_id,
                                     Some(addr),
+                                    local,
                                 );
                                 if let Err(e) = conn.handle().await {
                                     tracing::debug!("TLS connection {} error: {}", addr, e);
@@ -536,9 +610,15 @@ impl Server {
 
             tokio::spawn(async move {
                 tracing::debug!("New connection from {} (client_id={})", addr, client_id);
+                let local = connection::LocalEnd::of(&socket);
                 let stream = connection::MaybeTls::Plain(socket);
-                let mut conn =
-                    connection::Connection::new(stream, state.clone(), client_id, Some(addr));
+                let mut conn = connection::Connection::new(
+                    stream,
+                    state.clone(),
+                    client_id,
+                    Some(addr),
+                    local,
+                );
                 if let Err(e) = conn.handle().await {
                     tracing::debug!("Connection {} error: {}", addr, e);
                 }

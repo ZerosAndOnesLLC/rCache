@@ -3,6 +3,9 @@ use crate::protocol::RespValue;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn cmd_ping(ctx: &mut CommandContext) -> RespValue {
+    if ctx.args.len() > 2 {
+        return RespValue::wrong_arity("ping");
+    }
     if ctx.args.len() > 1 {
         RespValue::bulk_string(ctx.args[1].clone())
     } else {
@@ -243,12 +246,17 @@ pub fn cmd_slowlog(ctx: &mut CommandContext) -> RespValue {
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
         "GET" => {
-            let count = if ctx.args.len() >= 3 {
-                String::from_utf8_lossy(&ctx.args[2])
-                    .parse::<usize>()
-                    .unwrap_or(128)
-            } else {
-                128
+            // Default 10 entries; -1 means all.
+            let count = match ctx.args.get(2).map(super::parse::int) {
+                None => 10,
+                Some(Some(-1)) => usize::MAX,
+                Some(Some(n)) if n >= 0 => n as usize,
+                Some(Some(_)) => {
+                    return RespValue::error("ERR count should be greater than or equal to -1");
+                }
+                Some(None) => {
+                    return RespValue::error("ERR value is not an integer or out of range");
+                }
             };
             if let Ok(log) = GLOBAL_SLOWLOG.lock() {
                 let entries: Vec<RespValue> = log

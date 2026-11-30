@@ -12,6 +12,8 @@ pub struct Store {
     /// Eviction pool for LFU: (key, counter, db_index), kept sorted so the
     /// worst candidate (lowest counter) can be efficiently popped.
     lfu_eviction_pool: Vec<(Bytes, u8, usize)>,
+    /// Modification count at the last save (see `dirty`).
+    saved_modifications: u64,
 }
 
 impl std::fmt::Debug for Store {
@@ -30,6 +32,7 @@ impl Store {
             databases,
             last_save: 0,
             lfu_eviction_pool: Vec::with_capacity(EVICTION_POOL_SIZE),
+            saved_modifications: 0,
         }
     }
 
@@ -107,6 +110,31 @@ impl Store {
         self.databases.iter().map(|db| db.used_memory).sum()
     }
 
+    fn modifications(&self) -> u64 {
+        self.databases.iter().map(|db| db.stats().2).sum()
+    }
+
+    /// Changes since the last successful save (INFO rdb_changes_since_last_save).
+    pub fn dirty(&self) -> u64 {
+        self.modifications()
+            .saturating_sub(self.saved_modifications)
+    }
+
+    /// Record a successful save: resets `dirty`.
+    pub fn mark_saved(&mut self, unix_secs: u64) {
+        self.last_save = unix_secs;
+        self.saved_modifications = self.modifications();
+    }
+
+    /// Totals across databases: (hits, misses, expired, evicted).
+    pub fn key_stats(&self) -> (u64, u64, u64, u64) {
+        self.databases.iter().fold((0, 0, 0, 0), |acc, db| {
+            let (h, m, _) = db.stats();
+            let (x, e) = db.expired_and_evicted();
+            (acc.0 + h, acc.1 + m, acc.2 + x, acc.3 + e)
+        })
+    }
+
     /// Check if memory limit is exceeded and try to evict keys.
     /// Returns Ok(()) if under limit or eviction succeeded, Err if OOM and noeviction.
     pub fn check_memory_limit(
@@ -162,7 +190,7 @@ impl Store {
                     }
                     let keys = db.all_keys();
                     if let Some(key) = keys.choose(&mut rng) {
-                        db.remove_implicit(key);
+                        db.evict(key);
                         return true;
                     }
                 }
@@ -175,7 +203,7 @@ impl Store {
                         continue;
                     }
                     if let Some(key) = vkeys.choose(&mut rng) {
-                        db.remove_implicit(key);
+                        db.evict(key);
                         return true;
                     }
                 }
@@ -220,7 +248,7 @@ impl Store {
         }
 
         if let Some(key) = best_key {
-            self.databases[best_db].remove_implicit(&key);
+            self.databases[best_db].evict(&key);
             true
         } else {
             false
@@ -259,7 +287,7 @@ impl Store {
         }
 
         if let Some(key) = best_key {
-            self.databases[best_db].remove_implicit(&key);
+            self.databases[best_db].evict(&key);
             true
         } else {
             false
@@ -338,7 +366,7 @@ impl Store {
 
         // Verify the key still exists before removing
         if db_idx < self.databases.len() && self.databases[db_idx].lfu_of(&key).is_some() {
-            self.databases[db_idx].remove_implicit(&key);
+            self.databases[db_idx].evict(&key);
             true
         } else {
             // Key was already removed; stale pool entry

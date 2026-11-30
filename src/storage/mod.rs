@@ -1,6 +1,7 @@
 pub mod clock;
 pub mod db;
 mod expiry;
+pub mod pause;
 mod store;
 pub mod types;
 

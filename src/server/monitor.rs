@@ -80,10 +80,29 @@ fn is_skipped(cmd: &str) -> bool {
     )
 }
 
-/// Indices of arguments whose values must not be shown (passwords).
-fn redacted_indices(cmd: &str, args: &[Bytes]) -> Vec<usize> {
+/// Indices of arguments whose values must not be shown (passwords), shared
+/// by MONITOR and SLOWLOG.
+pub(crate) fn redacted_indices(cmd: &str, args: &[Bytes]) -> Vec<usize> {
     match cmd {
         "AUTH" => (1..args.len()).collect(),
+        // ACL SETUSER <user> <rules...>: everything after the subcommand.
+        "ACL"
+            if args
+                .get(1)
+                .is_some_and(|a| a.eq_ignore_ascii_case(b"SETUSER")) =>
+        {
+            (2..args.len()).collect()
+        }
+        // CONFIG SET name value ...: values of credential parameters.
+        "CONFIG" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"SET")) => (2..args.len())
+            .step_by(2)
+            .filter(|&i| {
+                let n = args[i].to_ascii_lowercase();
+                n == b"requirepass" || n == b"masterauth" || n == b"masteruser"
+            })
+            .map(|i| i + 1)
+            .filter(|&i| i < args.len())
+            .collect(),
         "HELLO" | "MIGRATE" => {
             let mut out = Vec::new();
             let mut i = 1;
