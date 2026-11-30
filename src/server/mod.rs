@@ -1,3 +1,4 @@
+pub(crate) mod aof_log;
 mod connection;
 pub(crate) mod migrate;
 mod monitor;
@@ -194,6 +195,8 @@ pub struct SharedState {
     pub pubsub: Mutex<PubSubManager>,
     pub next_client_id: AtomicU64,
     pub aof_writer: Mutex<Option<AofWriter>>,
+    /// True when an AOF writer is open (fixed at startup).
+    pub aof_active: bool,
     /// Total commands processed (all connections).
     pub commands_processed: AtomicU64,
     /// Total connections accepted since startup.
@@ -325,13 +328,19 @@ impl Server {
         // truth read by both the RESP and HTTP enforcement paths).
         crate::command::acl::init_default_password(self.config.requirepass.as_deref());
 
+        // Expired/evicted keys are propagated to the AOF as DELs.
+        let aof_active = aof_writer.is_some();
+        let mut store = self.store;
+        store.set_log_removals(aof_active);
+
         let state = Arc::new(SharedState {
-            store: Mutex::new(self.store),
+            store: Mutex::new(store),
             config: self.config.clone(),
             registry: CommandRegistry::new(),
             start_time: Instant::now(),
             pubsub: Mutex::new(PubSubManager::new()),
             next_client_id: AtomicU64::new(1),
+            aof_active,
             aof_writer: Mutex::new(aof_writer),
             commands_processed: AtomicU64::new(0),
             connections_total: AtomicU64::new(0),
@@ -392,6 +401,10 @@ impl Server {
                 tokio::time::sleep(interval).await;
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
+                if expire_state.aof_active {
+                    let removed = aof_log::drain_removed(&mut store);
+                    aof_log::append(&expire_state, &removed, false).await;
+                }
             }
         });
 

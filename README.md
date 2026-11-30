@@ -9,7 +9,9 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - **All core data types** — Strings, Lists, Sets, Hashes, Sorted Sets, Streams, JSON
 - **Pub/Sub** — Channel and pattern subscriptions with RESP3 push messages
 - **Transactions** — Atomic MULTI/EXEC with WATCH optimistic locking
-- **Persistence** — RDB snapshots + AOF with three fsync modes
+- **Persistence** — RDB snapshots + AOF with three fsync modes. The AOF is replayed through the
+  normal command handlers, logs expiries as absolute times, applies `MULTI`/`EXEC` blocks atomically,
+  and tolerates a truncated tail; `BGREWRITEAOF` compacts it to one `RESTORE` per key
 - **Memory management** — LRU, LFU, random, and TTL-based eviction policies
 - **Lua scripting** — EVAL/EVALSHA with sandboxed Lua 5.4 runtime
 - **ACL** — Per-user command/key/channel permissions

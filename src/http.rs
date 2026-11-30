@@ -374,7 +374,16 @@ async fn handle_put_key(
     let value = Bytes::from(body.to_vec());
     let mut store = state.store.lock().await;
     let db = store.db_mut(0);
-    db.set(key_bytes, crate::storage::RedisObject::String(value));
+    db.set(
+        key_bytes.clone(),
+        crate::storage::RedisObject::String(value.clone()),
+    );
+    if state.aof_active {
+        let args = [Bytes::from_static(b"SET"), key_bytes, value];
+        let entries =
+            crate::server::aof_log::command_entries(&mut store, 0, "SET", &args, &RespValue::ok());
+        crate::server::aof_log::append(state, &entries, false).await;
+    }
     drop(store);
 
     json_response(StatusCode::OK, &json!({"status": "OK"}))
@@ -402,6 +411,12 @@ async fn handle_delete_key(
     } else {
         0
     };
+    if state.aof_active {
+        let args = [Bytes::from_static(b"DEL"), key_bytes];
+        let result = RespValue::integer(deleted);
+        let entries = crate::server::aof_log::command_entries(&mut store, 0, "DEL", &args, &result);
+        crate::server::aof_log::append(state, &entries, false).await;
+    }
     drop(store);
 
     json_response(StatusCode::OK, &json!({"deleted": deleted}))
@@ -447,11 +462,12 @@ async fn handle_command(
         return json_response(StatusCode::BAD_REQUEST, &json!({"error": "empty command"}));
     }
 
+    let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
+
     // Enforce the same ACL command/key gating the RESP path applies, so the
     // HTTP command endpoint cannot bypass a user's restrictions.
     {
         use crate::command::acl;
-        let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
         if !acl::is_command_allowed(user, &cmd_name) {
             return forbidden_response(&format!(
                 "this user has no permissions to run the '{}' command",
@@ -470,6 +486,7 @@ async fn handle_command(
         }
     }
 
+    let aof_args = state.aof_active.then(|| args.clone());
     let mut store = state.store.lock().await;
     let mut ctx = CommandContext {
         store: &mut store,
@@ -478,6 +495,11 @@ async fn handle_command(
         start_time: state.start_time,
     };
     let result = state.registry.execute(&mut ctx);
+    if let Some(aof_args) = aof_args {
+        let entries =
+            crate::server::aof_log::command_entries(&mut store, 0, &cmd_name, &aof_args, &result);
+        crate::server::aof_log::append(state, &entries, false).await;
+    }
     drop(store);
     state.commands_processed.fetch_add(1, Ordering::Relaxed);
 

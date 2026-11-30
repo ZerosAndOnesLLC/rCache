@@ -314,7 +314,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `FCALL_RO` (read-only variant)
 - [x] `FUNCTION LIST`, `FUNCTION DELETE`, `FUNCTION DUMP`, `FUNCTION RESTORE`
 - [x] `FUNCTION STATS`, `FUNCTION FLUSH`
-- [ ] Persist functions in RDB/AOF — *not implemented*
+- [ ] Persist functions in RDB/AOF — *AOF done (FUNCTION LOAD/DELETE/FLUSH logged); RDB missing*
 
 ---
 

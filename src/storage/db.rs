@@ -49,6 +49,15 @@ pub struct Database {
     /// instead of rehashing the entire value.
     pub(crate) versions: HashMap<Bytes, u64>,
     pub(crate) version_clock: u64,
+    /// While loading (AOF replay), keys never expire lazily: a logged command
+    /// must see the same key state it saw at runtime. Expired keys are removed
+    /// by the active expiry cycle once loading completes.
+    loading: bool,
+    /// When enabled, keys removed by expiry or eviction are recorded so the
+    /// server can propagate them as DELs (AOF). Off unless AOF is enabled, so
+    /// the log never grows without a consumer.
+    log_removals: bool,
+    removed_log: Vec<Bytes>,
 }
 
 impl Database {
@@ -62,7 +71,41 @@ impl Database {
             used_memory: 0,
             versions: HashMap::new(),
             version_clock: 0,
+            loading: false,
+            log_removals: false,
+            removed_log: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
+    }
+
+    pub(crate) fn set_log_removals(&mut self, enabled: bool) {
+        self.log_removals = enabled;
+        if !enabled {
+            self.removed_log.clear();
+        }
+    }
+
+    /// Look up a key without lazy expiry, LRU/LFU touches, or version bumps.
+    pub fn peek(&self, key: &Bytes) -> Option<&RedisObject> {
+        self.data.get(key)
+    }
+
+    /// Take the keys removed by expiry/eviction since the last call.
+    pub fn take_removed(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.removed_log)
+    }
+
+    /// Remove a key because it expired or was evicted (not by a client
+    /// command), recording it for propagation.
+    pub fn remove_implicit(&mut self, key: &Bytes) -> Option<RedisObject> {
+        let removed = self.remove(key);
+        if removed.is_some() && self.log_removals {
+            self.removed_log.push(key.clone());
+        }
+        removed
     }
 
     fn bump_version(&mut self, key: &Bytes) {
@@ -82,7 +125,7 @@ impl Database {
     /// Get a value, performing lazy expiration check.
     pub fn get(&mut self, key: &Bytes) -> Option<&RedisObject> {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return None;
         }
         self.touch_lru(key);
@@ -94,7 +137,7 @@ impl Database {
     /// callers obtain &mut to mutate; WATCH semantics treat this as a change.
     pub fn get_mut(&mut self, key: &Bytes) -> Option<&mut RedisObject> {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return None;
         }
         self.touch_lru(key);
@@ -114,7 +157,7 @@ impl Database {
         default: F,
     ) -> &mut RedisObject {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
         }
         self.touch_lru(key);
         self.touch_lfu(key);
@@ -168,7 +211,7 @@ impl Database {
     /// Check if a key exists (with lazy expiration).
     pub fn exists(&mut self, key: &Bytes) -> bool {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return false;
         }
         self.data.contains_key(key)
@@ -211,6 +254,9 @@ impl Database {
 
     /// Check if a key has expired.
     fn is_expired(&self, key: &Bytes) -> bool {
+        if self.loading {
+            return false;
+        }
         if let Some(expire) = self.expires.get(key) {
             Instant::now() >= *expire
         } else {
@@ -221,7 +267,7 @@ impl Database {
     /// Get the TTL remaining in milliseconds, or None if no expiry.
     pub fn ttl_ms(&mut self, key: &Bytes) -> Option<i64> {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return Some(-2); // Key doesn't exist
         }
         if !self.data.contains_key(key) {
@@ -280,14 +326,9 @@ impl Database {
             .collect();
 
         for key in expired_keys {
-            if let Some(obj) = self.data.remove(&key) {
-                let size = key.len() + obj.estimate_memory() + 64;
-                self.used_memory = self.used_memory.saturating_sub(size);
+            if self.remove_implicit(&key).is_some() {
+                deleted += 1;
             }
-            self.expires.remove(&key);
-            self.lru_map.remove(&key);
-            self.lfu_map.remove(&key);
-            deleted += 1;
         }
 
         deleted
@@ -310,7 +351,7 @@ impl Database {
             })
             .collect();
         for k in expired_keys {
-            self.remove(&k);
+            self.remove_implicit(&k);
         }
         result
     }
@@ -322,7 +363,7 @@ impl Database {
         loop {
             let key = self.data.keys().choose(&mut rng)?.clone();
             if self.is_expired(&key) {
-                self.remove(&key);
+                self.remove_implicit(&key);
                 if self.data.is_empty() {
                     return None;
                 }
@@ -335,7 +376,7 @@ impl Database {
     /// Rename a key. Returns false if source doesn't exist.
     pub fn rename(&mut self, from: &Bytes, to: Bytes) -> bool {
         if self.is_expired(from) {
-            self.remove(from);
+            self.remove_implicit(from);
             return false;
         }
         if let Some(value) = self.data.remove(from) {
@@ -386,7 +427,7 @@ impl Database {
     /// Copy a key to a destination. Returns false if source doesn't exist.
     pub fn copy_key(&mut self, from: &Bytes, to: Bytes, replace: bool) -> bool {
         if self.is_expired(from) {
-            self.remove(from);
+            self.remove_implicit(from);
             return false;
         }
         if !replace && self.data.contains_key(&to) {

@@ -98,7 +98,7 @@ Replace non-blocking stubs with real blocking infrastructure:
 - [ ] `FUNCTION DUMP` / `FUNCTION RESTORE` — serialize/deserialize — *DUMP returns empty, RESTORE errors*
 - [ ] `FUNCTION STATS` — execution statistics — *returns static reply*
 - [x] `FUNCTION FLUSH [ASYNC|SYNC]`
-- [ ] Persist functions in RDB and AOF — *not implemented*
+- [ ] Persist functions in RDB and AOF — *AOF done (FUNCTION LOAD/DELETE/FLUSH logged); RDB missing*
 
 ### A6: Full ACL System
 

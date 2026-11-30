@@ -18,6 +18,30 @@
   `numreplicas > 0` the call waits out its timeout, as Redis does.
 
 ### Bug Fixes
+- **AOF persistence reworked** — restarting from the AOF now reproduces the
+  pre-restart dataset:
+  - Replay runs every logged command through the normal command handlers
+    (previously a hand-written interpreter that silently skipped ~50 write
+    commands such as INCR, APPEND, LPOP, HDEL, SREM, ZREM, RENAME).
+  - The writer emits `SELECT` when the database changes; writes to databases
+    other than 0 were previously replayed into database 0.
+  - Expiries are logged as absolute `PEXPIREAT` times, so restarts no longer
+    extend TTLs. `SPOP` is logged as `SREM` of the popped members,
+    time-dependent `RATELIMIT.*` as a state snapshot, `EVALSHA` as `EVAL`.
+  - Keys removed by lazy/active expiry or eviction are logged as `DEL`, and
+    lazy expiry is disabled during replay (as in Redis), so replay sees the
+    same key state the commands saw at runtime.
+  - Entries are appended while the store lock is held, so AOF order matches
+    execution order across connections.
+  - `MULTI`/`EXEC` blocks are applied only when complete; a truncated final
+    command is dropped with a warning instead of failing the load.
+  - Writes through the HTTP API (`PUT`, `DELETE`, `POST /api/v1/command`) are
+    now logged; previously they were lost on restart.
+  - `FUNCTION LOAD/DELETE/FLUSH` are logged, so functions survive restarts.
+- **BGREWRITEAOF** now rewrites the configured AOF file (it was hardcoded to
+  `appendonly.aof`) and reopens it, so later writes are no longer appended to
+  the replaced, unlinked file. The rewrite stores one `RESTORE` per key plus an
+  absolute `PEXPIREAT`. It now returns an error when AOF is disabled.
 - Commands executed by `EXEC` are now written to the AOF (wrapped in
   `MULTI`/`EXEC`) and invalidate client-side caches. Previously transactional
   writes were never logged, so they were lost on restart from AOF.

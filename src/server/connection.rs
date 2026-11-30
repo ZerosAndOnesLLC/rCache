@@ -537,6 +537,23 @@ impl Connection {
             return self.handle_migrate(&args).await;
         }
 
+        if cmd_name == "BGREWRITEAOF" {
+            // Synchronous: the rewrite runs under the store lock (like BGSAVE
+            // here), then the writer reopens the new file.
+            let store = self.state.store.lock().await;
+            let mut aof = self.state.aof_writer.lock().await;
+            return match aof.as_mut() {
+                None => RespValue::error("ERR AOF is not enabled (start with --appendonly yes)"),
+                Some(writer) => match writer.rewrite(&store) {
+                    Ok(()) => {
+                        self.last_aof_offset = writer.write_offset();
+                        RespValue::simple_string("Background append only file rewriting started")
+                    }
+                    Err(e) => RespValue::error(format!("ERR AOF rewrite failed: {}", e)),
+                },
+            };
+        }
+
         if cmd_name == "WAITAOF" {
             return self.handle_waitaof(&args).await;
         }
@@ -679,7 +696,7 @@ impl Connection {
         // read for every connection (P7 from the audit). cmd_name is always
         // cloned; it's a tiny String compared to args.
         let cmd_name_for_aof = cmd_name.clone();
-        let is_write = crate::persistence::aof::is_write_command(&cmd_name);
+        let is_write = crate::persistence::propagate::is_write_command(&cmd_name);
         let need_args_copy = is_write || self.tracking_enabled;
         let args_for_aof: Vec<Bytes> = if need_args_copy {
             args.clone()
@@ -714,10 +731,29 @@ impl Connection {
             start_time: self.state.start_time,
         };
 
+        let exec_db = self.db_index;
         let result = self.state.registry.execute(&mut ctx);
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;
+
+        // Log to the AOF while still holding the store lock so AOF order
+        // matches execution order across connections. Reads are included:
+        // they can lazily expire keys, which must be logged as DELs.
+        if self.state.aof_active {
+            let entries = super::aof_log::command_entries(
+                &mut store,
+                exec_db,
+                &cmd_name,
+                &args_for_aof,
+                &result,
+            );
+            if let Some(off) = super::aof_log::append(&self.state, &entries, false).await
+                && is_write
+            {
+                self.last_aof_offset = off;
+            }
+        }
 
         drop(store);
 
@@ -729,18 +765,7 @@ impl Connection {
             tracking.track(self.client_id, key);
         }
 
-        // Append to AOF if this was a write command and it succeeded
         if is_write {
-            if !matches!(result, RespValue::Error(_)) {
-                let mut aof = self.state.aof_writer.lock().await;
-                if let Some(writer) = aof.as_mut() {
-                    match writer.append(&args_for_aof) {
-                        Ok(()) => self.last_aof_offset = writer.write_offset(),
-                        Err(e) => tracing::error!("AOF write error: {}", e),
-                    }
-                }
-            }
-
             // Client-side caching: send invalidation to tracking clients.
             // O(1) lookup via reverse index; senders are cloned out so we don't
             // hold the tracking lock across send() (which can block on a full
@@ -820,10 +845,21 @@ impl Connection {
                         deleted.push(item.key.clone());
                     }
                 }
+                if self.state.aof_active {
+                    let mut entries = super::aof_log::drain_removed(&mut store);
+                    if !deleted.is_empty() {
+                        let mut del = vec![Bytes::from_static(b"DEL")];
+                        del.extend(deleted.iter().cloned());
+                        entries.push((self.db_index, del));
+                    }
+                    if let Some(off) = super::aof_log::append(&self.state, &entries, false).await
+                        && !deleted.is_empty()
+                    {
+                        self.last_aof_offset = off;
+                    }
+                }
             }
-            if !deleted.is_empty() {
-                self.propagate_deletes(&deleted).await;
-            }
+            self.invalidate_keys(&deleted).await;
         }
 
         match outcome.error {
@@ -914,38 +950,6 @@ impl Connection {
                 super::monitor::format_line(cmd_name, self.db_index, &self.peer_addr, args)
         {
             self.state.monitors.broadcast(line);
-        }
-    }
-
-    /// Log locally deleted keys to the AOF and invalidate client-side caches.
-    async fn propagate_deletes(&mut self, keys: &[Bytes]) {
-        let mut del = Vec::with_capacity(keys.len() + 1);
-        del.push(Bytes::from_static(b"DEL"));
-        del.extend(keys.iter().cloned());
-        {
-            let mut aof = self.state.aof_writer.lock().await;
-            if let Some(writer) = aof.as_mut() {
-                match writer.append(&del) {
-                    Ok(()) => self.last_aof_offset = writer.write_offset(),
-                    Err(e) => tracing::error!("AOF write error: {}", e),
-                }
-            }
-        }
-        for key in keys {
-            let targets = {
-                let tracking = self.state.tracking.lock().await;
-                tracking.invalidation_targets(key, self.client_id)
-            };
-            if targets.is_empty() {
-                continue;
-            }
-            let invalidation = RespValue::Push(vec![
-                RespValue::bulk_string(Bytes::from("invalidate")),
-                RespValue::array(vec![RespValue::bulk_string(key.clone())]),
-            ]);
-            for sender in &targets {
-                let _ = sender.send(invalidation.clone());
-            }
         }
     }
 
@@ -1499,12 +1503,15 @@ impl Connection {
         // Execute all queued commands atomically under the same lock
         let queued = std::mem::take(&mut self.tx_queue);
         let mut results = Vec::with_capacity(queued.len());
-        // Successful write commands, for AOF logging and cache invalidation.
-        let mut writes: Vec<Vec<Bytes>> = Vec::new();
+        // Keys touched by successful writes, for cache invalidation.
+        let mut written_keys: Vec<Bytes> = Vec::new();
+        let mut aof_entries: Vec<super::aof_log::Entry> = Vec::new();
 
         for args in queued {
             let name = String::from_utf8_lossy(&args[0]).to_uppercase();
-            let logged = crate::persistence::aof::is_write_command(&name).then(|| args.clone());
+            let is_write = crate::persistence::propagate::is_write_command(&name);
+            let logged = (is_write || self.state.aof_active).then(|| args.clone());
+            let exec_db = self.db_index;
             let mut ctx = CommandContext {
                 store: &mut store,
                 db_index: self.db_index,
@@ -1513,44 +1520,39 @@ impl Connection {
             };
             let result = self.state.registry.execute(&mut ctx);
             self.db_index = ctx.db_index;
-            if let Some(args) = logged
-                && !matches!(result, RespValue::Error(_))
-            {
-                writes.push(args);
+            if let Some(args) = logged {
+                if self.state.aof_active {
+                    aof_entries.extend(super::aof_log::command_entries(
+                        &mut store, exec_db, &name, &args, &result,
+                    ));
+                }
+                if is_write
+                    && !matches!(result, RespValue::Error(_))
+                    && let Some(key) = args.get(1)
+                {
+                    written_keys.push(key.clone());
+                }
             }
             results.push(result);
         }
 
+        // Appended as MULTI ... EXEC while the store lock is held, so replay
+        // applies the transaction atomically and in execution order.
+        if let Some(off) = super::aof_log::append(&self.state, &aof_entries, true).await
+            && !written_keys.is_empty()
+        {
+            self.last_aof_offset = off;
+        }
         drop(store);
 
-        if !writes.is_empty() {
-            self.log_transaction(&writes).await;
-        }
+        written_keys.sort();
+        written_keys.dedup();
+        self.invalidate_keys(&written_keys).await;
         RespValue::array(results)
     }
 
-    /// Append a transaction's writes to the AOF as MULTI ... EXEC and send
-    /// client-side-caching invalidations for the keys they touched.
-    async fn log_transaction(&mut self, writes: &[Vec<Bytes>]) {
-        {
-            let mut aof = self.state.aof_writer.lock().await;
-            if let Some(writer) = aof.as_mut() {
-                let multi = [Bytes::from_static(b"MULTI")];
-                let exec = [Bytes::from_static(b"EXEC")];
-                let res = std::iter::once(&multi[..])
-                    .chain(writes.iter().map(Vec::as_slice))
-                    .chain(std::iter::once(&exec[..]))
-                    .try_for_each(|cmd| writer.append(cmd));
-                match res {
-                    Ok(()) => self.last_aof_offset = writer.write_offset(),
-                    Err(e) => tracing::error!("AOF write error: {}", e),
-                }
-            }
-        }
-
-        let mut keys: Vec<&Bytes> = writes.iter().filter_map(|w| w.get(1)).collect();
-        keys.sort();
-        keys.dedup();
+    /// Send client-side-caching invalidations for `keys`.
+    async fn invalidate_keys(&self, keys: &[Bytes]) {
         for key in keys {
             let targets = {
                 let tracking = self.state.tracking.lock().await;

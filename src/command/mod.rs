@@ -16,7 +16,7 @@ mod ratelimit;
 mod registry;
 mod replication;
 mod scan;
-mod scripting;
+pub(crate) mod scripting;
 pub(crate) mod server_cmds;
 mod set;
 mod sorted_set;

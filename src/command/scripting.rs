@@ -325,6 +325,14 @@ pub fn cmd_fcall_ro(ctx: &mut CommandContext) -> RespValue {
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// Body of a cached script, for rewriting EVALSHA as EVAL in the AOF.
+pub(crate) fn cached_script(sha: &str) -> Option<String> {
+    SCRIPT_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.get(&sha.to_lowercase()).cloned())
+}
+
 static SCRIPT_CACHE: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
