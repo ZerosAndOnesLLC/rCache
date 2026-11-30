@@ -2470,7 +2470,8 @@ impl Connection {
                 RespValue::array(result)
             }
             "NUMPAT" => {
-                let count: usize = pubsub.patterns.values().map(|s| s.len()).sum();
+                // Unique patterns, however many clients share each.
+                let count = pubsub.patterns.values().filter(|s| !s.is_empty()).count();
                 RespValue::integer(count as i64)
             }
             _ => RespValue::error(format!(
