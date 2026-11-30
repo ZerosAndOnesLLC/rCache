@@ -128,6 +128,8 @@ pub struct ClientHandle {
     /// `total_memory()` as last added to the registry's total.
     mem_reported: AtomicUsize,
     killed: AtomicBool,
+    /// Killed for its output-buffer limit: pending output is dropped.
+    output_dropped: AtomicBool,
     kill_notify: Notify,
     /// Channel for client-side caching messages to this connection (it may
     /// be the redirect target of other clients).
@@ -169,6 +171,7 @@ impl ClientHandle {
             obuf_soft_since: AtomicU64::new(0),
             mem_reported: AtomicUsize::new(0),
             killed: AtomicBool::new(false),
+            output_dropped: AtomicBool::new(false),
             kill_notify: Notify::new(),
             push_tx: None,
         }
@@ -332,10 +335,17 @@ impl ClientHandle {
                 self.id,
                 self.addr
             );
+            self.output_dropped.store(true, Ordering::Relaxed);
             self.kill();
             return false;
         }
         true
+    }
+
+    /// The client was killed for its output-buffer limit (its pending
+    /// output must not be written).
+    pub fn output_dropped(&self) -> bool {
+        self.output_dropped.load(Ordering::Relaxed)
     }
 
     /// Re-check the soft limit of a client whose output is stuck (no new

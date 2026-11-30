@@ -582,8 +582,12 @@ impl Connection {
             *commands += 1;
             self.queue_reply(reply);
             if self.handle.is_killed() {
-                // Killed by another client or for its output-buffer limit:
-                // nothing more is written.
+                // Killed for its output-buffer limit: nothing more is
+                // written. Otherwise (CLIENT KILL, ACL DELUSER of its user)
+                // the replies so far still go out, as in Valkey.
+                if !self.handle.output_dropped() {
+                    let _ = self.flush_out().await;
+                }
                 return Ok(false);
             }
             if self.close_after_reply {
@@ -665,6 +669,9 @@ impl Connection {
     async fn write_raw(&mut self, data: &[u8]) -> std::io::Result<bool> {
         let handle = Arc::clone(&self.handle);
         tokio::select! {
+            // A write that can complete goes out even to a killed client
+            // (e.g. its last reply); one stuck on a full socket is abandoned.
+            biased;
             r = self.stream.write_all(data) => {
                 r?;
                 handle.net_out.fetch_add(data.len() as u64, Ordering::Relaxed);

@@ -888,8 +888,17 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
             RespValue::array(keep.iter().map(|n| bulk(n)).collect())
         }
         "GETKEYS" | "GETKEYSANDFLAGS" if args.len() >= 3 => match get_keys(&args[2..]) {
+            // Arguments flagged NOT_KEY (shard channels, CLUSTERSCAN's
+            // cursor) are not keys: a command with only those has none.
+            Ok(keys)
+                if !keys.is_empty()
+                    && keys.iter().all(|(_, f)| f.iter().any(|x| x == "NOT_KEY")) =>
+            {
+                RespValue::error("ERR The command has no key arguments")
+            }
             Ok(keys) => RespValue::array(
                 keys.into_iter()
+                    .filter(|(_, f)| !f.iter().any(|x| x == "NOT_KEY"))
                     .map(|(k, flags)| {
                         if sub == "GETKEYS" {
                             RespValue::bulk_string(k)
