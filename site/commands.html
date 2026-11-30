@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rCache command reference: supported Redis commands</title>
+<meta name="description" content="Every Redis command rCache {{VERSION}} recognises, grouped by data type, with its support status: {{SUPPORTED_COUNT}} of {{COMMAND_COUNT}} fully supported. Generated from the source code.">
+<link rel="canonical" href="{{BASE_URL}}commands.html">
+<meta name="robots" content="index, follow, max-snippet:-1">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="rCache">
+<meta property="og:title" content="rCache command reference">
+<meta property="og:description" content="Which Redis commands rCache supports, generated from the source code.">
+<meta property="og:url" content="{{BASE_URL}}commands.html">
+<meta property="og:image" content="{{BASE_URL}}og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="application/json" title="rCache command list" href="commands.json">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wght@400&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "rCache command reference",
+  "description": "Redis commands recognised by rCache {{VERSION}} and their support status.",
+  "url": "{{BASE_URL}}commands.html",
+  "dateModified": "{{BUILD_DATE}}",
+  "about": {"@type": "SoftwareApplication", "name": "rCache", "softwareVersion": "{{VERSION}}", "url": "{{BASE_URL}}"},
+  "publisher": {"@type": "Organization", "name": "Zeros And Ones LLC"}
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-header">
+  <div class="wrap">
+    <a class="wordmark" href="./" aria-label="rCache home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect class="tile" x="1" y="1" width="30" height="30" rx="7"/><rect x="7" y="8" width="18" height="4" rx="2" fill="#d7e3ee"/><rect x="7" y="14" width="18" height="4" rx="2" fill="#6fd3bd"/><rect x="7" y="20" width="11" height="4" rx="2" fill="#d7e3ee"/></svg>
+      rCache
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="commands.html" aria-current="page">Commands</a>
+      <a href="./#compatibility">Compatibility</a>
+      <a href="./#faq">FAQ</a>
+      <a href="{{REPO_URL}}">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <div class="page-head">
+    <h1>Command reference</h1>
+    <p>rCache {{VERSION}} recognises {{COMMAND_COUNT}} Redis commands and fully supports {{SUPPORTED_COUNT}} of them. This list is generated from the server's command registry each time the site is built, so it matches the released code. A machine-readable copy is in <a href="commands.json">commands.json</a>.</p>
+    <ul class="legend">
+      <li><span class="status supported">Supported</span>: behaves like Redis 7.2</li>
+      <li><span class="status partial">Partial</span>: works, with the limitation shown</li>
+      <li><span class="status accepted">Accepted</span>: recognised so clients connect, no effect yet</li>
+    </ul>
+  </div>
+
+  <div class="filter">
+    <label for="filter">Filter commands</label>
+    <input id="filter" type="search" placeholder="BLPOP, streams, json" autocomplete="off" spellcheck="false">
+    <output id="filter-count" for="filter" aria-live="polite">{{COMMAND_COUNT}} commands</output>
+  </div>
+
+  <table class="command-table">
+    <caption class="skip">Commands recognised by rCache, grouped by type</caption>
+    <tbody>
+{{COMMAND_ROWS}}
+    </tbody>
+  </table>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>rCache {{VERSION}}, MIT License, by Zeros And Ones LLC. Generated {{BUILD_DATE}}.</p>
+    <nav aria-label="Footer">
+      <a href="./">Overview</a>
+      <a href="{{REPO_URL}}/blob/main/FEATURES.md">Compatibility matrix</a>
+      <a href="llms.txt">llms.txt</a>
+      <a href="{{REPO_URL}}">GitHub</a>
+    </nav>
+  </div>
+</footer>
+<script src="site.js"></script>
+</body>
+</html>

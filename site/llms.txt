@@ -1,0 +1,29 @@
+# rCache
+
+> rCache is an open-source, MIT-licensed, Redis-compatible in-memory data store written in Rust. It implements the Redis wire protocol (RESP2 and RESP3), so Redis and Valkey clients connect to it unchanged. Current version: {{VERSION}}. Maintained by Zeros And Ones LLC.
+
+Key facts:
+
+- Supports strings, lists, sets, hashes, sorted sets, streams with consumer groups, bitmaps, HyperLogLog and geospatial indexes.
+- Blocking commands (BLPOP, BRPOP, BLMOVE, BLMPOP, BZPOPMIN, BZPOPMAX, BZMPOP, XREAD BLOCK, XREADGROUP BLOCK) block until data arrives or the timeout expires.
+- Transactions (MULTI/EXEC/WATCH), Lua 5.4 scripting (EVAL, EVALSHA), functions (FUNCTION LOAD, FCALL), pub/sub, ACLs, TLS via rustls, client-side caching (CLIENT TRACKING ON/OFF).
+- Persistence: RDB snapshots and an append-only file (always/everysec/no fsync); AOF replay restores transactions and absolute expiry times; BGREWRITEAOF and WAITAOF.
+- Built in beyond Redis: JSON documents (JSON.*), Bloom filters (BF.*), Count-Min Sketch (CMS.*), Top-K (TOPK.*), rate limiting (RATELIMIT.*), an HTTP API and Prometheus metrics.
+- Not yet implemented: replication, cluster mode, keyspace notifications, per-field hash expiration, time series, vector search. Those commands are accepted for client compatibility but have no effect.
+- RDB files and DUMP payloads are rCache-specific and not interchangeable with Redis.
+- {{SUPPORTED_COUNT}} of {{COMMAND_COUNT}} recognised commands are fully supported.
+
+## Docs
+
+- [Overview]({{BASE_URL}}): what rCache is, what works, quick start, differences from Redis, FAQ
+- [Command reference]({{BASE_URL}}commands.html): every recognised command with its support status
+- [Command list as JSON]({{BASE_URL}}commands.json): machine-readable command, group and status
+- [Compatibility matrix]({{REPO_URL}}/blob/main/FEATURES.md): feature-by-feature comparison with Redis 7.2 / Valkey 8
+- [README]({{REPO_URL}}/blob/main/README.md): build, run, configuration flags, HTTP API
+
+## Optional
+
+- [Full documentation in one file]({{BASE_URL}}llms-full.txt)
+- [Changelog]({{REPO_URL}}/blob/main/CHANGELOG.md)
+- [Security policy]({{REPO_URL}}/blob/main/SECURITY.md)
+- [Source code]({{REPO_URL}})
