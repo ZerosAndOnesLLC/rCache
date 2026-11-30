@@ -392,6 +392,43 @@ fn dump(set: &LibSet) -> Vec<u8> {
     rdb_string::seal(out)
 }
 
+/// The code of every loaded library, in name order, for RDB snapshots
+/// (`rdbSaveFunctions`). Empty when the functions engine was never used.
+pub(crate) fn library_codes() -> Vec<Bytes> {
+    let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .map(|engine| {
+            engine
+                .libs
+                .libraries
+                .values()
+                .map(|lib| lib.code.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Install the libraries found in an RDB file (`RDB_OPCODE_FUNCTION2`
+/// payloads), as `rdbFunctionLoad` does at startup: each library is created
+/// without replace semantics, so a duplicate library or function name, or
+/// code that fails to compile, fails the load. The libraries replace the
+/// current set only if all of them load.
+pub(crate) fn load_rdb_libraries(codes: Vec<Bytes>) -> Result<(), String> {
+    let result = with_engine(|engine| {
+        let mut set = LibSet::default();
+        for code in codes {
+            create_library(&engine.vm, &mut set, code, false)?;
+        }
+        engine.libs = set;
+        Ok(())
+    });
+    match result {
+        Ok(r) => r,
+        Err(_) => Err("failed to initialize the Lua interpreter".into()),
+    }
+}
+
 /// Parse a FUNCTION DUMP payload into a new library set.
 fn restore(vm: &ScriptVm, payload: &[u8]) -> Result<LibSet, String> {
     let Some(body) = rdb_string::verify(payload) else {

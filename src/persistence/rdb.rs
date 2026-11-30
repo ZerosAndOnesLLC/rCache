@@ -10,6 +10,7 @@
 //! the `rcache-ver` AUX field) are still loaded through
 //! [`super::rdb_legacy`].
 
+use bytes::Bytes;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
@@ -76,6 +77,11 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
             "rcache-version",
             env!("CARGO_PKG_VERSION").as_bytes(),
         );
+        // Function libraries precede the databases, as in `rdbSaveRio`.
+        for code in crate::scripting_engine::functions::library_codes() {
+            buf.push(RDB_OPCODE_FUNCTION2);
+            rdb_value::write_string(&mut buf, &code);
+        }
         w.put(&buf)?;
 
         let encoder = rdb_value::Encoder::new();
@@ -161,6 +167,7 @@ pub fn load_bytes(data: &[u8], num_databases: usize) -> io::Result<Store> {
     let now_ms = clock::now_unix_ms();
     let mut expire_ms: Option<i64> = None;
     let mut lfu: Option<u8> = None;
+    let mut functions: Vec<Bytes> = Vec::new();
 
     loop {
         let t = r.u8()?;
@@ -214,10 +221,8 @@ pub fn load_bytes(data: &[u8], num_databases: usize) -> io::Result<Store> {
                 ));
             }
             RDB_OPCODE_FUNCTION2 => {
-                // Function libraries (FUNCTION LOAD) are not supported; skip
-                // their code rather than refusing the whole dataset.
-                r.string()?;
-                tracing::warn!("RDB contains a function library; skipped (functions unsupported)");
+                // Library code; compiled once the whole file has loaded.
+                functions.push(r.string()?);
                 continue;
             }
             RDB_OPCODE_FUNCTION_PRE_GA => {
@@ -262,6 +267,12 @@ pub fn load_bytes(data: &[u8], num_databases: usize) -> io::Result<Store> {
                 )));
             }
         }
+    }
+    if !functions.is_empty() {
+        let count = functions.len();
+        crate::scripting_engine::functions::load_rdb_libraries(functions)
+            .map_err(|e| invalid(format!("Failed loading library, {e}")))?;
+        tracing::info!("Loaded {count} function libraries from RDB");
     }
     Ok(store)
 }

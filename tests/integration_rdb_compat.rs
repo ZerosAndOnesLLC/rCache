@@ -12,6 +12,7 @@
 //!   `list-quicklist.rdb`, `zset-ziplist.rdb` — legacy-encoding RDB files from
 //!   the Redis test suite (`tests/assets`, BSD-3-Clause), with the contents
 //!   Redis 7.2 reports after loading them (`*.rdb.json`).
+//! * `redis72_functions.rdb` — Redis 7.2 `SAVE` with two function libraries.
 //! * `rcache012.rdb`, `rcache012_dump_payloads.json` — snapshot and payloads
 //!   written by rCache 0.12 in its former private format.
 
@@ -534,4 +535,100 @@ fn restores_legacy_rcache_payloads() {
         expect["has_ttl"] = json!(false);
         assert_matches(&mut c, &key, &expect, "rcache012 payload");
     }
+}
+
+/// Library code and names reported by FUNCTION LIST WITHCODE, sorted.
+fn function_libraries(c: &mut Conn) -> Vec<(String, Vec<u8>)> {
+    let mut libs: Vec<(String, Vec<u8>)> = array_of(q(c, &[b"FUNCTION", b"LIST", b"WITHCODE"]))
+        .into_iter()
+        .map(|lib| {
+            let lib = array_of(lib);
+            (
+                text_of(field(&lib, "library_name")),
+                bytes_of(field(&lib, "library_code")),
+            )
+        })
+        .collect();
+    libs.sort();
+    libs
+}
+
+fn exercise_functions(c: &mut Conn, ctx: &str) {
+    let n: i64 = redis::cmd("FCALL")
+        .arg("hset_now")
+        .arg(1)
+        .arg("h")
+        .arg(ctx)
+        .arg("v")
+        .query(c)
+        .unwrap();
+    assert_eq!(n, 1, "{ctx}");
+    let echo: String = redis::cmd("FCALL_RO")
+        .arg("echo_ro")
+        .arg(0)
+        .arg("hi")
+        .query(c)
+        .unwrap();
+    assert_eq!(echo, "hi", "{ctx}");
+    let sum: i64 = redis::cmd("FCALL")
+        .arg("add2")
+        .arg(0)
+        .arg(40)
+        .query(c)
+        .unwrap();
+    assert_eq!(sum, 42, "{ctx}");
+}
+
+#[test]
+fn loads_and_saves_function_libraries() {
+    // `redis72_functions.rdb`: Redis 7.2.17 SAVE after FUNCTION LOAD of two
+    // libraries (`mylib`, and `other` whose code Redis stored LZF-compressed)
+    // plus one key.
+    let (s, dir) = spawn_with_rdb(&fixture("redis72_functions.rdb"), "functions");
+    let mut c = s.client().get_connection().unwrap();
+    let v: String = redis::cmd("GET").arg("plain").query(&mut c).unwrap();
+    assert_eq!(v, "key");
+    let libs = function_libraries(&mut c);
+    let names: Vec<&str> = libs.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["mylib", "other"]);
+    assert!(libs[1].1.starts_with(b"#!lua name=other\n"));
+    exercise_functions(&mut c, "loaded from Redis RDB");
+
+    // SAVE writes the libraries back (RDB_OPCODE_FUNCTION2 before the
+    // databases) and they survive a restart.
+    let _: () = redis::cmd("SAVE").query(&mut c).unwrap();
+    drop(c);
+    drop(s);
+    let data = std::fs::read(dir.join("dump.rdb")).unwrap();
+    let first_select = data.iter().position(|&b| b == 0xFE).unwrap();
+    assert!(data[..first_select].contains(&245), "FUNCTION2 opcode");
+    let s = Server::spawn_in(Some(&dir), &["--dbfilename", "dump.rdb"]);
+    let mut c = s.client().get_connection().unwrap();
+    assert_eq!(function_libraries(&mut c), libs);
+    exercise_functions(&mut c, "reloaded");
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rdb_with_broken_library_fails_to_load() {
+    // A library that does not compile makes Redis abort the load; rCache
+    // refuses the file too (and starts empty) rather than half-loading it.
+    let code = b"#!lua name=bad\nthis is not lua";
+    let mut body = b"REDIS0011".to_vec();
+    body.push(245);
+    body.push(code.len() as u8);
+    body.extend_from_slice(code);
+    body.extend_from_slice(&[0xFE, 0x00, 0x00, 0x01, b'k', 0x01, b'v', 0xFF]);
+    let crc = redis_crc64(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+    let dir = scratch_dir("badlib");
+    std::fs::write(dir.join("dump.rdb"), &body).unwrap();
+    let s = Server::spawn_in(Some(&dir), &["--dbfilename", "dump.rdb"]);
+    let mut c = s.client().get_connection().unwrap();
+    let dbsize: i64 = redis::cmd("DBSIZE").query(&mut c).unwrap();
+    assert_eq!(dbsize, 0);
+    assert!(function_libraries(&mut c).is_empty());
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }
