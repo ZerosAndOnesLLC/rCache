@@ -1167,10 +1167,17 @@ impl Connection {
         let exec_db = self.db_index;
         crate::command::acl::set_current_user(&self.auth_username);
         let exec_start = std::time::Instant::now();
+        let is_script = is_script_command(&cmd_name);
+        if is_script {
+            crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
+        }
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
-        if is_script_command(&cmd_name) {
-            self.script_stats
-                .push(crate::scripting_engine::stats::drain());
+        if is_script {
+            let drained = crate::scripting_engine::stats::drain();
+            for line in &drained.0.monitor_lines {
+                self.state.monitors.broadcast(line.clone());
+            }
+            self.script_stats.push(drained);
         }
         self.last_exec_us = Some(exec_start.elapsed().as_micros() as u64);
         if is_write {
@@ -1943,7 +1950,9 @@ impl Connection {
 
     /// Send this command to MONITOR clients, if any are connected.
     fn feed_monitors(&self, cmd_name: &str, args: &[Bytes]) {
+        // Like Redis, unknown commands and arity errors are never shown.
         if self.state.monitors.is_active()
+            && self.state.registry.validate(args).is_ok()
             && let Some(line) =
                 super::monitor::format_line(cmd_name, self.db_index, &self.peer_addr, args)
         {
@@ -2576,10 +2585,17 @@ impl Connection {
                     args,
                     start_time: self.state.start_time,
                 };
+                let is_script = is_script_command(&name);
+                if is_script {
+                    crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
+                }
                 let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
-                if is_script_command(&name) {
-                    self.script_stats
-                        .push(crate::scripting_engine::stats::drain());
+                if is_script {
+                    let drained = crate::scripting_engine::stats::drain();
+                    for line in &drained.0.monitor_lines {
+                        self.state.monitors.broadcast(line.clone());
+                    }
+                    self.script_stats.push(drained);
                 }
                 self.db_index = ctx.db_index;
                 result

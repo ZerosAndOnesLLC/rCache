@@ -4,7 +4,7 @@ pub(crate) mod clients;
 mod connection;
 mod info;
 pub(crate) mod migrate;
-mod monitor;
+pub(crate) mod monitor;
 mod resp3;
 
 use bytes::Bytes;

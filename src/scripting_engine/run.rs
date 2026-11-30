@@ -250,8 +250,15 @@ fn call_command(
     use super::stats::{self, Outcome};
     let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     let known = command_arity(&name).is_some().then_some(name.as_str());
+    // MONITOR shows commands scripts run as `[db lua]`, once they ran.
+    let monitor_line = stats::monitoring()
+        .then(|| crate::server::monitor::format_line(&name, state.db, "lua", &args))
+        .flatten();
     let started = Instant::now();
     let result = call_command_unrecorded(store, state, args);
+    if let (Some(line), Ok(_)) = (monitor_line, &result) {
+        stats::push_monitor_line(line);
+    }
     let usec = started.elapsed().as_micros() as u64;
     match &result {
         Ok(RespValue::Error(e)) => stats::record(known, Outcome::Failed(e), usec),

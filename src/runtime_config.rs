@@ -230,6 +230,9 @@ pub fn get() -> &'static RuntimeConfig {
     RUNTIME.get_or_init(|| RuntimeConfig::from_config(&Config::default()))
 }
 
+/// Fixed at startup in rCache, though Redis can change them at runtime.
+const RUNTIME_ONLY_IN_REDIS: &[&str] = &["appendonly", "port", "bind", "tls-port"];
+
 fn param(name: &str) -> Option<&'static Param> {
     PARAMS.iter().find(|p| {
         p.name.eq_ignore_ascii_case(name) || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
@@ -430,7 +433,11 @@ impl RuntimeConfig {
             if validated.iter().any(|(q, _)| std::ptr::eq(*q, p)) {
                 return Err(fail("duplicate parameter"));
             }
-            if !p.mutable {
+            // Settings Redis can change at runtime but rCache can't yet
+            // accept their current value (a no-op), so a CONFIG GET/SET
+            // round trip works.
+            let fixed_at_startup = RUNTIME_ONLY_IN_REDIS.contains(&p.name);
+            if !p.mutable && !fixed_at_startup {
                 return Err(fail("can't set immutable config"));
             }
             let canonical = match p.kind {
@@ -475,6 +482,9 @@ impl RuntimeConfig {
                     raw.clone()
                 }
             };
+            if fixed_at_startup && self.value(p.name).as_deref() != Some(canonical.as_str()) {
+                return Err(fail("can't change this config at runtime"));
+            }
             validated.push((p, canonical));
         }
 
@@ -568,9 +578,18 @@ mod tests {
                 .contains("Unknown option")
         );
         assert!(
-            c.set(&[pair("port", "1")])
+            c.set(&[pair("databases", "1")])
                 .unwrap_err()
                 .contains("immutable")
+        );
+        // Startup-only here but runtime in Redis: the current value is a
+        // no-op, a change is refused.
+        let port = c.value("port").unwrap();
+        assert!(c.set(&[pair("port", &port)]).is_ok());
+        assert!(
+            c.set(&[pair("port", "1")])
+                .unwrap_err()
+                .contains("can't change")
         );
         assert!(c.set(&[pair("hz", "x")]).unwrap_err().contains("integer"));
         assert!(
