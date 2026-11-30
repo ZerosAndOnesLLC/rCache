@@ -522,6 +522,20 @@ fn resp_object_to_json(obj: &crate::storage::RedisObject) -> Value {
             })
         }
         RedisObject::Json(v) => v.clone(),
+        RedisObject::PathHash(tree) => {
+            let lossy = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+            let map: serde_json::Map<String, Value> = tree
+                .iter()
+                .map(|(path, payload)| {
+                    let fields: serde_json::Map<String, Value> = payload
+                        .iter()
+                        .map(|(f, v)| (lossy(f), Value::String(lossy(v))))
+                        .collect();
+                    (lossy(path), Value::Object(fields))
+                })
+                .collect();
+            Value::Object(map)
+        }
     }
 }
 

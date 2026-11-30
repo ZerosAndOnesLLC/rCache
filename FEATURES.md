@@ -38,6 +38,7 @@ The full list of recognised commands is generated from the source on the
 | Bitmaps and `BITFIELD` | Yes | |
 | HyperLogLog | Yes | Dense encoding only |
 | Geospatial | Yes | |
+| Path hashes (Valkey 9.2 `PH*`) | Yes | All 12 commands; `pathhash` type, encoding, ACL category and `p` notification class; RDB type 23 / `DUMP` version 81 as in Valkey |
 | Per-field hash expiration (`HEXPIRE`) | Accepted | |
 | Compact encodings (listpack, intset) | No | `OBJECT ENCODING` reports Redis names |
 

@@ -3,6 +3,21 @@
 ## Unreleased
 
 ### Features
+- **Path hashes (Valkey 9.2)** — the `pathhash` type and its commands:
+  `PHSET`, `PHMSET`, `PHGET`, `PHMGET`, `PHGETALL`, `PHDEL`, `PHPATHEXISTS`,
+  `PHPATHDEL` (exact or `WITHSUBPATHS`), `PHPATHCOUNT`, `PHPATHSCAN`,
+  `PHPREFIXES` (stored ancestors of a path, deepest first, with `LENGTHS`,
+  `WITHVALUES`/`FIELDS`, `COUNT`, `EXCLUDESELF`, `MAXPATHLEN`) and `PHSCAN`.
+  Replies, errors and dirty accounting follow Valkey 9.2.1; `TYPE`,
+  `OBJECT ENCODING`, `SCAN ... TYPE pathhash`, the `@pathhash` ACL category,
+  the `p` keyspace-notification class, `COPY`, `MEMORY USAGE`, `DUMP`/`RESTORE`,
+  RDB and AOF all support it. Paths live in an ordered index, so prefix
+  operations only visit matching paths. `DUMP` payloads and RDB files holding
+  path hashes use Valkey's format (RDB type 23, version 81, `VALKEY081` magic)
+  and load in Valkey 9.2 and back; snapshots without path hashes are unchanged.
+  `SCAN TYPE` now matches type names case-insensitively and rejects unknown
+  names, as Valkey does.
+
 - **Keyspace notifications** — `CONFIG SET notify-keyspace-events` now publishes
   `__keyspace@<db>__:<key>` / `__keyevent@<db>__:<event>` messages with the
   event names, classes and order of Redis 7.2, including `new`, `expired`,

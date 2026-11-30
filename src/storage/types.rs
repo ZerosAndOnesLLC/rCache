@@ -1,4 +1,5 @@
 use super::encoding::{self, HashValue, ListValue, SetValue};
+use super::path_hash::PathHashValue;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -13,6 +14,7 @@ pub enum RedisObject {
     SortedSet(SortedSetData),
     Stream(StreamData),
     Json(serde_json::Value),
+    PathHash(PathHashValue),
 }
 
 impl RedisObject {
@@ -25,6 +27,7 @@ impl RedisObject {
             RedisObject::SortedSet(_) => "zset",
             RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
+            RedisObject::PathHash(_) => "pathhash",
         }
     }
 
@@ -39,6 +42,7 @@ impl RedisObject {
             RedisObject::SortedSet(z) => encoding::zset_encoding(z.hw_len, z.hw_elem),
             RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
+            RedisObject::PathHash(_) => "pathhash",
         }
     }
 }
@@ -81,6 +85,7 @@ impl RedisObject {
                 // Rough estimate without serializing
                 estimate_json_size(v)
             }
+            RedisObject::PathHash(p) => p.estimate_memory(),
         }
     }
 }

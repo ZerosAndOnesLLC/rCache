@@ -43,6 +43,7 @@ pub const CATEGORIES: &[&str] = &[
     "connection",
     "transaction",
     "scripting",
+    "pathhash",
     "json",
     "bloom",
     "cms",

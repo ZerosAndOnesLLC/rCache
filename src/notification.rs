@@ -28,9 +28,10 @@ pub const STREAM: u32 = 1 << 10; // t
 pub const KEY_MISS: u32 = 1 << 11; // m (not part of A)
 pub const MODULE: u32 = 1 << 13; // d
 pub const NEW: u32 = 1 << 14; // n (not part of A)
+pub const PATH_HASH: u32 = 1 << 15; // p (Valkey 9.2 path hashes)
 /// `A`: every class except key-miss and new.
 pub const ALL: u32 =
-    GENERIC | STRING | LIST | SET | HASH | ZSET | EXPIRED | EVICTED | STREAM | MODULE;
+    GENERIC | STRING | LIST | SET | HASH | ZSET | EXPIRED | EVICTED | STREAM | MODULE | PATH_HASH;
 
 /// Active `notify-keyspace-events` flags.
 static FLAGS: AtomicU32 = AtomicU32::new(0);
@@ -62,6 +63,7 @@ pub fn parse_flags(classes: &str) -> Option<u32> {
             'm' => KEY_MISS,
             'd' => MODULE,
             'n' => NEW,
+            'p' => PATH_HASH,
             _ => return None,
         };
     }
@@ -85,6 +87,7 @@ pub fn flags_to_string(flags: u32) -> String {
             (EVICTED, 'e'),
             (STREAM, 't'),
             (MODULE, 'd'),
+            (PATH_HASH, 'p'),
             (NEW, 'n'),
         ] {
             if flags & bit != 0 {

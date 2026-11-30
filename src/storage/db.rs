@@ -794,7 +794,7 @@ impl Database {
 
             if let Some(tf) = type_filter
                 && let Some(obj) = self.data.get(key)
-                && obj.type_name() != tf
+                && !obj.type_name().eq_ignore_ascii_case(tf)
             {
                 continue;
             }
