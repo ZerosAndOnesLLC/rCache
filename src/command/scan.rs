@@ -162,6 +162,7 @@ pub fn cmd_sscan(ctx: &mut CommandContext) -> RespValue {
         };
         let (next, items) = scan_collection(
             set.iter().map(|m| (m, ())),
+            set.encoding() != "hashtable",
             cursor,
             opts.count,
             opts.pattern.as_deref(),
@@ -183,6 +184,7 @@ pub fn cmd_hscan(ctx: &mut CommandContext) -> RespValue {
         };
         let (next, matched) = scan_collection(
             hash.live_iter(),
+            hash.encoding() == "listpack",
             cursor,
             opts.count,
             opts.pattern.as_deref(),
@@ -203,8 +205,16 @@ pub fn cmd_zscan(ctx: &mut CommandContext) -> RespValue {
         let RedisObject::SortedSet(zset) = obj else {
             return None;
         };
+        let compact = !zset.converted
+            && crate::storage::encoding::zset_encoding(zset.hw_len, zset.hw_elem) == "listpack";
+        let members: Box<dyn Iterator<Item = (&Bytes, &f64)>> = if compact {
+            Box::new(zset.scores.iter().map(|k| (&k.member, &k.score)))
+        } else {
+            Box::new(zset.members.iter())
+        };
         let (next, matched) = scan_collection(
-            zset.members.iter(),
+            members,
+            compact,
             cursor,
             opts.count,
             opts.pattern.as_deref(),
@@ -239,10 +249,20 @@ fn cursor_hash(b: &[u8]) -> u64 {
 /// if others are added or removed in between. MATCH filters after selection.
 fn scan_collection<'a, T>(
     items: impl Iterator<Item = (&'a Bytes, T)>,
+    compact: bool,
     cursor: usize,
     count: usize,
     pattern: Option<&str>,
 ) -> (u64, Vec<(&'a Bytes, T)>) {
+    let matches = |m: &Bytes| match pattern {
+        Some(p) => glob_match(p, &String::from_utf8_lossy(m)),
+        None => true,
+    };
+    // A compact (listpack / intset) collection is returned whole, in its
+    // own order, with cursor 0, as Valkey does.
+    if compact {
+        return (0, items.filter(|(m, _)| matches(m)).collect());
+    }
     let cursor = cursor as u64;
     let mut cands: Vec<(u64, &'a Bytes, T)> = items
         .filter_map(|(m, v)| {
@@ -264,10 +284,7 @@ fn scan_collection<'a, T>(
     cands.truncate(take);
     let out = cands
         .into_iter()
-        .filter(|(_, m, _)| match pattern {
-            Some(p) => glob_match(p, &String::from_utf8_lossy(m)),
-            None => true,
-        })
+        .filter(|(_, m, _)| matches(m))
         .map(|(_, m, v)| (m, v))
         .collect();
     (next, out)
