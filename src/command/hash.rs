@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::{HashValue, RedisObject};
 use bytes::Bytes;
@@ -20,13 +21,16 @@ fn ensure_hash<'a>(
     }
 }
 
-fn cleanup_empty_hash(ctx: &mut CommandContext, key: &Bytes) {
+/// Delete `key` if it holds an empty hash. Returns true if it was deleted.
+fn cleanup_empty_hash(ctx: &mut CommandContext, key: &Bytes) -> bool {
     let db = ctx.db();
     if let Some(RedisObject::Hash(h)) = db.get(key)
         && h.is_empty()
     {
         db.remove(key);
+        return true;
     }
+    false
 }
 
 pub fn cmd_hset(ctx: &mut CommandContext) -> RespValue {
@@ -64,6 +68,7 @@ fn hset_generic(ctx: &mut CommandContext, name: &str) -> RespValue {
 
     // Redis counts every field written.
     ctx.db().record_changes((pairs.len() / 2) as u64);
+    ctx.notify(notify::HASH, "hset", &key);
     RespValue::integer(added)
 }
 
@@ -83,6 +88,7 @@ pub fn cmd_hsetnx(ctx: &mut CommandContext) -> RespValue {
         RespValue::integer(0)
     } else {
         hash.insert(field, value);
+        ctx.notify(notify::HASH, "hset", &key);
         RespValue::integer(1)
     }
 }
@@ -134,7 +140,12 @@ pub fn cmd_hdel(ctx: &mut CommandContext) -> RespValue {
                 }
             }
             ctx.db().record_changes(removed as u64);
-            cleanup_empty_hash(ctx, &key);
+            if removed > 0 {
+                ctx.notify(notify::HASH, "hdel", &key);
+            }
+            if cleanup_empty_hash(ctx, &key) {
+                ctx.notify(notify::GENERIC, "del", &key);
+            }
             RespValue::integer(removed)
         }
         Some(_) => RespValue::wrong_type(),
@@ -244,6 +255,7 @@ pub fn cmd_hincrby(ctx: &mut CommandContext) -> RespValue {
     };
 
     hash.insert(field, Bytes::from(new_val.to_string()));
+    ctx.notify(notify::HASH, "hincrby", &key);
     RespValue::integer(new_val)
 }
 
@@ -277,6 +289,7 @@ pub fn cmd_hincrbyfloat(ctx: &mut CommandContext) -> RespValue {
 
     let s = super::parse::format_human_float(new_val);
     hash.insert(field, Bytes::from(s.clone()));
+    ctx.notify(notify::HASH, "hincrbyfloat", &key);
     RespValue::bulk_string(Bytes::from(s))
 }
 

@@ -446,6 +446,9 @@ impl RuntimeConfig {
     /// before any is applied. Returns the Redis error text on failure.
     pub fn set(&self, pairs: &[(String, String)]) -> Result<(), String> {
         let mut validated: Vec<(&'static Param, String)> = Vec::with_capacity(pairs.len());
+        // Parsed notify-keyspace-events flags: the normalized string drops
+        // `n` when `A` is set (as in Redis), so it can't be re-parsed.
+        let mut notify_flags = None;
         for (name, raw) in pairs {
             let Some(p) = param(name) else {
                 return Err(format!(
@@ -518,14 +521,22 @@ impl RuntimeConfig {
                     lower
                 }
                 Kind::Str => {
-                    if p.name == "notify-keyspace-events"
-                        && !raw.chars().all(|c| "KEg$lshzxetmdnA".contains(c))
-                    {
-                        return Err(fail(
-                            "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.",
-                        ));
+                    if p.name == "notify-keyspace-events" {
+                        // Stored normalized, as Redis reports it (KA -> AK).
+                        match crate::notification::parse_flags(raw) {
+                            Some(flags) => {
+                                notify_flags = Some(flags);
+                                crate::notification::flags_to_string(flags)
+                            }
+                            None => {
+                                return Err(fail(
+                                    "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.",
+                                ));
+                            }
+                        }
+                    } else {
+                        raw.clone()
                     }
-                    raw.clone()
                 }
             };
             if fixed_at_startup && self.value(p.name).as_deref() != Some(canonical.as_str()) {
@@ -564,6 +575,9 @@ impl RuntimeConfig {
                 "min-replicas-max-lag" => self
                     .min_replicas_max_lag
                     .store(v.parse().unwrap_or(10), Ordering::Relaxed),
+                "notify-keyspace-events" => {
+                    crate::notification::set_flags(notify_flags.unwrap_or(0))
+                }
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))
                 }

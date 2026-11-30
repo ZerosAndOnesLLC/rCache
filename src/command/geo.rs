@@ -689,6 +689,10 @@ pub fn cmd_geoadd(ctx: &mut CommandContext) -> RespValue {
     if empty {
         ctx.db().remove(&key);
     }
+    // GEOADD runs as ZADD in Redis.
+    if added > 0 || updated > 0 {
+        ctx.notify(crate::notification::ZSET, "zadd", &key);
+    }
     RespValue::integer(if ch { added + updated } else { added })
 }
 
@@ -978,7 +982,10 @@ fn georadius_generic(ctx: &mut CommandContext, src_idx: usize, variant: Variant)
     if !exists {
         return match storekey {
             Some(dest) => {
-                ctx.db().remove(&dest);
+                let db = ctx.db();
+                if db.remove(&dest).is_some() {
+                    db.notify(crate::notification::GENERIC, "del", &dest);
+                }
                 RespValue::integer(0)
             }
             None => RespValue::array(vec![]),
@@ -1021,7 +1028,17 @@ fn georadius_generic(ctx: &mut CommandContext, src_idx: usize, variant: Variant)
             zset.insert(gp.member.clone(), score);
         }
         let n = points.len() as i64;
-        ctx.db().store_result(dest, RedisObject::SortedSet(zset));
+        let event = if is_search {
+            "geosearchstore"
+        } else {
+            "georadiusstore"
+        };
+        ctx.db().store_result(
+            dest,
+            RedisObject::SortedSet(zset),
+            crate::notification::ZSET,
+            event,
+        );
         return RespValue::integer(n);
     }
 

@@ -1,4 +1,5 @@
 use super::types::RedisObject;
+use crate::notification as notify;
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -73,6 +74,10 @@ pub struct Database {
     /// (one branch) when no client is blocked.
     watched: HashMap<Bytes, u32>,
     ready: Vec<Bytes>,
+    /// Keyspace notifications recorded since the last drain, as
+    /// (global sequence, event, key). Only filled while notifications are
+    /// enabled for the event's class.
+    events: Vec<(u64, &'static str, Bytes)>,
     expired_count: u64,
     evicted_count: u64,
     hits: u64,
@@ -96,6 +101,7 @@ impl Database {
             removed_log: Vec::new(),
             watched: HashMap::new(),
             ready: Vec::new(),
+            events: Vec::new(),
             expired_count: 0,
             evicted_count: 0,
             hits: 0,
@@ -121,6 +127,20 @@ impl Database {
     /// Take watched keys modified since the last call.
     pub fn take_ready(&mut self) -> Vec<Bytes> {
         std::mem::take(&mut self.ready)
+    }
+
+    /// Record a keyspace notification of `class` for `key` (a no-op unless
+    /// notifications are enabled for that class).
+    #[inline]
+    pub fn notify(&mut self, class: u32, event: &'static str, key: &Bytes) {
+        if notify::enabled(class) {
+            self.events.push((notify::next_seq(), event, key.clone()));
+        }
+    }
+
+    /// Take the notifications recorded since the last call.
+    pub fn take_events(&mut self) -> Vec<(u64, &'static str, Bytes)> {
+        std::mem::take(&mut self.events)
     }
 
     /// True while the AOF is being replayed (expiry is not enforced).
@@ -157,14 +177,22 @@ impl Database {
         }
         if !super::pause::expiry_paused() && self.remove_implicit(key).is_some() {
             self.expired_count += 1;
+            self.notify(notify::EXPIRED, "expired", key);
         }
         true
+    }
+
+    /// Delete `key` if it is logically expired (Redis' expireIfNeeded).
+    /// Returns true if the key is expired.
+    pub fn expire_if_needed(&mut self, key: &Bytes) -> bool {
+        !self.expires.is_empty() && self.expire_lazily(key)
     }
 
     /// Remove a key chosen by the eviction policy.
     pub fn evict(&mut self, key: &Bytes) {
         if self.remove_implicit(key).is_some() {
             self.evicted_count += 1;
+            self.notify(notify::EVICTED, "evicted", key);
         }
     }
 
@@ -216,7 +244,7 @@ impl Database {
     /// Get a value, performing lazy expiration check.
     pub fn get(&mut self, key: &Bytes) -> Option<&RedisObject> {
         if self.expire_lazily(key) {
-            self.misses += 1;
+            self.key_miss(key);
             return None;
         }
         self.touch_lru(key);
@@ -226,8 +254,21 @@ impl Database {
             self.hits += 1;
         } else {
             self.misses += 1;
+            if notify::keymiss_enabled() {
+                self.events
+                    .push((notify::next_seq(), "keymiss", key.clone()));
+            }
         }
         value
+    }
+
+    /// A read lookup missed: count it and emit `keymiss`.
+    fn key_miss(&mut self, key: &Bytes) {
+        self.misses += 1;
+        if notify::keymiss_enabled() {
+            self.events
+                .push((notify::next_seq(), "keymiss", key.clone()));
+        }
     }
 
     /// (keyspace_hits, keyspace_misses, modifications) for INFO.
@@ -294,6 +335,9 @@ impl Database {
                 let value = default();
                 let new_size = key.len() + value.estimate_memory() + 64;
                 self.used_memory += new_size;
+                if notify::enabled(notify::NEW) {
+                    self.events.push((notify::next_seq(), "new", key.clone()));
+                }
                 e.insert(value)
             }
         }
@@ -301,6 +345,7 @@ impl Database {
 
     /// Set a value, removing any existing expiration.
     pub fn set(&mut self, key: Bytes, value: RedisObject) {
+        self.expire_before_overwrite(&key);
         self.expires.remove(&key);
         self.touch_lru(&key);
         self.touch_lfu(&key);
@@ -310,14 +355,31 @@ impl Database {
         if let Some(old) = self.data.get(&key) {
             let old_size = key.len() + old.estimate_memory() + 64;
             self.used_memory = self.used_memory.saturating_sub(old_size);
+        } else {
+            self.notify(notify::NEW, "new", &key);
         }
         self.used_memory += new_size;
         self.data.insert(key, value);
     }
 
+    /// A write replacing `key` first deletes it if it is logically expired
+    /// (Redis' lookupKeyWrite), so the overwrite is a new key.
+    fn expire_before_overwrite(&mut self, key: &Bytes) {
+        if !self.expires.is_empty() {
+            self.expire_lazily(key);
+        }
+    }
+
     /// Store the result of a `*STORE` command at `key`: an empty collection
     /// deletes the destination instead (Redis never keeps empty collections).
-    pub fn store_result(&mut self, key: Bytes, value: RedisObject) {
+    /// Emits `event` (of `class`) on store, or `del` if a key was deleted.
+    pub fn store_result(
+        &mut self,
+        key: Bytes,
+        value: RedisObject,
+        class: u32,
+        event: &'static str,
+    ) {
         let empty = match &value {
             RedisObject::List(l) => l.is_empty(),
             RedisObject::Set(s) => s.is_empty(),
@@ -326,14 +388,18 @@ impl Database {
             _ => false,
         };
         if empty {
-            self.remove(&key);
+            if self.remove(&key).is_some() {
+                self.notify(notify::GENERIC, "del", &key);
+            }
         } else {
-            self.set(key, value);
+            self.set(key.clone(), value);
+            self.notify(class, event, &key);
         }
     }
 
     /// Set a value, keeping the existing expiration if any.
     pub fn set_keep_ttl(&mut self, key: Bytes, value: RedisObject) {
+        self.expire_before_overwrite(&key);
         self.touch_lru(&key);
         self.touch_lfu(&key);
         self.bump_version(&key);
@@ -342,6 +408,8 @@ impl Database {
         if let Some(old) = self.data.get(&key) {
             let old_size = key.len() + old.estimate_memory() + 64;
             self.used_memory = self.used_memory.saturating_sub(old_size);
+        } else {
+            self.notify(notify::NEW, "new", &key);
         }
         self.used_memory += new_size;
         self.data.insert(key, value);
@@ -349,10 +417,12 @@ impl Database {
 
     /// Check if a key exists (with lazy expiration).
     pub fn exists(&mut self, key: &Bytes) -> bool {
-        if self.expire_lazily(key) {
-            return false;
+        let found = !self.expire_lazily(key) && self.data.contains_key(key);
+        if !found && notify::keymiss_enabled() {
+            self.events
+                .push((notify::next_seq(), "keymiss", key.clone()));
         }
-        self.data.contains_key(key)
+        found
     }
 
     /// Remove a key and its expiration.
@@ -490,6 +560,7 @@ impl Database {
             if self.remove_implicit(&key).is_some() {
                 self.expired_count += 1;
                 deleted += 1;
+                self.notify(notify::EXPIRED, "expired", &key);
             }
         }
 
@@ -563,6 +634,7 @@ impl Database {
             if let Some(exp) = expire {
                 self.expires.insert(to.clone(), exp);
             }
+            self.notify(notify::NEW, "new", &to);
             // [C1] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
@@ -627,6 +699,7 @@ impl Database {
             if let Some(exp) = expire {
                 self.expires.insert(to.clone(), exp);
             }
+            self.notify(notify::NEW, "new", &to);
             // [C4] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
@@ -830,7 +903,7 @@ impl Database {
     /// LOOKUP_NOTOUCH: TYPE, TTL, OBJECT, ...). Lazy expiry still applies.
     pub fn get_no_touch(&mut self, key: &Bytes) -> Option<&RedisObject> {
         if self.expire_lazily(key) {
-            self.misses += 1;
+            self.key_miss(key);
             return None;
         }
         let value = self.data.get(key);
@@ -838,6 +911,10 @@ impl Database {
             self.hits += 1;
         } else {
             self.misses += 1;
+            if notify::keymiss_enabled() {
+                self.events
+                    .push((notify::next_seq(), "keymiss", key.clone()));
+            }
         }
         value
     }

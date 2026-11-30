@@ -274,7 +274,12 @@ fn sort_generic(ctx: &mut CommandContext, readonly: bool) -> RespValue {
                 }
             }
             let n = out.len() as i64;
-            db.store_result(dest, RedisObject::List(ListValue::from(out)));
+            db.store_result(
+                dest,
+                RedisObject::List(ListValue::from(out)),
+                crate::notification::LIST,
+                "sortstore",
+            );
             RespValue::integer(n)
         }
     }

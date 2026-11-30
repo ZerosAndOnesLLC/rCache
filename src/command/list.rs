@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::{ListValue, RedisObject};
 use bytes::Bytes;
@@ -56,8 +57,8 @@ fn peek_list(ctx: &mut CommandContext, key: &Bytes) -> Result<bool, RespValue> {
     }
 }
 
-/// After removing elements: delete an emptied list, otherwise let it
-/// convert back to the compact encoding.
+/// After removing elements: delete an emptied list (emitting `del`),
+/// otherwise let it convert back to the compact encoding.
 fn after_removal(ctx: &mut CommandContext, key: &Bytes) {
     let db = ctx.db();
     let empty = match db.peek_mut(key) {
@@ -69,6 +70,21 @@ fn after_removal(ctx: &mut CommandContext, key: &Bytes) {
     };
     if empty {
         db.remove(key);
+        db.notify(notify::GENERIC, "del", key);
+    }
+}
+
+fn push_event(end: End) -> &'static str {
+    match end {
+        End::Left => "lpush",
+        End::Right => "rpush",
+    }
+}
+
+fn pop_event(end: End) -> &'static str {
+    match end {
+        End::Left => "lpop",
+        End::Right => "rpop",
     }
 }
 
@@ -97,6 +113,7 @@ fn push_generic(ctx: &mut CommandContext, end: End, only_existing: bool) -> Resp
     }
     let len = list.len() as i64;
     ctx.db().record_changes(n);
+    ctx.notify(notify::LIST, push_event(end), &key);
     RespValue::integer(len)
 }
 
@@ -133,6 +150,7 @@ fn pop_n(ctx: &mut CommandContext, key: &Bytes, end: End, count: usize) -> Vec<B
     }
     if !out.is_empty() {
         ctx.db().record_changes(out.len() as u64);
+        ctx.notify(notify::LIST, pop_event(end), key);
     }
     after_removal(ctx, key);
     out
@@ -287,6 +305,7 @@ pub fn cmd_lset(ctx: &mut CommandContext) -> RespValue {
     }
     list.replace(idx as usize, value);
     list.shrink_check();
+    ctx.notify(notify::LIST, "lset", &key);
     RespValue::ok()
 }
 
@@ -320,7 +339,9 @@ pub fn cmd_linsert(ctx: &mut CommandContext) -> RespValue {
     match pos {
         Some(pos) => {
             list.insert(if before { pos } else { pos + 1 }, value);
-            RespValue::integer(list.len() as i64)
+            let len = list.len() as i64;
+            ctx.notify(notify::LIST, "linsert", &key);
+            RespValue::integer(len)
         }
         None => RespValue::integer(-1),
     }
@@ -373,6 +394,7 @@ pub fn cmd_lrem(ctx: &mut CommandContext) -> RespValue {
             }
         });
     }
+    ctx.notify(notify::LIST, "lrem", &key);
     after_removal(ctx, &key);
     RespValue::integer(positions.len() as i64)
 }
@@ -402,6 +424,7 @@ pub fn cmd_ltrim(ctx: &mut CommandContext) -> RespValue {
             } else {
                 list.keep_range(s as usize, e.min(len - 1) as usize);
             }
+            ctx.notify(notify::LIST, "ltrim", &key);
             after_removal(ctx, &key);
             RespValue::ok()
         }
@@ -536,9 +559,11 @@ fn move_generic(ctx: &mut CommandContext, from: End, to: End) -> RespValue {
             End::Left => list.push_front(value.clone()),
             End::Right => list.push_back(value.clone()),
         }
+        ctx.notify(notify::LIST, push_event(to), &dst);
     }
     // Redis counts a move as one change.
     ctx.db().discount_change();
+    ctx.notify(notify::LIST, pop_event(from), &src);
     after_removal(ctx, &src);
     RespValue::bulk_string(value)
 }

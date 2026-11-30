@@ -6,6 +6,7 @@ mod config;
 mod hex;
 mod http;
 mod memory;
+mod notification;
 pub mod persistence;
 mod protocol;
 mod runtime_config;
