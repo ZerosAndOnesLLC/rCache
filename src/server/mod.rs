@@ -2,7 +2,7 @@ mod acl_clients;
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
 pub(crate) mod clients;
-mod connection;
+pub(crate) mod connection;
 mod info;
 pub(crate) mod listener;
 pub(crate) mod migrate;

@@ -41,6 +41,14 @@ DIRECT = {
 }
 
 
+def quote(v):
+    """Quote a directive argument so rCache's config-style splitter reads it
+    back unchanged (an empty string, or one with spaces or quotes)."""
+    if v and not any(c in v for c in " \t\"'\\"):
+        return v
+    return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def parse_config(lines):
     out = []
     for line in lines:
@@ -83,7 +91,9 @@ def main():
         if name == "dir" and vals:
             workdir = vals[0]
         elif name == "user":
-            flags += ["--user", " ".join(vals)]
+            flags += ["--user", " ".join(map(quote, vals))]
+        elif name == "role":
+            flags += ["--role", " ".join(map(quote, vals))]
         elif name in DIRECT and vals:
             flags += [DIRECT[name], " ".join(vals)]
     if workdir:

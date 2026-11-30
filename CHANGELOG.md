@@ -47,6 +47,28 @@
   real setting that resets the EVAL interpreter when changed. `FUNCTION
   FLUSH` starts a fresh interpreter.
 
+- **Valkey 9.2 ACL** — roles: `ACL SETROLE` / `GETROLE` / `DELROLE` / `ROLES`,
+  `role=a,b` and `resetroles` on users, `role` lines in the ACL file and
+  `--role`; a user is allowed a command if one of its own or its roles'
+  selectors allows it, and role changes reach holders immediately.
+  Database permissions: `db=0,1`, `alldbs`, `resetdbs` (current database,
+  `SELECT` / `SWAPDB` / `MOVE` / `COPY ... DB` targets, `FLUSHALL`; tracked
+  through `SELECT`s queued in `MULTI` and in scripts), `database` ACL LOG
+  entries and `acl_access_denied_db`. `ACL DIGEST`; `databases` and `roles`
+  in `ACL GETUSER`; roles first in `ACL LIST`. The deprecated
+  `sanitize-payload` flags are accepted and no longer shown. `ACL LOAD`
+  only disconnects clients whose user is gone or lost channel access, and
+  a shorter `acllog-max-len` trims the log on the next entry.
+- **EXEC conditions** — `EXEC [IFEQ key value | IFNE key value | NX key |
+  XX key] ...` runs the transaction only if every condition holds (null
+  reply otherwise); the condition keys need read permission.
+- **Keyspace notifications** — the `p` class (path hashes) and Valkey's
+  `AnKE` ordering in CONFIG GET; `EXPIRE`, `SET` and `GETEX` with a time
+  already past emit `expired` (was `del`) and count as expired keys.
+- **Unauthenticated output limit** — a client that never authenticated is
+  disconnected rather than sent more than 1KB of output, as in Valkey
+  (`DEBUG CLIENT-ENFORCE-REPLY-LIST` is supported for the test suite).
+
 ### Security fixes
 - Category rules granted or denied almost nothing: `+@all` allowed no
   commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,

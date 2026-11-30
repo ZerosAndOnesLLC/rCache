@@ -21,7 +21,8 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
   bitmaps, HyperLogLog, geospatial indexes
 - **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
   `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
-- **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
+- **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking and Valkey's `EXEC`
+  conditions (`IFEQ`/`IFNE`/`NX`/`XX`)
 - **Pub/Sub** — channels, patterns and sharded channels (SSUBSCRIBE/SPUBLISH), RESP3 push messages
 - **Persistence** — RDB snapshots and an append-only file (AOF) with `always`, `everysec` and `no`
   fsync policies. AOF replay runs through the normal command handlers, logs expiries as absolute
@@ -31,10 +32,11 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Memory limits and eviction** — LRU, LFU, random and TTL-based policies
 - **Lua scripting and functions** — `EVAL`/`EVALSHA`/`FUNCTION`/`FCALL` on sandboxed Lua 5.1 (as in Redis) with
   globals protection, script flags, `cjson`/`cmsgpack`/`bit`/`struct`, and effects-based AOF logging
-- **ACL** — Redis 7.2 ACL semantics: users, selectors, every command category (`+@all`,
-  `-@dangerous`, ...), subcommand rules (`-config|set`), read/write key patterns (`%R~`/`%W~`),
-  channel patterns, `ACL LOG`/`DRYRUN`/`LOAD`/`SAVE`, and an ACL file. Permission checks use
-  precomputed per-user command bitmaps
+- **ACL** — Valkey 9.2 ACL semantics: users, roles (`ACL SETROLE`, `role=`), selectors, every
+  command category (`+@all`, `-@dangerous`, ...), subcommand rules (`-config|set`), read/write
+  key patterns (`%R~`/`%W~`), channel patterns, database permissions (`db=0,1`, `resetdbs`),
+  `ACL LOG`/`DRYRUN`/`DIGEST`/`LOAD`/`SAVE`, and an ACL file. Permission checks use precomputed
+  per-user command bitmaps
 - **Client-side caching** — `CLIENT TRACKING` (default, REDIRECT, BCAST with prefixes, OPTIN/OPTOUT, NOLOOP) with RESP3 push or RESP2 `__redis__:invalidate` invalidation messages
 - **TLS** — built in via rustls, no OpenSSL dependency
 - **HTTP API** — REST endpoints for keys and commands, plus Prometheus metrics at `/metrics`
@@ -93,6 +95,7 @@ each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 | `--slowlog-max-len` | `128` | Slow log length |
 | `--aclfile` | (none) | ACL file for `ACL LOAD` / `ACL SAVE`, loaded at startup |
 | `--user` | (none) | A user, as in a redis.conf `user` line: `--user "alice on >pw ~app:* +@read"` (repeatable; not with `--aclfile`) |
+| `--role` | (none) | An ACL role, as in a valkey.conf `role` line: `--role "reader ~* +@read"` (repeatable) |
 | `--acl-pubsub-default` | `resetchannels` | Channel permissions of new users: `resetchannels` or `allchannels` |
 | `--acllog-max-len` | `128` | `ACL LOG` length |
 | `--lua-enable-insecure-api` | `no` | Give scripts `setfenv`/`getfenv`/`newproxy` (alias `--lua-enable-deprecated-api`) |

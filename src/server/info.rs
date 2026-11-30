@@ -233,7 +233,8 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
                      client_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\n\
                      acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\n\
-                     acl_access_denied_channel:{}\r\n",
+                     acl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\n\
+                     acl_access_denied_db:{}\r\n",
                     state.connections_total.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     crate::scripting_engine::eval::evicted_scripts(),
@@ -246,10 +247,11 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.total_error_replies.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
-                    acl_denied.0,
-                    acl_denied.1,
-                    acl_denied.2,
-                    acl_denied.3,
+                    acl_denied.auth,
+                    acl_denied.cmd,
+                    acl_denied.key,
+                    acl_denied.channel,
+                    acl_denied.db,
                 );
             }
             "replication" => out.push_str(

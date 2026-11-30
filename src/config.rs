@@ -360,6 +360,32 @@ impl Config {
                         config.lua_enable_insecure_api = args[i].eq_ignore_ascii_case("yes");
                     }
                 }
+                "--role" => {
+                    // One role definition: `name rule rule ...` (a config
+                    // `role` line without the keyword).
+                    i += 1;
+                    if i < args.len() {
+                        let def = crate::command::acl::split_config_args(args[i].as_bytes())
+                            .unwrap_or_default();
+                        let checked = if def.is_empty() {
+                            Err("Error in role declaration: missing role name".to_string())
+                        } else {
+                            crate::command::acl::validate_config_role(
+                                &def,
+                                &config.acl.roles,
+                                config.acl.pubsub_default_all,
+                            )
+                        };
+                        if let Err(e) = checked {
+                            eprintln!(
+                                "\n*** FATAL CONFIG ERROR ***\n>>> 'role {}'\n{}",
+                                args[i], e
+                            );
+                            std::process::exit(1);
+                        }
+                        config.acl.roles.push(def);
+                    }
+                }
                 "--slowlog-max-len" => {
                     i += 1;
                     if i < args.len() {

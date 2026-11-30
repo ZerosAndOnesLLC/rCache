@@ -302,9 +302,12 @@ fn call_command_unrecorded(
     if denied_in_scripts(&name, &args) {
         return Err("This Valkey command is not allowed from script".into());
     }
-    if let Err(msg) =
-        crate::command::acl::check_command(&crate::command::acl::current_user(), &name, &args)
-    {
+    if let Err(msg) = crate::command::acl::check_command(
+        &crate::command::acl::current_user(),
+        &name,
+        &args,
+        state.db,
+    ) {
         return Err(format!("ACL failure in script: {}", msg));
     }
     if state.readonly && writes_or_replicates(&name) {
@@ -546,7 +549,8 @@ fn dispatch(
                 return fail(lua, "Wrong number of args for server.acl_check_cmd()");
             }
             let user = crate::command::acl::current_user();
-            let allowed = crate::command::acl::allowed(&user, &name, &argv);
+            let db = state.borrow().db;
+            let allowed = crate::command::acl::allowed(&user, &name, &argv, db);
             success([Value::Boolean(allowed)])
         }
         _ => fail(lua, "Unknown redis lib operation"),

@@ -60,12 +60,12 @@ static DENIED_AUTH: AtomicU64 = AtomicU64::new(0);
 static DENIED_CMD: AtomicU64 = AtomicU64::new(0);
 static DENIED_KEY: AtomicU64 = AtomicU64::new(0);
 static DENIED_CHANNEL: AtomicU64 = AtomicU64::new(0);
+static DENIED_DB: AtomicU64 = AtomicU64::new(0);
 
+/// `acllog-max-len`. As in Valkey, the log is trimmed to the new length
+/// when the next entry is added.
 pub fn set_max_len(n: usize) {
     MAX_LEN.store(n, Ordering::Relaxed);
-    if let Ok(mut log) = LOG.lock() {
-        log.entries.truncate(n);
-    }
 }
 
 fn now_ms() -> u64 {
@@ -82,6 +82,7 @@ pub fn add(reason: Reason, context: Context, object: Bytes, username: &str, cinf
         Reason::Command => &DENIED_CMD,
         Reason::Key => &DENIED_KEY,
         Reason::Channel => &DENIED_CHANNEL,
+        Reason::Database => &DENIED_DB,
     }
     .fetch_add(1, Ordering::Relaxed);
 
@@ -89,6 +90,11 @@ pub fn add(reason: Reason, context: Context, object: Bytes, username: &str, cinf
     let Ok(mut log) = LOG.lock() else {
         return;
     };
+    let max = MAX_LEN.load(Ordering::Relaxed);
+    if max == 0 {
+        log.entries.clear();
+        return;
+    }
     let similar = log.entries.iter().take(10).position(|e| {
         e.reason == reason
             && e.context == context
@@ -118,7 +124,6 @@ pub fn add(reason: Reason, context: Context, object: Bytes, username: &str, cinf
         entry_id,
         created: now,
     });
-    let max = MAX_LEN.load(Ordering::Relaxed);
     log.entries.truncate(max);
 }
 
@@ -145,6 +150,7 @@ pub fn reply(count: usize) -> RespValue {
                     Reason::Key => "key",
                     Reason::Channel => "channel",
                     Reason::Auth => "auth",
+                    Reason::Database => "database",
                 };
                 RespValue::Map(vec![
                     (bulk("count"), RespValue::integer(e.count as i64)),
@@ -172,19 +178,35 @@ pub fn reply(count: usize) -> RespValue {
     )
 }
 
-/// INFO stats counters: (auth, cmd, key, channel).
-pub fn denied_counts() -> (u64, u64, u64, u64) {
-    (
-        DENIED_AUTH.load(Ordering::Relaxed),
-        DENIED_CMD.load(Ordering::Relaxed),
-        DENIED_KEY.load(Ordering::Relaxed),
-        DENIED_CHANNEL.load(Ordering::Relaxed),
-    )
+/// INFO stats counters.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeniedCounts {
+    pub auth: u64,
+    pub cmd: u64,
+    pub key: u64,
+    pub channel: u64,
+    pub db: u64,
+}
+
+pub fn denied_counts() -> DeniedCounts {
+    DeniedCounts {
+        auth: DENIED_AUTH.load(Ordering::Relaxed),
+        cmd: DENIED_CMD.load(Ordering::Relaxed),
+        key: DENIED_KEY.load(Ordering::Relaxed),
+        channel: DENIED_CHANNEL.load(Ordering::Relaxed),
+        db: DENIED_DB.load(Ordering::Relaxed),
+    }
 }
 
 /// CONFIG RESETSTAT clears the counters.
 pub fn reset_counts() {
-    for c in [&DENIED_AUTH, &DENIED_CMD, &DENIED_KEY, &DENIED_CHANNEL] {
+    for c in [
+        &DENIED_AUTH,
+        &DENIED_CMD,
+        &DENIED_KEY,
+        &DENIED_CHANNEL,
+        &DENIED_DB,
+    ] {
         c.store(0, Ordering::Relaxed);
     }
 }

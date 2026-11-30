@@ -25,6 +25,6 @@ mod sorted_set;
 mod stream;
 mod strings;
 mod stubs;
-mod transaction;
+pub(crate) mod transaction;
 
 pub use registry::{CommandContext, CommandRegistry};
