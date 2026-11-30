@@ -1,6 +1,7 @@
 use super::registry::CommandContext;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
+use crate::storage::clock;
 use bytes::Bytes;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -26,142 +27,114 @@ pub fn cmd_exists(ctx: &mut CommandContext) -> RespValue {
     RespValue::integer(count)
 }
 
-fn parse_expire_flags(args: &[Bytes], start: usize) -> (bool, bool, bool, bool) {
-    let mut nx = false;
-    let mut xx = false;
-    let mut gt = false;
-    let mut lt = false;
+/// Parse NX/XX/GT/LT for the EXPIRE family, with Redis's error messages.
+fn parse_expire_flags(args: &[Bytes], start: usize) -> Result<(bool, bool, bool, bool), RespValue> {
+    let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
     for arg in &args[start..] {
-        match String::from_utf8_lossy(arg).to_uppercase().as_str() {
+        match String::from_utf8_lossy(arg).to_ascii_uppercase().as_str() {
             "NX" => nx = true,
             "XX" => xx = true,
             "GT" => gt = true,
             "LT" => lt = true,
-            _ => {}
+            _ => {
+                return Err(RespValue::error(format!(
+                    "ERR Unsupported option {}",
+                    String::from_utf8_lossy(arg)
+                )));
+            }
         }
     }
-    (nx, xx, gt, lt)
+    if nx && (xx || gt || lt) {
+        return Err(RespValue::error(
+            "ERR NX and XX, GT or LT options at the same time are not compatible",
+        ));
+    }
+    if gt && lt {
+        return Err(RespValue::error(
+            "ERR GT and LT options at the same time are not compatible",
+        ));
+    }
+    Ok((nx, xx, gt, lt))
 }
 
-fn apply_expire(
-    ctx: &mut CommandContext,
-    key: &Bytes,
-    new_expire: Instant,
-    nx: bool,
-    xx: bool,
-    gt: bool,
-    lt: bool,
-) -> RespValue {
+/// EXPIRE, PEXPIRE, EXPIREAT and PEXPIREAT, following Redis's
+/// `expireGenericCommand`: the time is converted to absolute milliseconds
+/// with overflow checks, NX/XX/GT/LT are evaluated against the current TTL
+/// (a key without a TTL counts as never expiring), and a time in the past
+/// deletes the key.
+fn expire_generic(ctx: &mut CommandContext, cmd: &str, seconds: bool, relative: bool) -> RespValue {
+    let key = ctx.args[1].clone();
+    let Some(mut when) = super::parse::int(&ctx.args[2]) else {
+        return RespValue::error("ERR value is not an integer or out of range");
+    };
+    let flags = match parse_expire_flags(&ctx.args, 3) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let (nx, xx, gt, lt) = flags;
+    let invalid = || RespValue::error(format!("ERR invalid expire time in '{}' command", cmd));
+
+    if seconds {
+        if !(i64::MIN / 1000..=i64::MAX / 1000).contains(&when) {
+            return invalid();
+        }
+        when *= 1000;
+    }
+    if relative {
+        let base = clock::now_unix_ms();
+        if when > i64::MAX - base {
+            return invalid();
+        }
+        when += base;
+    }
+
     let db = ctx.db();
-    if !db.exists(key) {
+    if !db.exists(&key) {
+        return RespValue::integer(0);
+    }
+    let current = db.get_expire(&key).map(clock::instant_to_unix_ms);
+    if nx && current.is_some() {
+        return RespValue::integer(0);
+    }
+    if xx && current.is_none() {
+        return RespValue::integer(0);
+    }
+    if gt && current.is_none_or(|cur| when <= cur) {
+        return RespValue::integer(0);
+    }
+    if lt && current.is_some_and(|cur| when >= cur) {
         return RespValue::integer(0);
     }
 
-    let current_expire = db.get_expire(key);
-
-    if nx && current_expire.is_some() {
-        return RespValue::integer(0);
+    if when <= clock::now_unix_ms() && !db.is_loading() {
+        db.remove(&key);
+    } else {
+        db.set_expire(&key, clock::unix_ms_to_instant(when));
     }
-    if xx && current_expire.is_none() {
-        return RespValue::integer(0);
-    }
-    if gt
-        && let Some(cur) = current_expire
-        && new_expire <= cur
-    {
-        return RespValue::integer(0);
-    }
-    if lt
-        && let Some(cur) = current_expire
-        && new_expire >= cur
-    {
-        return RespValue::integer(0);
-    }
-
-    db.set_expire(key, new_expire);
     RespValue::integer(1)
 }
 
 pub fn cmd_expire(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let secs = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    if secs < 0 {
-        return RespValue::error("ERR invalid expire time in 'expire' command");
-    }
-    let (nx, xx, gt, lt) = parse_expire_flags(&ctx.args, 3);
-    let when = Instant::now() + Duration::from_secs(secs as u64);
-    apply_expire(ctx, &key, when, nx, xx, gt, lt)
+    expire_generic(ctx, "expire", true, true)
 }
 
 pub fn cmd_pexpire(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let ms = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    if ms < 0 {
-        return RespValue::error("ERR invalid expire time in 'pexpire' command");
-    }
-    let (nx, xx, gt, lt) = parse_expire_flags(&ctx.args, 3);
-    let when = Instant::now() + Duration::from_millis(ms as u64);
-    apply_expire(ctx, &key, when, nx, xx, gt, lt)
+    expire_generic(ctx, "pexpire", false, true)
 }
 
 pub fn cmd_expireat(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let ts = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    if ts < 0 {
-        return RespValue::error("ERR invalid expire time in 'expireat' command");
-    }
-    let (nx, xx, gt, lt) = parse_expire_flags(&ctx.args, 3);
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    let delta = ts - now_secs;
-    let when = if delta > 0 {
-        Instant::now() + Duration::from_secs(delta as u64)
-    } else {
-        Instant::now()
-    };
-    apply_expire(ctx, &key, when, nx, xx, gt, lt)
+    expire_generic(ctx, "expireat", true, false)
 }
 
 pub fn cmd_pexpireat(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let ts_ms = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    if ts_ms < 0 {
-        return RespValue::error("ERR invalid expire time in 'pexpireat' command");
-    }
-    let (nx, xx, gt, lt) = parse_expire_flags(&ctx.args, 3);
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64;
-    let delta = ts_ms - now_ms;
-    let when = if delta > 0 {
-        Instant::now() + Duration::from_millis(delta as u64)
-    } else {
-        Instant::now()
-    };
-    apply_expire(ctx, &key, when, nx, xx, gt, lt)
+    expire_generic(ctx, "pexpireat", false, false)
 }
 
 pub fn cmd_ttl(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     match ctx.db().ttl_ms(&key) {
-        Some(-2) => RespValue::integer(-2),
-        Some(-1) => RespValue::integer(-1),
-        Some(ms) => RespValue::integer(ms / 1000), // floor to seconds (Redis behavior)
+        Some(ms) if ms >= 0 => RespValue::integer(clock::ms_to_rounded_secs(ms)),
+        Some(code) => RespValue::integer(code),
         None => RespValue::integer(-2),
     }
 }
@@ -183,58 +156,28 @@ pub fn cmd_persist(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-pub fn cmd_expiretime(ctx: &mut CommandContext) -> RespValue {
+/// Absolute expiry in Unix ms: -2 missing key, -1 no expiry.
+fn expire_time_ms(ctx: &mut CommandContext) -> i64 {
     let key = ctx.args[1].clone();
     let db = ctx.db();
     if !db.exists(&key) {
-        return RespValue::integer(-2);
+        return -2;
     }
     match db.get_expire(&key) {
-        Some(expire) => {
-            let now = Instant::now();
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if expire > now {
-                let delta = (expire - now).as_secs();
-                match now_unix
-                    .checked_add(delta)
-                    .and_then(|v| i64::try_from(v).ok())
-                {
-                    Some(v) => RespValue::integer(v),
-                    None => RespValue::integer(i64::MAX),
-                }
-            } else {
-                RespValue::integer(-2)
-            }
-        }
-        None => RespValue::integer(-1),
+        Some(at) => clock::instant_to_unix_ms(at),
+        None => -1,
+    }
+}
+
+pub fn cmd_expiretime(ctx: &mut CommandContext) -> RespValue {
+    match expire_time_ms(ctx) {
+        ms if ms < 0 => RespValue::integer(ms),
+        ms => RespValue::integer(clock::ms_to_rounded_secs(ms)),
     }
 }
 
 pub fn cmd_pexpiretime(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let db = ctx.db();
-    if !db.exists(&key) {
-        return RespValue::integer(-2);
-    }
-    match db.get_expire(&key) {
-        Some(expire) => {
-            let now = Instant::now();
-            let now_unix_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
-            if expire > now {
-                let delta_ms = i64::try_from((expire - now).as_millis()).unwrap_or(i64::MAX);
-                RespValue::integer(now_unix_ms.saturating_add(delta_ms))
-            } else {
-                RespValue::integer(-2)
-            }
-        }
-        None => RespValue::integer(-1),
-    }
+    RespValue::integer(expire_time_ms(ctx))
 }
 
 pub fn cmd_type(ctx: &mut CommandContext) -> RespValue {

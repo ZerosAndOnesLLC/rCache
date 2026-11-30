@@ -104,6 +104,11 @@ impl Database {
         std::mem::take(&mut self.ready)
     }
 
+    /// True while the AOF is being replayed (expiry is not enforced).
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     pub(crate) fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
     }

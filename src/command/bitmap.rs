@@ -93,87 +93,81 @@ pub fn cmd_getbit(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_bitcount(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
+    // BITCOUNT key [start end [BYTE|BIT]] — arguments are validated before
+    // the key is looked up, as in Redis.
+    let range = match ctx.args.len() {
+        2 => None,
+        4 | 5 => {
+            let (Some(start), Some(end)) = (
+                super::parse::int(&ctx.args[2]),
+                super::parse::int(&ctx.args[3]),
+            ) else {
+                return RespValue::error("ERR value is not an integer or out of range");
+            };
+            let bit = match ctx
+                .args
+                .get(4)
+                .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+            {
+                None => false,
+                Some(u) if u == "BYTE" => false,
+                Some(u) if u == "BIT" => true,
+                Some(_) => return RespValue::error("ERR syntax error"),
+            };
+            Some((start, end, bit))
+        }
+        _ => return RespValue::error("ERR syntax error"),
+    };
 
-    let db = ctx.db();
-    let data = match db.get(&key) {
+    let key = ctx.args[1].clone();
+    let data = match ctx.db().get(&key) {
         Some(RedisObject::String(b)) => b.clone(),
         Some(_) => return RespValue::wrong_type(),
         None => return RespValue::integer(0),
     };
 
-    if ctx.args.len() <= 2 {
-        // Count all bits
-        let count: u32 = data.iter().map(|b| b.count_ones()).sum();
+    let Some((start, end, bit)) = range else {
+        let count: u64 = data.iter().map(|b| b.count_ones() as u64).sum();
         return RespValue::integer(count as i64);
-    }
-
-    let start = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    let end = match super::parse::int(&ctx.args[3]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
     };
 
-    let use_bit =
-        ctx.args.len() > 4 && String::from_utf8_lossy(&ctx.args[4]).to_uppercase() == "BIT";
-
-    // An empty value has no bits/bytes to count. Guard here so the range math
-    // below (`data.len() - 1` / `total_bits - 1`) can't underflow.
-    if data.is_empty() {
-        return RespValue::integer(0);
-    }
-
-    if use_bit {
-        // BIT mode: start and end are bit offsets
-        let total_bits = data.len() * 8;
-        let s = if start < 0 {
-            (total_bits as i64 + start).max(0) as usize
-        } else {
-            (start as usize).min(total_bits)
-        };
-        let e = if end < 0 {
-            (total_bits as i64 + end).max(0) as usize
-        } else {
-            (end as usize).min(total_bits - 1)
-        };
-
-        if s > e {
-            return RespValue::integer(0);
-        }
-
-        let mut count = 0i64;
-        for bit_pos in s..=e {
-            let byte_idx = bit_pos / 8;
-            let bit_idx = 7 - (bit_pos % 8);
-            if byte_idx < data.len() && (data[byte_idx] >> bit_idx) & 1 == 1 {
-                count += 1;
-            }
-        }
-        RespValue::integer(count)
+    let total = if bit {
+        data.len() as i64 * 8
     } else {
-        // BYTE mode (default)
-        let len = data.len() as i64;
-        let s = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            (start as usize).min(data.len())
-        };
-        let e = if end < 0 {
-            (len + end).max(0) as usize
-        } else {
-            (end as usize).min(data.len() - 1)
-        };
+        data.len() as i64
+    };
+    let Some((s, e)) = normalize_range(start, end, total) else {
+        return RespValue::integer(0);
+    };
 
-        if s > e {
-            return RespValue::integer(0);
-        }
+    let count: u64 = if bit {
+        (s..=e)
+            .filter(|&pos| (data[(pos / 8) as usize] >> (7 - pos % 8)) & 1 == 1)
+            .count() as u64
+    } else {
+        data[s as usize..=e as usize]
+            .iter()
+            .map(|b| b.count_ones() as u64)
+            .sum()
+    };
+    RespValue::integer(count as i64)
+}
 
-        let count: u32 = data[s..=e].iter().map(|b| b.count_ones()).sum();
-        RespValue::integer(count as i64)
+/// Redis's start/end normalisation for BITCOUNT/BITPOS-style ranges over
+/// `total` units. Returns `None` when the range is empty.
+fn normalize_range(mut start: i64, mut end: i64, total: i64) -> Option<(i64, i64)> {
+    if start < 0 && end < 0 && start > end {
+        return None;
     }
+    if start < 0 {
+        start += total;
+    }
+    if end < 0 {
+        end += total;
+    }
+    start = start.max(0);
+    end = end.max(0).min(total - 1);
+    (total > 0 && start <= end).then_some((start, end))
 }
 
 pub fn cmd_bitpos(ctx: &mut CommandContext) -> RespValue {

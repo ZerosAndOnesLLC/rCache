@@ -1092,28 +1092,25 @@ fn zset_op(ctx: &mut CommandContext, op: SetOp, _store: bool) -> RespValue {
 }
 
 pub fn cmd_zintercard(ctx: &mut CommandContext) -> RespValue {
-    let numkeys = match super::parse::usize_(&ctx.args[1]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+    let range = match super::parse::numkeys(&ctx.args, 1) {
+        Ok(r) => r,
+        Err(e) => return e,
     };
-
-    if ctx.args.len() < 2 + numkeys {
-        return RespValue::wrong_arity("zintercard");
-    }
-
-    let keys: Vec<Bytes> = ctx.args[2..2 + numkeys].to_vec();
+    let keys: Vec<Bytes> = ctx.args[range.clone()].to_vec();
 
     let mut limit = 0usize;
-    let mut i = 2 + numkeys;
+    let mut i = range.end;
     while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        if opt == "LIMIT" {
-            i += 1;
-            if i < ctx.args.len() {
-                limit = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0);
-            }
+        let opt = String::from_utf8_lossy(&ctx.args[i]).to_ascii_uppercase();
+        if opt == "LIMIT" && i + 1 < ctx.args.len() {
+            limit = match super::parse::int(&ctx.args[i + 1]) {
+                Some(v) if v >= 0 => v as usize,
+                _ => return RespValue::error("ERR LIMIT can't be negative"),
+            };
+            i += 2;
+        } else {
+            return RespValue::error("ERR syntax error");
         }
-        i += 1;
     }
 
     let mut sets: Vec<SortedSetData> = Vec::new();

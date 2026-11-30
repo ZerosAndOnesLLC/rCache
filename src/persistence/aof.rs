@@ -224,7 +224,7 @@ impl AofWriter {
                         ],
                     )?;
                     if let Some(at) = expire {
-                        let ms = crate::persistence::propagate::instant_to_unix_ms(at);
+                        let ms = crate::storage::clock::instant_to_unix_ms(at);
                         write_resp_command(
                             &mut w,
                             &[

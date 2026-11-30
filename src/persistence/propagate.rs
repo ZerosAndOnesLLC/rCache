@@ -13,8 +13,6 @@
 //! Must be called with the store lock held, right after the command ran, and
 //! never mutates the database (no lazy expiry, LRU touches or version bumps).
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
 use bytes::Bytes;
 
 use crate::protocol::RespValue;
@@ -69,29 +67,18 @@ fn upper(arg: &Bytes) -> String {
     String::from_utf8_lossy(arg).to_ascii_uppercase()
 }
 
-/// Convert a monotonic deadline to Unix milliseconds.
-pub fn instant_to_unix_ms(at: Instant) -> u64 {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let now = Instant::now();
-    if at >= now {
-        now_ms + (at - now).as_millis() as u64
-    } else {
-        now_ms.saturating_sub((now - at).as_millis() as u64)
-    }
-}
-
 /// Entry that leaves `key`'s expiry exactly as it is now: `PEXPIREAT` with an
-/// absolute time, `PERSIST`, or nothing if the key does not exist.
+/// absolute time, `PERSIST`, or `DEL` if the command removed the key (an
+/// expiry already in the past deletes it).
 fn expiry_state(db: &Database, key: &Bytes) -> Option<Vec<Bytes>> {
-    db.peek(key)?;
+    if db.peek(key).is_none() {
+        return Some(vec![b("DEL"), key.clone()]);
+    }
     Some(match db.get_expire(key) {
         Some(at) => vec![
             b("PEXPIREAT"),
             key.clone(),
-            Bytes::from(instant_to_unix_ms(at).to_string()),
+            Bytes::from(crate::storage::clock::instant_to_unix_ms(at).to_string()),
         ],
         None => vec![b("PERSIST"), key.clone()],
     })
@@ -281,7 +268,7 @@ pub fn aof_entries(
 mod tests {
     use super::*;
     use crate::storage::RedisObject;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn args(parts: &[&str]) -> Vec<Bytes> {
         parts.iter().map(|s| Bytes::from(s.to_string())).collect()
@@ -319,8 +306,8 @@ mod tests {
             &db,
         );
         assert_eq!(names(&e), vec!["PEXPIREAT"]);
-        let at: u64 = std::str::from_utf8(&e[0][2]).unwrap().parse().unwrap();
-        let now = instant_to_unix_ms(Instant::now());
+        let at: i64 = std::str::from_utf8(&e[0][2]).unwrap().parse().unwrap();
+        let now = crate::storage::clock::now_unix_ms();
         assert!(at > now + 95_000 && at <= now + 100_000);
 
         let e = aof_entries(
