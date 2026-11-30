@@ -33,6 +33,7 @@ MODULE_GROUPS = {
     "strings": "Strings",
     "keys": "Keys",
     "scan": "Keys",
+    "sort": "Keys",
     "list": "Lists",
     "set": "Sets",
     "hash": "Hashes",
