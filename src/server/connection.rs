@@ -9,6 +9,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use super::SharedState;
+use super::tracking::{TrackingOptions, TrackingPush};
 use crate::command::CommandContext;
 use crate::protocol::RespValue;
 use crate::storage::db::glob_match;
@@ -98,12 +99,17 @@ pub struct Connection {
     tx_queue: Vec<Vec<Bytes>>,
     tx_error: bool,
     watch_keys: Vec<(Bytes, Option<u64>)>,
-    // Client-side caching
-    tracking_enabled: bool,
-    tracked_keys: HashSet<Bytes>,
-    tracking_tx: Option<mpsc::UnboundedSender<RespValue>>,
-    #[allow(dead_code)] // receiver kept on Connection for future tracking-channel reads
-    tracking_rx: Option<mpsc::UnboundedReceiver<RespValue>>,
+    // Client-side caching: options while tracking is on, the CLIENT CACHING
+    // flag for the next command or transaction, and the message channel
+    // (also used by clients redirecting to this one).
+    tracking: Option<TrackingOptions>,
+    tracking_caching: bool,
+    tracking_tx: mpsc::UnboundedSender<TrackingPush>,
+    tracking_rx: mpsc::UnboundedReceiver<TrackingPush>,
+    // Tracking messages for this client produced by its own command, written
+    // before (eviction ahead of the command) and after the reply.
+    pushes_before: Vec<RespValue>,
+    pushes_after: Vec<RespValue>,
     // Multi-tenancy namespace
     namespace: Option<String>,
     // Peer IP, used for per-IP AUTH brute-force backoff that survives reconnects.
@@ -254,6 +260,10 @@ fn raw_fd(_socket: &TcpStream) -> i64 {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // Also covers connections ending on an I/O error.
+        if self.tracking.is_some() {
+            self.state.tracking().disable(self.client_id);
+        }
         self.state.clients.unregister(self.client_id);
     }
 }
@@ -267,15 +277,18 @@ impl Connection {
         local: LocalEnd,
     ) -> Self {
         let authenticated = crate::runtime_config::get().requirepass().is_none();
-        let handle = Arc::new(super::clients::ClientHandle::new(
-            client_id,
-            peer_addr.map(|a| a.to_string()).unwrap_or_default(),
-            local.addr,
-            local.fd,
-        ));
+        let (tracking_tx, tracking_rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(
+            super::clients::ClientHandle::new(
+                client_id,
+                peer_addr.map(|a| a.to_string()).unwrap_or_default(),
+                local.addr,
+                local.fd,
+            )
+            .with_push_sender(tracking_tx.clone()),
+        );
         state.clients.register(Arc::clone(&handle));
         let (tx, rx) = mpsc::unbounded_channel();
-        let (tracking_tx, tracking_rx) = mpsc::unbounded_channel();
         Self {
             stream,
             state,
@@ -293,10 +306,12 @@ impl Connection {
             tx_queue: Vec::new(),
             tx_error: false,
             watch_keys: Vec::new(),
-            tracking_enabled: false,
-            tracked_keys: HashSet::new(),
-            tracking_tx: Some(tracking_tx),
-            tracking_rx: Some(tracking_rx),
+            tracking: None,
+            tracking_caching: false,
+            tracking_tx,
+            tracking_rx,
+            pushes_before: Vec::new(),
+            pushes_after: Vec::new(),
             namespace: None,
             peer_ip: peer_addr.map(|a| a.ip()),
             peer_addr: peer_addr.map(|a| a.to_string()).unwrap_or_default(),
@@ -343,14 +358,16 @@ impl Connection {
                             return Ok(());
                         }
                         while let Some(reply) = self.try_process_command().await? {
-                            if let Some(response) = reply {
-                                self.stream.write_all(&response.serialize()).await?;
-                            }
+                            self.write_reply(reply).await?;
                             if self.close_after_reply {
                                 self.cleanup_pubsub().await;
                                 return Ok(());
                             }
                         }
+                    }
+                    Some(push) = self.tracking_rx.recv() => {
+                        self.pubsub_rx = Some(pubsub_rx);
+                        self.write_tracking_push(push).await?;
                     }
                     Some(msg) = pubsub_rx.recv() => {
                         self.pubsub_rx = Some(pubsub_rx);
@@ -370,9 +387,7 @@ impl Connection {
             } else {
                 // Normal mode: process commands from buffer first
                 while let Some(reply) = self.try_process_command().await? {
-                    if let Some(response) = reply {
-                        self.stream.write_all(&response.serialize()).await?;
-                    }
+                    self.write_reply(reply).await?;
                     if self.close_after_reply {
                         self.cleanup_pubsub().await;
                         return Ok(());
@@ -402,6 +417,12 @@ impl Connection {
                         // CLIENT KILL from another connection.
                         self.cleanup_pubsub().await;
                         return Ok(());
+                    }
+                    // Client-side caching message (invalidation, possibly
+                    // redirected here by another client).
+                    Some(push) = self.tracking_rx.recv() => {
+                        self.write_tracking_push(push).await?;
+                        continue;
                     }
                     // Idle with an empty buffer: release it (like Redis's
                     // clientsCron), then keep waiting.
@@ -454,9 +475,75 @@ impl Connection {
             self.state.monitors.remove(self.client_id);
         }
         self.state.pubsub().remove_client(self.client_id);
-        if self.tracking_enabled {
-            let mut tracking = self.state.tracking.lock().await;
-            tracking.remove_client(self.client_id);
+        self.disable_tracking();
+        // No longer a redirect target: clients redirecting here learn the
+        // redirect is broken at their next invalidation.
+        self.state.clients.unregister(self.client_id);
+    }
+
+    /// Write a reply (if any) together with the tracking messages the
+    /// command produced for this client: those from evictions ahead of the
+    /// command first, the rest after the reply (as in Redis).
+    async fn write_reply(&mut self, reply: Option<RespValue>) -> std::io::Result<()> {
+        if self.pushes_before.is_empty() && self.pushes_after.is_empty() {
+            if let Some(response) = reply {
+                self.stream.write_all(&response.serialize()).await?;
+            }
+            return Ok(());
+        }
+        let mut out = Vec::new();
+        for push in std::mem::take(&mut self.pushes_before) {
+            out.extend_from_slice(&push.serialize());
+        }
+        if let Some(response) = reply {
+            out.extend_from_slice(&response.serialize());
+        }
+        for push in std::mem::take(&mut self.pushes_after) {
+            out.extend_from_slice(&push.serialize());
+        }
+        self.stream.write_all(&out).await
+    }
+
+    /// Write a tracking message from the channel, shaped for this client's
+    /// protocol (some messages are not deliverable in RESP2).
+    async fn write_tracking_push(&mut self, push: TrackingPush) -> std::io::Result<()> {
+        if let Some(frame) = push.render(self.resp_version, self.in_pubsub_mode()) {
+            self.stream.write_all(&frame.serialize()).await?;
+        }
+        Ok(())
+    }
+
+    /// Subscribed to any channel or pattern.
+    fn in_pubsub_mode(&self) -> bool {
+        !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty()
+    }
+
+    /// Reads of the next command are remembered for this client: tracking
+    /// in default mode, unless OPTIN without CLIENT CACHING YES or OPTOUT
+    /// with CLIENT CACHING NO.
+    fn tracks_reads(&self) -> bool {
+        self.tracking.as_ref().is_some_and(|t| {
+            !t.bcast && !(t.optin && !self.tracking_caching) && !(t.optout && self.tracking_caching)
+        })
+    }
+
+    /// Turn what the command just did into tracking messages (see
+    /// `tracking::process`); this client's own are kept to be written with
+    /// the reply: after it, or before it when produced ahead of the command
+    /// (`executed` false).
+    fn process_tracking(&mut self, store: &mut crate::storage::Store, executed: bool) {
+        if !crate::storage::tracking_log::active() {
+            return;
+        }
+        let own = super::tracking::process(&self.state, store, Some(self.client_id));
+        for push in own {
+            if let Some(frame) = push.render(self.resp_version, self.in_pubsub_mode()) {
+                if executed {
+                    self.pushes_after.push(frame);
+                } else {
+                    self.pushes_before.push(frame);
+                }
+            }
         }
     }
 
@@ -512,6 +599,10 @@ impl Connection {
                 self.last_exec_us = None;
                 let start = std::time::Instant::now();
                 let response = self.execute_command(args.clone()).await;
+                // CLIENT CACHING applies to the next command or transaction.
+                if self.tracking_caching && !self.in_multi && cmd_name != "CLIENT" {
+                    self.tracking_caching = false;
+                }
                 // Blocking commands report only their final, non-blocked run.
                 let elapsed_us = self
                     .last_exec_us
@@ -654,6 +745,11 @@ impl Connection {
             Ordering::Relaxed,
         );
         h.set_flag(flag::MONITOR, self.monitoring);
+        h.set_flag(flag::TRACKING, self.tracking.is_some());
+        h.redir.store(
+            self.tracking.as_ref().map_or(-1, |t| t.redirect as i64),
+            Ordering::Relaxed,
+        );
         h.resp.store(self.resp_version, Ordering::Relaxed);
         if h.user() != self.auth_username {
             ClientHandle::set_text(&h.user, &self.auth_username);
@@ -1075,6 +1171,7 @@ impl Connection {
             self.watch_keys.clear();
             self.db_index = 0;
             self.resp_version = 2;
+            self.disable_tracking();
             if self.monitoring {
                 self.state.monitors.remove(self.client_id);
                 self.monitoring = false;
@@ -1108,18 +1205,10 @@ impl Connection {
     /// eviction, AOF logging, blocked-client wake-ups, client-side caching and
     /// RESP3 shaping.
     async fn run_command(&mut self, cmd_name: String, args: Vec<Bytes>) -> RespValue {
-        // Only clone args for AOF/tracking when this is a write command or the
-        // connection is in client-tracking mode — saves a Vec<Bytes> clone per
-        // read for every connection (P7 from the audit). cmd_name is always
-        // cloned; it's a tiny String compared to args.
-        let cmd_name_for_aof = cmd_name.clone();
+        // Only clone args for the AOF when this is a write command — saves a
+        // Vec<Bytes> clone per read for every connection (P7 from the audit).
         let is_write = crate::persistence::propagate::is_write_command(&cmd_name);
-        let need_args_copy = is_write || self.tracking_enabled;
-        let args_for_aof: Vec<Bytes> = if need_args_copy {
-            args.clone()
-        } else {
-            Vec::new()
-        };
+        let args_for_aof: Vec<Bytes> = if is_write { args.clone() } else { Vec::new() };
 
         let args_for_busy: Vec<Bytes> = args.iter().take(2).cloned().collect();
         // Execute command with store lock. A long-running script holds the
@@ -1137,11 +1226,11 @@ impl Connection {
             }
         };
 
-        // Evict before write commands; refuse them if still over maxmemory.
-        // Scripts are not refused here: they check OOM against their flags
-        // and each command they call.
-        if is_write {
-            let cfg = crate::runtime_config::get();
+        // Evict before every command while maxmemory is set (as Redis does);
+        // refuse writes if still over the limit. Scripts are not refused
+        // here: they check OOM against their flags and each command they call.
+        let cfg = crate::runtime_config::get();
+        if is_write || cfg.maxmemory() > 0 {
             let over = store
                 .check_memory_limit(
                     cfg.maxmemory(),
@@ -1151,7 +1240,10 @@ impl Connection {
                     cfg.lfu_decay_time(),
                 )
                 .is_err();
-            if over && !is_script_command(&cmd_name) {
+            // Keys evicted ahead of the command are invalidated before its
+            // reply.
+            self.process_tracking(&mut store, false);
+            if over && is_write && !is_script_command(&cmd_name) {
                 self.rejected = true;
                 return RespValue::error("OOM command not allowed when used memory > 'maxmemory'.");
             }
@@ -1175,7 +1267,14 @@ impl Connection {
         if is_script {
             crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
         }
+        let track_reads = self.tracks_reads();
+        if track_reads {
+            ctx.store.set_track_reads(true);
+        }
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        if track_reads {
+            ctx.store.set_track_reads(false);
+        }
         if is_script {
             let drained = crate::scripting_engine::stats::drain();
             for line in &drained.0.monitor_lines {
@@ -1193,6 +1292,7 @@ impl Connection {
 
         super::blocking::signal_ready(&self.state, &mut store);
         crate::notification::flush(&self.state, &mut store).await;
+        self.process_tracking(&mut store, true);
 
         // Log to the AOF while still holding the store lock so AOF order
         // matches execution order across connections. Reads are included:
@@ -1213,37 +1313,6 @@ impl Connection {
         }
 
         drop(store);
-
-        // Client-side caching: track read keys
-        if self.tracking_enabled && is_read_command(&cmd_name_for_aof) && args_for_aof.len() > 1 {
-            let key = args_for_aof[1].clone();
-            self.tracked_keys.insert(key.clone());
-            let mut tracking = self.state.tracking.lock().await;
-            tracking.track(self.client_id, key);
-        }
-
-        if is_write {
-            // Client-side caching: send invalidation to tracking clients.
-            // O(1) lookup via reverse index; senders are cloned out so we don't
-            // hold the tracking lock across send() (which can block on a full
-            // unbounded channel — extremely rare but the cleaner pattern).
-            if args_for_aof.len() > 1 {
-                let mutated_key = &args_for_aof[1];
-                let targets = {
-                    let tracking = self.state.tracking.lock().await;
-                    tracking.invalidation_targets(mutated_key, self.client_id)
-                };
-                if !targets.is_empty() {
-                    let invalidation = RespValue::Push(vec![
-                        RespValue::bulk_string(Bytes::from("invalidate")),
-                        RespValue::array(vec![RespValue::bulk_string(mutated_key.clone())]),
-                    ]);
-                    for sender in &targets {
-                        let _ = sender.send(invalidation.clone());
-                    }
-                }
-            }
-        }
 
         match resp3_hint {
             Some(hint) => hint.apply(result),
@@ -1295,7 +1364,8 @@ impl Connection {
         if !req.copy {
             let mut deleted = Vec::new();
             {
-                let mut store = self.state.store.lock().await;
+                let state = Arc::clone(&self.state);
+                let mut store = state.store.lock().await;
                 let db = store.db_mut(self.db_index);
                 for (item, ok) in items.iter().zip(&outcome.restored) {
                     if *ok
@@ -1307,6 +1377,7 @@ impl Connection {
                     }
                 }
                 crate::notification::flush(&self.state, &mut store).await;
+                self.process_tracking(&mut store, true);
                 if self.state.aof_active {
                     let mut entries = super::aof_log::drain_removed(&mut store);
                     if !deleted.is_empty() {
@@ -1321,7 +1392,6 @@ impl Connection {
                     }
                 }
             }
-            self.invalidate_keys(&deleted).await;
         }
 
         match outcome.error {
@@ -1587,8 +1657,7 @@ impl Connection {
                 self.state.unpause();
                 RespValue::ok()
             }
-            "TRACKING" => self.client_tracking(args).await,
-            "CACHING" | "GETREDIR" | "TRACKINGINFO" => self.client_tracking(args).await,
+            "TRACKING" | "CACHING" | "GETREDIR" | "TRACKINGINFO" => self.client_tracking(args),
             "HELP" => RespValue::array(
                 [
                     "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
@@ -1739,57 +1808,197 @@ impl Connection {
     }
 
     /// CLIENT TRACKING / CACHING / GETREDIR / TRACKINGINFO.
-    async fn client_tracking(&mut self, args: &[Bytes]) -> RespValue {
-        use super::clients::flag;
+    fn client_tracking(&mut self, args: &[Bytes]) -> RespValue {
         let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
         match sub.as_str() {
-            "TRACKING" if args.len() >= 3 => {
+            "TRACKING" if args.len() >= 3 => self.client_tracking_on_off(args),
+            "CACHING" if args.len() == 3 => {
+                let Some(t) = &self.tracking else {
+                    return RespValue::error(
+                        "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled",
+                    );
+                };
+                let (optin, optout) = (t.optin, t.optout);
                 match String::from_utf8_lossy(&args[2])
                     .to_ascii_uppercase()
                     .as_str()
                 {
-                    "ON" => {
-                        self.tracking_enabled = true;
-                        if let Some(tx) = self.tracking_tx.clone() {
-                            let mut tracking = self.state.tracking.lock().await;
-                            tracking.enable(self.client_id, tx);
-                        }
-                        self.handle.set_flag(flag::TRACKING, true);
-                        RespValue::ok()
+                    "YES" if optin => self.tracking_caching = true,
+                    "YES" => {
+                        return RespValue::error(
+                            "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.",
+                        );
                     }
-                    "OFF" => {
-                        self.tracking_enabled = false;
-                        self.tracked_keys.clear();
-                        let mut tracking = self.state.tracking.lock().await;
-                        tracking.remove_client(self.client_id);
-                        self.handle.set_flag(flag::TRACKING, false);
-                        RespValue::ok()
+                    "NO" if optout => self.tracking_caching = true,
+                    "NO" => {
+                        return RespValue::error(
+                            "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.",
+                        );
                     }
-                    _ => RespValue::error("ERR syntax error"),
+                    _ => return RespValue::error("ERR syntax error"),
                 }
+                RespValue::ok()
             }
-            "GETREDIR" => RespValue::integer(if self.tracking_enabled { 0 } else { -1 }),
-            "CACHING" => RespValue::error(
-                "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled",
-            ),
-            "TRACKINGINFO" => RespValue::Map(vec![
-                (
-                    RespValue::bulk_string(Bytes::from_static(b"flags")),
-                    RespValue::array(vec![RespValue::bulk_string(Bytes::from_static(
-                        if self.tracking_enabled { b"on" } else { b"off" },
-                    ))]),
-                ),
-                (
-                    RespValue::bulk_string(Bytes::from_static(b"redirect")),
-                    RespValue::integer(if self.tracking_enabled { 0 } else { -1 }),
-                ),
-                (
-                    RespValue::bulk_string(Bytes::from_static(b"prefixes")),
-                    RespValue::array(vec![]),
-                ),
-            ]),
+            "GETREDIR" if args.len() == 2 => {
+                RespValue::integer(self.tracking.as_ref().map_or(-1, |t| t.redirect as i64))
+            }
+            "TRACKINGINFO" if args.len() == 2 => self.client_trackinginfo(),
             _ => RespValue::wrong_arity(&format!("client|{}", sub.to_lowercase())),
         }
+    }
+
+    /// CLIENT TRACKING ON|OFF [REDIRECT id] [BCAST] [PREFIX p ...] [OPTIN]
+    /// [OPTOUT] [NOLOOP]
+    fn client_tracking_on_off(&mut self, args: &[Bytes]) -> RespValue {
+        let mut opts = TrackingOptions::default();
+        let mut i = 3;
+        while i < args.len() {
+            let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+            let more = i + 1 < args.len();
+            match opt.as_str() {
+                "REDIRECT" if more => {
+                    i += 1;
+                    if opts.redirect != 0 {
+                        return RespValue::error(
+                            "ERR A client can only redirect to a single other client",
+                        );
+                    }
+                    let Some(id) = std::str::from_utf8(&args[i])
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    else {
+                        return RespValue::error("ERR value is not an integer or out of range");
+                    };
+                    // The target must exist now (it may disconnect later).
+                    if id <= 0 || !self.state.clients.exists(id as u64) {
+                        return RespValue::error(
+                            "ERR The client ID you want redirect to does not exist",
+                        );
+                    }
+                    opts.redirect = id as u64;
+                }
+                "BCAST" => opts.bcast = true,
+                "OPTIN" => opts.optin = true,
+                "OPTOUT" => opts.optout = true,
+                "NOLOOP" => opts.noloop = true,
+                "PREFIX" if more => {
+                    i += 1;
+                    opts.prefixes.push(args[i].clone());
+                }
+                _ => return RespValue::error("ERR syntax error"),
+            }
+            i += 1;
+        }
+
+        match String::from_utf8_lossy(&args[2])
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "ON" => {
+                if !opts.bcast && !opts.prefixes.is_empty() {
+                    return RespValue::error("ERR PREFIX option requires BCAST mode to be enabled");
+                }
+                if self
+                    .tracking
+                    .as_ref()
+                    .is_some_and(|cur| cur.bcast != opts.bcast)
+                {
+                    return RespValue::error(
+                        "ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.",
+                    );
+                }
+                if opts.bcast && (opts.optin || opts.optout) {
+                    return RespValue::error("ERR OPTIN and OPTOUT are not compatible with BCAST");
+                }
+                if opts.optin && opts.optout {
+                    return RespValue::error(
+                        "ERR You can't specify both OPTIN mode and OPTOUT mode",
+                    );
+                }
+                if let Some(cur) = &self.tracking
+                    && ((opts.optin && cur.optout) || (opts.optout && cur.optin))
+                {
+                    return RespValue::error(
+                        "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.",
+                    );
+                }
+                {
+                    let mut tracking = self.state.tracking();
+                    if opts.bcast
+                        && let Err(e) = tracking.check_prefixes(self.client_id, &opts.prefixes)
+                    {
+                        return RespValue::error(e);
+                    }
+                    tracking.enable(self.client_id, &opts, self.tracking_tx.clone());
+                }
+                if self.tracking.is_none() {
+                    self.tracking_caching = false;
+                }
+                opts.prefixes.clear();
+                self.tracking = Some(opts);
+            }
+            "OFF" => self.disable_tracking(),
+            _ => return RespValue::error("ERR syntax error"),
+        }
+        self.sync_handle();
+        RespValue::ok()
+    }
+
+    /// Turn tracking off for this client (CLIENT TRACKING OFF, RESET).
+    fn disable_tracking(&mut self) {
+        if self.tracking.take().is_some() {
+            self.state.tracking().disable(self.client_id);
+        }
+        self.tracking_caching = false;
+    }
+
+    /// CLIENT TRACKINGINFO: flags, redirect and BCAST prefixes.
+    fn client_trackinginfo(&self) -> RespValue {
+        let bulk = |s: &'static str| RespValue::bulk_string(Bytes::from_static(s.as_bytes()));
+        let mut flags = Vec::new();
+        let mut prefixes = Vec::new();
+        let redirect = match &self.tracking {
+            None => {
+                flags.push(bulk("off"));
+                -1
+            }
+            Some(t) => {
+                let (broken, pfx) = self
+                    .state
+                    .tracking()
+                    .client_info(self.client_id)
+                    .unwrap_or_default();
+                flags.push(bulk("on"));
+                if t.bcast {
+                    flags.push(bulk("bcast"));
+                }
+                if t.optin {
+                    flags.push(bulk("optin"));
+                    if self.tracking_caching {
+                        flags.push(bulk("caching-yes"));
+                    }
+                }
+                if t.optout {
+                    flags.push(bulk("optout"));
+                    if self.tracking_caching {
+                        flags.push(bulk("caching-no"));
+                    }
+                }
+                if t.noloop {
+                    flags.push(bulk("noloop"));
+                }
+                if broken {
+                    flags.push(bulk("broken_redirect"));
+                }
+                prefixes = pfx.into_iter().map(RespValue::bulk_string).collect();
+                t.redirect as i64
+            }
+        };
+        RespValue::Map(vec![
+            (bulk("flags"), RespValue::RespSet(flags)),
+            (bulk("redirect"), RespValue::integer(redirect)),
+            (bulk("prefixes"), RespValue::array(prefixes)),
+        ])
     }
 
     /// CLIENT KILL ip:port | CLIENT KILL <filter> <value> [...]
@@ -2558,7 +2767,7 @@ impl Connection {
         // Execute all queued commands atomically under the same lock
         let queued = std::mem::take(&mut self.tx_queue);
         let mut results = Vec::with_capacity(queued.len());
-        // Keys touched by successful writes, for cache invalidation.
+        // Keys touched by successful writes (WAITAOF waits for their offset).
         let mut written_keys: Vec<Bytes> = Vec::new();
         let mut aof_entries: Vec<super::aof_log::Entry> = Vec::new();
 
@@ -2594,7 +2803,14 @@ impl Connection {
                 if is_script {
                     crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
                 }
+                let track_reads = self.tracks_reads();
+                if track_reads {
+                    ctx.store.set_track_reads(true);
+                }
                 let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
+                if track_reads {
+                    ctx.store.set_track_reads(false);
+                }
                 if is_script {
                     let drained = crate::scripting_engine::stats::drain();
                     for line in &drained.0.monitor_lines {
@@ -2627,6 +2843,7 @@ impl Connection {
 
         super::blocking::signal_ready(&self.state, &mut store);
         crate::notification::flush(&self.state, &mut store).await;
+        self.process_tracking(&mut store, true);
 
         // Appended as MULTI ... EXEC while the store lock is held, so replay
         // applies the transaction atomically and in execution order.
@@ -2637,30 +2854,7 @@ impl Connection {
         }
         drop(store);
 
-        written_keys.sort();
-        written_keys.dedup();
-        self.invalidate_keys(&written_keys).await;
         RespValue::array(results)
-    }
-
-    /// Send client-side-caching invalidations for `keys`.
-    async fn invalidate_keys(&self, keys: &[Bytes]) {
-        for key in keys {
-            let targets = {
-                let tracking = self.state.tracking.lock().await;
-                tracking.invalidation_targets(key, self.client_id)
-            };
-            if targets.is_empty() {
-                continue;
-            }
-            let invalidation = RespValue::Push(vec![
-                RespValue::bulk_string(Bytes::from("invalidate")),
-                RespValue::array(vec![RespValue::bulk_string(key.clone())]),
-            ]);
-            for sender in &targets {
-                let _ = sender.send(invalidation.clone());
-            }
-        }
     }
 
     fn handle_discard(&mut self) -> RespValue {
@@ -2771,43 +2965,6 @@ fn compute_key_version(db: &mut crate::storage::Database, key: &Bytes) -> Option
     }
 
     Some(hasher.finish())
-}
-
-/// Determine if a command is a read command (for client-side caching tracking).
-fn is_read_command(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "GET"
-            | "MGET"
-            | "HGET"
-            | "HMGET"
-            | "HGETALL"
-            | "HKEYS"
-            | "HVALS"
-            | "LRANGE"
-            | "LINDEX"
-            | "LLEN"
-            | "SISMEMBER"
-            | "SMEMBERS"
-            | "SCARD"
-            | "SMISMEMBER"
-            | "ZSCORE"
-            | "ZRANGE"
-            | "ZRANK"
-            | "ZCARD"
-            | "ZRANGEBYSCORE"
-            | "XRANGE"
-            | "XREVRANGE"
-            | "XLEN"
-            | "JSON.GET"
-            | "JSON.TYPE"
-            | "STRLEN"
-            | "GETRANGE"
-            | "EXISTS"
-            | "TYPE"
-            | "TTL"
-            | "PTTL"
-    )
 }
 
 /// Run a command through the registry. Scripts can run for a long time

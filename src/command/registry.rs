@@ -28,6 +28,41 @@ impl<'a> CommandContext<'a> {
 
 type CommandHandler = fn(&mut CommandContext) -> RespValue;
 
+/// Run a command while client-side caching records changes: a read-only
+/// command's own key changes are dropped (only lazy expiry counts), and the
+/// keys it reads are remembered for a tracking client. As in Redis, the
+/// read-only script commands are not tracked themselves, only the commands
+/// they call.
+fn run_tracked(
+    ctx: &mut CommandContext,
+    run: impl FnOnce(&mut CommandContext) -> RespValue,
+) -> RespValue {
+    let readonly = super::command_info::is_readonly(&ctx.args);
+    if !readonly {
+        return run(ctx);
+    }
+    let read_keys = if ctx.store.tracks_reads() {
+        let name = String::from_utf8_lossy(&ctx.args[0]).to_ascii_uppercase();
+        if matches!(name.as_str(), "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
+            None
+        } else {
+            super::command_info::get_keys(&ctx.args)
+                .ok()
+                .map(|keys| keys.into_iter().map(|(k, _)| k).collect::<Vec<_>>())
+                .filter(|keys| !keys.is_empty())
+        }
+    } else {
+        None
+    };
+    let mark = ctx.store.tracking_mark();
+    let result = run(ctx);
+    ctx.store.discard_explicit_changes(mark);
+    if let Some(keys) = read_keys {
+        ctx.store.record_tracked_read(keys);
+    }
+    result
+}
+
 struct CommandEntry {
     handler: CommandHandler,
     /// Arity: positive = exact count, negative = minimum count (including command name).
@@ -68,6 +103,11 @@ impl CommandRegistry {
                     && crate::persistence::propagate::is_write_command(
                         &String::from_utf8_lossy(&ctx.args[0]).to_ascii_uppercase(),
                     );
+                if crate::storage::tracking_log::active() {
+                    return run_tracked(ctx, |ctx| {
+                        crate::notification::with_write_lookups(write, || (entry.handler)(ctx))
+                    });
+                }
                 crate::notification::with_write_lookups(write, || (entry.handler)(ctx))
             }
             Err(e) => e,

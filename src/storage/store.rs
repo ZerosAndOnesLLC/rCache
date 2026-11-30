@@ -1,4 +1,5 @@
 use super::db::Database;
+use super::tracking_log::{self, Change};
 use bytes::Bytes;
 
 /// Maximum size of the eviction pool for LFU.
@@ -17,6 +18,12 @@ pub struct Store {
     /// Delivers PUBLISH from command handlers (scripts, EXEC); set by the
     /// server. Returns the number of receivers.
     publisher: Option<Publisher>,
+    /// Client-side caching: changes and reads in execution order, gathered
+    /// from the databases (see `tracking_log`).
+    tracking_log: Vec<Change>,
+    /// The command now running belongs to a tracking client whose reads
+    /// are remembered.
+    track_reads: bool,
 }
 
 /// Publishes a message on a channel, returning the number of receivers.
@@ -40,6 +47,8 @@ impl Store {
             lfu_eviction_pool: Vec::with_capacity(EVICTION_POOL_SIZE),
             saved_modifications: 0,
             publisher: None,
+            tracking_log: Vec::new(),
+            track_reads: false,
         }
     }
 
@@ -121,6 +130,64 @@ impl Store {
                 (!keys.is_empty()).then_some((i, keys))
             })
             .collect()
+    }
+
+    /// Client-side caching: whether reads of the command about to run are
+    /// remembered for its (tracking) client.
+    pub fn set_track_reads(&mut self, on: bool) {
+        self.track_reads = on;
+    }
+
+    pub fn tracks_reads(&self) -> bool {
+        self.track_reads
+    }
+
+    /// Move the changes recorded by the databases into the store's log.
+    fn gather_tracking_changes(&mut self) {
+        for db in &mut self.databases {
+            for change in db.take_tracking_changes() {
+                tracking_log::push(&mut self.tracking_log, change);
+            }
+        }
+    }
+
+    /// Position in the tracking log (after gathering pending changes), for
+    /// `discard_explicit_changes`.
+    pub fn tracking_mark(&mut self) -> usize {
+        self.gather_tracking_changes();
+        self.tracking_log.len()
+    }
+
+    /// Forget client-caused key changes recorded since `mark`: a read-only
+    /// command changes nothing (it may only expire keys lazily).
+    pub fn discard_explicit_changes(&mut self, mark: usize) {
+        self.gather_tracking_changes();
+        if mark >= self.tracking_log.len() {
+            return;
+        }
+        let mut tail = self.tracking_log.split_off(mark);
+        tail.retain(|c| {
+            !matches!(
+                c,
+                Change::Key {
+                    implicit: false,
+                    ..
+                }
+            )
+        });
+        self.tracking_log.extend(tail);
+    }
+
+    /// Record keys read by the tracking client running the command.
+    pub fn record_tracked_read(&mut self, keys: Vec<Bytes>) {
+        self.gather_tracking_changes();
+        self.tracking_log.push(Change::Read(keys));
+    }
+
+    /// Take everything recorded for client-side caching, in order.
+    pub fn take_tracking_log(&mut self) -> Vec<Change> {
+        self.gather_tracking_changes();
+        std::mem::take(&mut self.tracking_log)
     }
 
     /// Swap two databases by index.

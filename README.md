@@ -31,7 +31,7 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Lua scripting and functions** — `EVAL`/`EVALSHA`/`FUNCTION`/`FCALL` on sandboxed Lua 5.1 (as in Redis) with
   globals protection, script flags, `cjson`/`cmsgpack`/`bit`/`struct`, and effects-based AOF logging
 - **ACL** — per-user command, key-pattern and channel permissions
-- **Client-side caching** — `CLIENT TRACKING` with invalidation messages
+- **Client-side caching** — `CLIENT TRACKING` (default, REDIRECT, BCAST with prefixes, OPTIN/OPTOUT, NOLOOP) with RESP3 push or RESP2 `__redis__:invalidate` invalidation messages
 - **TLS** — built in via rustls, no OpenSSL dependency
 - **HTTP API** — REST endpoints for keys and commands, plus Prometheus metrics at `/metrics`
 - **Observability** — `MONITOR`, `SLOWLOG`, per-command latency statistics

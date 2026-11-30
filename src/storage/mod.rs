@@ -5,6 +5,7 @@ mod expiry;
 pub mod pause;
 mod store;
 pub mod stream;
+pub mod tracking_log;
 pub mod types;
 
 pub use db::Database;

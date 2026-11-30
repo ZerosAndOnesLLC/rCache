@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::Notify;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::tracking::TrackingPush;
 
 /// Client flag bits, rendered as Redis's CLIENT LIST letters.
 pub mod flag {
@@ -52,6 +55,9 @@ pub struct ClientHandle {
     pub cmd: Mutex<String>,
     killed: AtomicBool,
     kill_notify: Notify,
+    /// Channel for client-side caching messages to this connection (it may
+    /// be the redirect target of other clients).
+    push_tx: Option<UnboundedSender<TrackingPush>>,
 }
 
 impl ClientHandle {
@@ -79,7 +85,14 @@ impl ClientHandle {
             cmd: Mutex::new("NULL".to_string()),
             killed: AtomicBool::new(false),
             kill_notify: Notify::new(),
+            push_tx: None,
         }
+    }
+
+    /// Attach the connection's client-side caching message channel.
+    pub fn with_push_sender(mut self, tx: UnboundedSender<TrackingPush>) -> Self {
+        self.push_tx = Some(tx);
+        self
     }
 
     pub fn touch(&self) {
@@ -224,6 +237,19 @@ impl ClientRegistry {
             .unwrap_or_default();
         v.sort_by_key(|h| h.id);
         v
+    }
+
+    /// The client-side caching channel of a connected client.
+    pub fn push_sender(&self, id: u64) -> Option<UnboundedSender<TrackingPush>> {
+        self.clients
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&id).and_then(|h| h.push_tx.clone()))
+    }
+
+    /// Whether a client with this id is connected.
+    pub fn exists(&self, id: u64) -> bool {
+        self.clients.lock().is_ok_and(|c| c.contains_key(&id))
     }
 
     pub fn count(&self) -> usize {
