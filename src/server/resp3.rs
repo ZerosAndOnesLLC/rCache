@@ -22,6 +22,7 @@ pub struct Hint {
     withvalues: bool,
     has_count: bool,
     incr: bool,
+    byfloat: bool,
 }
 
 impl Hint {
@@ -38,6 +39,7 @@ impl Hint {
             // ZPOPMIN/ZPOPMAX key [count]: a count is the third argument.
             has_count: args.len() > 2,
             incr: has(b"INCR"),
+            byfloat: cmd == "INCREX" && has(b"BYFLOAT"),
         }
     }
 
@@ -61,6 +63,7 @@ impl Hint {
             },
             "ZSCORE" | "ZINCRBY" => to_double(reply),
             "ZADD" if self.incr => to_double(reply),
+            "INCREX" if self.byfloat => map_items(reply, to_double),
             "ZMSCORE" => map_items(reply, to_double),
             "ZRANGE" | "ZRANGEBYSCORE" | "ZREVRANGE" | "ZREVRANGEBYSCORE" | "ZUNION" | "ZINTER"
             | "ZDIFF" | "ZRANDMEMBER"

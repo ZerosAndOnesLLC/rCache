@@ -1152,6 +1152,8 @@ impl Connection {
             self.watch_keys.clear();
             self.db_index = 0;
             self.resp_version = 2;
+            self.handle
+                .set_flag(super::clients::flag::IMPORT_SOURCE, false);
             self.disable_tracking();
             if self.monitoring {
                 self.state.monitors.remove(self.client_id);
@@ -1244,7 +1246,11 @@ impl Connection {
         if track_reads {
             ctx.store.set_track_reads(true);
         }
+        let import_source = crate::storage::pause::ImportSourceGuard::new(
+            self.handle.has_flag(super::clients::flag::IMPORT_SOURCE),
+        );
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        drop(import_source);
         if track_reads {
             ctx.store.set_track_reads(false);
         }
@@ -1617,6 +1623,27 @@ impl Connection {
                 }
                 RespValue::ok()
             }
+            // Valkey's import mode: an import-source client sees expired
+            // keys and its writes are not subject to expiry.
+            "IMPORT-SOURCE" if arity(3) => {
+                match String::from_utf8_lossy(&args[2])
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "ON" if !crate::storage::pause::import_mode() => {
+                        RespValue::error("ERR Server is not in import mode")
+                    }
+                    "ON" => {
+                        self.handle.set_flag(flag::IMPORT_SOURCE, true);
+                        RespValue::ok()
+                    }
+                    "OFF" => {
+                        self.handle.set_flag(flag::IMPORT_SOURCE, false);
+                        RespValue::ok()
+                    }
+                    _ => RespValue::error("ERR syntax error"),
+                }
+            }
             "UNBLOCK" if args.len() == 3 || args.len() == 4 => {
                 let Some(id) = std::str::from_utf8(&args[2])
                     .ok()
@@ -1658,6 +1685,7 @@ impl Connection {
                     "UNBLOCK <clientid> [TIMEOUT|ERROR]",
                     "NO-EVICT (ON|OFF)",
                     "NO-TOUCH (ON|OFF)",
+                    "IMPORT-SOURCE (ON|OFF)",
                     "HELP",
                 ]
                 .iter()
@@ -1665,7 +1693,7 @@ impl Connection {
                 .collect(),
             ),
             "ID" | "GETNAME" | "SETNAME" | "SETINFO" | "INFO" | "REPLY" | "NO-EVICT"
-            | "NO-TOUCH" | "UNBLOCK" | "UNPAUSE" => bad_arity(),
+            | "NO-TOUCH" | "IMPORT-SOURCE" | "UNBLOCK" | "UNPAUSE" => bad_arity(),
             _ => RespValue::error(format!(
                 "ERR unknown subcommand or wrong number of arguments for 'client|{}' command",
                 sub.to_lowercase()
@@ -2767,7 +2795,11 @@ impl Connection {
                 if track_reads {
                     ctx.store.set_track_reads(true);
                 }
+                let import_source = crate::storage::pause::ImportSourceGuard::new(
+                    self.handle.has_flag(super::clients::flag::IMPORT_SOURCE),
+                );
                 let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
+                drop(import_source);
                 if track_reads {
                     ctx.store.set_track_reads(false);
                 }

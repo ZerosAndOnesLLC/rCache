@@ -15,16 +15,13 @@ use crate::storage::Store;
 /// One AOF entry: the database it applies to and the command.
 pub type Entry = (usize, Vec<Bytes>);
 
-/// DELs for keys removed by lazy/active expiry or eviction since the last
-/// drain. Empty unless AOF is enabled.
+/// DELs (and HDELs of expired hash fields) for removals by lazy/active
+/// expiry or eviction since the last drain. Empty unless AOF is enabled.
 pub fn drain_removed(store: &mut Store) -> Vec<Entry> {
     store
         .take_removed()
         .into_iter()
-        .flat_map(|(db, keys)| {
-            keys.into_iter()
-                .map(move |k| (db, vec![Bytes::from_static(b"DEL"), k]))
-        })
+        .flat_map(|(db, cmds)| cmds.into_iter().map(move |c| (db, c)))
         .collect()
 }
 

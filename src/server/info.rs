@@ -203,6 +203,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
             }
             "stats" => {
                 let (hits, misses, expired, evicted) = store.key_stats();
+                let expired_fields: u64 = (0..store.db_count())
+                    .map(|i| store.db(i).expired_fields())
+                    .sum();
                 let tracking = state.tracking().totals();
                 let acl_denied = crate::command::acl::denied_counts();
                 let _ = write!(
@@ -210,7 +213,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
                      instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\n\
                      rejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\n\
-                     expired_keys:{expired}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
+                     expired_keys:{expired}\r\nexpired_fields:{expired_fields}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
                      evicted_keys:{evicted}\r\nevicted_clients:0\r\nkeyspace_hits:{hits}\r\n\
                      keyspace_misses:{misses}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\
                      pubsubshard_channels:{}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
@@ -294,10 +297,11 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     if !db.is_empty() {
                         let _ = write!(
                             out,
-                            "db{}:keys={},expires={},avg_ttl=0\r\n",
+                            "db{}:keys={},expires={},avg_ttl=0,keys_with_volatile_items={}\r\n",
                             i,
                             db.len(),
-                            db.expires_len()
+                            db.expires_len(),
+                            db.keys_with_volatile_items()
                         );
                     }
                 }

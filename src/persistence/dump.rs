@@ -46,7 +46,14 @@ impl PayloadError {
 pub fn serialize(value: &RedisObject) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(value.estimate_memory() / 2 + 16);
     rdb_value::Encoder::new().write_typed_object(&mut buf, value)?;
-    buf.extend_from_slice(&RDB_VERSION.to_le_bytes());
+    // Plain values stay loadable by Redis 7.2 / Valkey 8 (RDB 11); a hash
+    // with field TTLs needs the version that introduced its type.
+    let version = if buf.first() == Some(&rdb_value::RDB_TYPE_HASH_2) {
+        rdb_value::RDB_VERSION_HASH_2
+    } else {
+        RDB_VERSION
+    };
+    buf.extend_from_slice(&version.to_le_bytes());
     let crc = crc64(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     Ok(buf)
@@ -66,7 +73,7 @@ pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
     let stored = u64::from_le_bytes(stored);
     let body = &payload[..ver_start];
 
-    if version <= RDB_VERSION && crc64(&payload[..crc_start]) == stored {
+    if version_accepted(version) && crc64(&payload[..crc_start]) == stored {
         return decode_redis(body);
     }
     if rdb_legacy::legacy_crc64(&payload[..crc_start]) == stored
@@ -75,6 +82,22 @@ pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
         return Ok(value);
     }
     Err(PayloadError::VersionOrChecksum)
+}
+
+/// Newest RDB version (Valkey 9.2) whose DUMP payloads RESTORE accepts.
+const VALKEY_RDB_VERSION: u16 = 81;
+
+/// Valkey's `rdbIsVersionAccepted` for DUMP payloads: with
+/// `rdb-version-check strict` (the default) neither future versions nor the
+/// range reserved for foreign (non-OSS Redis) formats are accepted.
+fn version_accepted(version: u16) -> bool {
+    if version < 1 {
+        return false;
+    }
+    let relaxed = crate::runtime_config::get()
+        .value("rdb-version-check")
+        .is_some_and(|v| v == "relaxed");
+    relaxed || (version <= VALKEY_RDB_VERSION.max(RDB_VERSION) && !(12..=79).contains(&version))
 }
 
 fn decode_redis(body: &[u8]) -> Result<RedisObject, PayloadError> {

@@ -3,8 +3,10 @@ mod advanced;
 mod bitmap;
 mod cluster;
 pub(crate) mod command_info;
+mod ext_args;
 mod geo;
 mod hash;
+mod hash_expire;
 mod hyperloglog;
 mod json;
 mod keys;
@@ -24,6 +26,7 @@ mod sort;
 mod sorted_set;
 mod stream;
 mod strings;
+mod strings_ext;
 mod stubs;
 mod transaction;
 

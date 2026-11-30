@@ -22,9 +22,24 @@ pub fn usize_(b: &Bytes) -> Option<usize> {
     std::str::from_utf8(b).ok()?.parse().ok()
 }
 
-#[inline]
-pub fn float(b: &Bytes) -> Option<f64> {
-    std::str::from_utf8(b).ok()?.parse().ok()
+/// Parse a float the way Valkey's `string2ld` does: no spaces, no NaN, and
+/// no overflow to infinity (an explicit `inf`/`infinity` is accepted).
+pub fn long_double(b: &[u8]) -> Option<f64> {
+    let s = std::str::from_utf8(b).ok()?;
+    if s.is_empty() || s.len() >= 5 * 1024 {
+        return None;
+    }
+    let v: f64 = s.parse().ok()?;
+    if v.is_nan() {
+        return None;
+    }
+    if v.is_infinite() {
+        let t = s.trim_start_matches(['+', '-']);
+        if !(t.eq_ignore_ascii_case("inf") || t.eq_ignore_ascii_case("infinity")) {
+            return None;
+        }
+    }
+    Some(v)
 }
 
 /// Parse an expiry argument the way Redis's `getExpireMillisecondsOrReply`

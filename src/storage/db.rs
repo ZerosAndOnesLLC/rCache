@@ -68,7 +68,12 @@ pub struct Database {
     /// server can propagate them as DELs (AOF). Off unless AOF is enabled, so
     /// the log never grows without a consumer.
     log_removals: bool,
-    removed_log: Vec<Bytes>,
+    removed_log: Vec<Vec<Bytes>>,
+    /// Keys holding a hash with volatile fields (hash field expiration),
+    /// visited round-robin by the field expiry cycle from `volatile_cursor`.
+    volatile_keys: indexmap::IndexSet<Bytes>,
+    volatile_cursor: usize,
+    expired_fields: u64,
     /// Keys that blocked clients wait on (refcounted), and those among them
     /// modified since the last drain. Checked on every version bump; empty
     /// (one branch) when no client is blocked.
@@ -102,6 +107,9 @@ impl Database {
             loading: false,
             log_removals: false,
             removed_log: Vec::new(),
+            volatile_keys: indexmap::IndexSet::new(),
+            volatile_cursor: 0,
+            expired_fields: 0,
             watched: HashMap::new(),
             ready: Vec::new(),
             events: Vec::new(),
@@ -186,8 +194,9 @@ impl Database {
         self.data.get(key)
     }
 
-    /// Take the keys removed by expiry/eviction since the last call.
-    pub fn take_removed(&mut self) -> Vec<Bytes> {
+    /// Take the commands (DEL, HDEL) that propagate removals by expiry or
+    /// eviction since the last call.
+    pub fn take_removed(&mut self) -> Vec<Vec<Bytes>> {
         std::mem::take(&mut self.removed_log)
     }
 
@@ -202,6 +211,131 @@ impl Database {
             self.notify(notify::EXPIRED, "expired", key);
         }
         true
+    }
+
+    /// Record a change made through `peek_mut` (WATCH, blocked clients).
+    pub fn mark_modified(&mut self, key: &Bytes) {
+        if self.data.contains_key(key) {
+            self.bump_version(key);
+        }
+    }
+
+    /// Stop tracking `key` as holding volatile hash fields.
+    #[inline]
+    fn untrack_volatile(&mut self, key: &Bytes) {
+        if !self.volatile_keys.is_empty() {
+            self.volatile_keys.swap_remove(key);
+        }
+    }
+
+    /// Track `key` (about to hold `value`) by whether it has volatile fields.
+    #[inline]
+    fn retrack_volatile(&mut self, key: &Bytes, value: &RedisObject) {
+        self.untrack_volatile(key);
+        if let RedisObject::Hash(h) = value
+            && h.has_volatile()
+        {
+            self.volatile_keys.insert(key.clone());
+        }
+    }
+
+    /// A hash command changed whether `key` has volatile fields.
+    pub fn set_volatile(&mut self, key: &Bytes, volatile: bool) {
+        if volatile {
+            self.volatile_keys.insert(key.clone());
+        } else {
+            self.untrack_volatile(key);
+        }
+    }
+
+    /// Keys holding hashes with volatile fields (INFO keyspace).
+    pub fn keys_with_volatile_items(&self) -> usize {
+        self.volatile_keys.len()
+    }
+
+    /// Hash fields removed because they expired (INFO stats).
+    pub fn expired_fields(&self) -> u64 {
+        self.expired_fields
+    }
+
+    /// Count fields removed as expired by a command (an expired field
+    /// overwritten, or an expiry time in the past).
+    pub fn count_expired_fields(&mut self, n: u64) {
+        self.expired_fields += n;
+    }
+
+    /// Active expiry of hash fields: visit up to `max_keys` volatile hashes
+    /// (round-robin) and delete up to `max_fields` expired fields in total.
+    /// Each hash that lost fields emits `hexpired` (and `del` if it became
+    /// empty) and is logged as an HDEL (or DEL). Returns fields deleted.
+    pub fn expire_fields_cycle(&mut self, max_keys: usize, max_fields: usize) -> usize {
+        if self.volatile_keys.is_empty() || self.loading || super::pause::expiry_paused() {
+            return 0;
+        }
+        let now = super::clock::now_unix_ms();
+        let mut deleted = 0;
+        for _ in 0..max_keys.min(self.volatile_keys.len()) {
+            if deleted >= max_fields || self.volatile_keys.is_empty() {
+                break;
+            }
+            if self.volatile_cursor >= self.volatile_keys.len() {
+                self.volatile_cursor = 0;
+            }
+            let key = self.volatile_keys[self.volatile_cursor].clone();
+            let (fields, empty, still_volatile) = match self.data.get_mut(&key) {
+                Some(RedisObject::Hash(h)) => {
+                    let fields = h.reap_expired(now, max_fields - deleted);
+                    (fields, h.is_empty(), h.has_volatile())
+                }
+                _ => (Vec::new(), false, false),
+            };
+            if still_volatile {
+                self.volatile_cursor += 1;
+            } else {
+                // swap_remove moves the last key here: it is visited next.
+                self.volatile_keys.swap_remove(&key);
+            }
+            if fields.is_empty() {
+                continue;
+            }
+            deleted += fields.len();
+            self.expired_fields += fields.len() as u64;
+            if self.log_removals {
+                let mut hdel = Vec::with_capacity(fields.len() + 2);
+                hdel.push(Bytes::from_static(b"HDEL"));
+                hdel.push(key.clone());
+                hdel.extend(fields);
+                self.removed_log.push(hdel);
+            }
+            self.notify(notify::EXPIRED, "hexpired", &key);
+            if empty {
+                if self.remove_untracked(&key).is_some() {
+                    self.track_change(&key, true);
+                    if self.log_removals {
+                        self.removed_log
+                            .push(vec![Bytes::from_static(b"DEL"), key.clone()]);
+                    }
+                    self.notify(notify::GENERIC, "del", &key);
+                }
+            } else {
+                self.bump_version(&key);
+            }
+        }
+        deleted
+    }
+
+    /// A command gave `key` an expiry already in the past: delete it as an
+    /// expiration (Valkey's deleteExpiredKeyFromOverwriteAndPropagate), which
+    /// counts in `expired_keys` and emits `expired`. Returns true if a key
+    /// was deleted.
+    pub fn delete_as_expired(&mut self, key: &Bytes) -> bool {
+        if self.remove(key).is_some() {
+            self.expired_count += 1;
+            self.notify(notify::EXPIRED, "expired", key);
+            true
+        } else {
+            false
+        }
     }
 
     /// Delete `key` if it is logically expired (Redis' expireIfNeeded).
@@ -230,7 +364,8 @@ impl Database {
         if removed.is_some() {
             self.track_change(key, true);
             if self.log_removals {
-                self.removed_log.push(key.clone());
+                self.removed_log
+                    .push(vec![Bytes::from_static(b"DEL"), key.clone()]);
             }
         }
         removed
@@ -385,6 +520,7 @@ impl Database {
             self.notify(notify::NEW, "new", &key);
         }
         self.used_memory += new_size;
+        self.retrack_volatile(&key, &value);
         self.data.insert(key, value);
     }
 
@@ -438,6 +574,7 @@ impl Database {
             self.notify(notify::NEW, "new", &key);
         }
         self.used_memory += new_size;
+        self.retrack_volatile(&key, &value);
         self.data.insert(key, value);
     }
 
@@ -463,6 +600,7 @@ impl Database {
     /// `remove` without recording the change for client-side caching.
     fn remove_untracked(&mut self, key: &Bytes) -> Option<RedisObject> {
         self.expires.remove(key);
+        self.untrack_volatile(key);
         self.lru_map.remove(key);
         self.lfu_map.remove(key);
         self.versions.remove(key);
@@ -512,7 +650,7 @@ impl Database {
             return false;
         }
         if let Some(expire) = self.expires.get(key) {
-            Instant::now() >= *expire
+            Instant::now() >= *expire && !super::pause::import_source_active()
         } else {
             false
         }
@@ -531,6 +669,8 @@ impl Database {
                 let now = Instant::now();
                 if *expire > now {
                     Some((*expire - now).as_millis() as i64)
+                } else if super::pause::import_source_active() {
+                    Some(0)
                 } else {
                     Some(-2)
                 }
@@ -560,6 +700,7 @@ impl Database {
         self.lru_map.clear();
         self.lfu_map.clear();
         self.versions.clear();
+        self.volatile_keys.clear();
         self.used_memory = 0;
         self.ready.extend(self.watched.keys().cloned());
         if super::tracking_log::active() {
@@ -575,6 +716,7 @@ impl Database {
         self.hits = 0;
         self.misses = 0;
         self.expired_count = 0;
+        self.expired_fields = 0;
         self.evicted_count = 0;
     }
 
@@ -672,6 +814,8 @@ impl Database {
             self.expires.remove(&to);
             self.lru_map.remove(&to);
             self.lfu_map.remove(&to);
+            self.untrack_volatile(from);
+            self.retrack_volatile(&to, &value);
             self.data.insert(to.clone(), value);
             if let Some(exp) = expire {
                 self.expires.insert(to.clone(), exp);
@@ -709,6 +853,7 @@ impl Database {
         std::mem::swap(&mut self.lfu_map, &mut other.lfu_map);
         // [M4] Also swap used_memory
         std::mem::swap(&mut self.used_memory, &mut other.used_memory);
+        std::mem::swap(&mut self.volatile_keys, &mut other.volatile_keys);
         // Every watched key may now hold different data.
         self.ready.extend(self.watched.keys().cloned());
         other.ready.extend(other.watched.keys().cloned());
@@ -737,6 +882,7 @@ impl Database {
             // [C3] Add new destination's memory
             let new_size = to.len() + value.estimate_memory() + 64;
             self.used_memory += new_size;
+            self.retrack_volatile(&to, &value);
             self.data.insert(to.clone(), value);
             if let Some(exp) = expire {
                 self.expires.insert(to.clone(), exp);
@@ -893,6 +1039,7 @@ impl Database {
         // [H6] Create lru/lfu entries for the key
         self.touch_lru(&key);
         self.touch_lfu(&key);
+        self.retrack_volatile(&key, &value);
         self.data.insert(key, value);
     }
 

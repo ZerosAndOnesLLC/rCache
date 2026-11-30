@@ -4,219 +4,222 @@ use crate::storage::RedisObject;
 use crate::storage::db::glob_match;
 use bytes::Bytes;
 
-pub fn cmd_scan(ctx: &mut CommandContext) -> RespValue {
-    let cursor = match super::parse::usize_(&ctx.args[1]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+/// What is being scanned: the keyspace or a collection of a given type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Keys,
+    Set,
+    Hash,
+    Zset,
+}
+
+/// Options shared by SCAN, SSCAN, HSCAN and ZSCAN.
+struct ScanOpts {
+    pattern: Option<String>,
+    count: usize,
+    type_filter: Option<String>,
+    /// NOVALUES (HSCAN) / NOSCORES (ZSCAN).
+    only_keys: bool,
+}
+
+/// Type names SCAN's TYPE filter knows.
+const TYPE_NAMES: &[&str] = &[
+    "string", "list", "set", "zset", "hash", "stream", "pathhash", "json",
+];
+
+/// Valkey's parseScanCursorOrReply.
+fn parse_cursor(arg: &Bytes) -> Result<usize, RespValue> {
+    super::parse::u64_(arg)
+        .filter(|_| !arg.starts_with(b"+"))
+        .map(|c| c as usize)
+        .ok_or_else(|| RespValue::error("ERR invalid cursor"))
+}
+
+/// Valkey's parseScanOptionsOrReply.
+fn parse_opts(args: &[Bytes], start: usize, target: Target) -> Result<ScanOpts, RespValue> {
+    let mut opts = ScanOpts {
+        pattern: None,
+        count: 10,
+        type_filter: None,
+        only_keys: false,
     };
-
-    let mut pattern: Option<String> = None;
-    let mut count = 10usize;
-    let mut type_filter: Option<String> = None;
-
-    let mut i = 2;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "MATCH" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    pattern = Some(String::from_utf8_lossy(&ctx.args[i]).to_string());
-                }
+    let mut i = start;
+    while i < args.len() {
+        let opt = args[i].as_ref();
+        let has_value = i + 1 < args.len();
+        if opt.eq_ignore_ascii_case(b"COUNT") && has_value {
+            let n = super::parse::int(&args[i + 1])
+                .ok_or_else(|| RespValue::error("ERR value is not an integer or out of range"))?;
+            if n < 1 {
+                return Err(RespValue::error("ERR syntax error"));
             }
-            "COUNT" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    count = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(10);
-                }
+            opts.count = n as usize;
+            i += 2;
+        } else if opt.eq_ignore_ascii_case(b"MATCH") && has_value {
+            let pat = String::from_utf8_lossy(&args[i + 1]).to_string();
+            opts.pattern = (pat != "*").then_some(pat);
+            i += 2;
+        } else if opt.eq_ignore_ascii_case(b"TYPE") && target == Target::Keys && has_value {
+            let name = String::from_utf8_lossy(&args[i + 1]).to_string();
+            if !TYPE_NAMES.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                return Err(RespValue::error(format!("ERR unknown type name '{name}'")));
             }
-            "TYPE" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    type_filter = Some(String::from_utf8_lossy(&ctx.args[i]).to_string());
-                }
+            opts.type_filter = Some(name.to_ascii_lowercase());
+            i += 2;
+        } else if opt.eq_ignore_ascii_case(b"NOVALUES") {
+            if target != Target::Hash {
+                return Err(RespValue::error(
+                    "ERR NOVALUES option can only be used in HSCAN",
+                ));
             }
-            _ => {}
+            opts.only_keys = true;
+            i += 1;
+        } else if opt.eq_ignore_ascii_case(b"NOSCORES") {
+            if target != Target::Zset {
+                return Err(RespValue::error(
+                    "ERR NOSCORES option can only be used in ZSCAN",
+                ));
+            }
+            opts.only_keys = true;
+            i += 1;
+        } else {
+            return Err(RespValue::error("ERR syntax error"));
         }
-        i += 1;
     }
+    Ok(opts)
+}
 
-    let (new_cursor, keys) =
-        ctx.db()
-            .scan(cursor, pattern.as_deref(), count, type_filter.as_deref());
-
+fn empty_scan() -> RespValue {
     RespValue::array(vec![
-        RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
-        RespValue::array(keys.into_iter().map(RespValue::bulk_string).collect()),
+        RespValue::bulk_string(Bytes::from_static(b"0")),
+        RespValue::array(vec![]),
     ])
 }
 
-pub fn cmd_sscan(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let cursor = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+fn scan_reply(cursor: u64, items: Vec<RespValue>) -> RespValue {
+    RespValue::array(vec![
+        RespValue::bulk_string(Bytes::from(cursor.to_string())),
+        RespValue::array(items),
+    ])
+}
+
+pub fn cmd_scan(ctx: &mut CommandContext) -> RespValue {
+    let cursor = match parse_cursor(&ctx.args[1]) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
+    let opts = match parse_opts(&ctx.args, 2, Target::Keys) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let (new_cursor, keys) = ctx.db().scan(
+        cursor,
+        opts.pattern.as_deref(),
+        opts.count,
+        opts.type_filter.as_deref(),
+    );
+    scan_reply(
+        new_cursor as u64,
+        keys.into_iter().map(RespValue::bulk_string).collect(),
+    )
+}
 
-    let mut pattern: Option<String> = None;
-    let mut count = 10usize;
-
-    let mut i = 3;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "MATCH" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    pattern = Some(String::from_utf8_lossy(&ctx.args[i]).to_string());
-                }
-            }
-            "COUNT" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    count = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(10);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+/// The collection-scan prologue: cursor, key lookup (a missing key is an
+/// empty scan, whatever the options), type check, then the options.
+fn collection_scan(
+    ctx: &mut CommandContext,
+    target: Target,
+    scan: impl FnOnce(&RedisObject, usize, &ScanOpts) -> Option<RespValue>,
+) -> RespValue {
+    let cursor = match parse_cursor(&ctx.args[2]) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let args = &ctx.args;
+    let Some(obj) = ctx.store.db_mut(ctx.db_index).get(&args[1]) else {
+        return empty_scan();
+    };
+    let type_ok = matches!(
+        (target, obj),
+        (Target::Set, RedisObject::Set(_))
+            | (Target::Hash, RedisObject::Hash(_))
+            | (Target::Zset, RedisObject::SortedSet(_))
+    );
+    if !type_ok {
+        return RespValue::wrong_type();
     }
+    let opts = match parse_opts(args, 3, target) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    scan(obj, cursor, &opts).unwrap_or_else(RespValue::wrong_type)
+}
 
-    let db = ctx.db();
-    match db.get(&key) {
-        Some(RedisObject::Set(set)) => {
-            let (new_cursor, items) = scan_collection(
-                set.iter().map(|m| (m, ())),
-                cursor,
-                count,
-                pattern.as_deref(),
-            );
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
-                RespValue::array(
-                    items
-                        .into_iter()
-                        .map(|(b, _)| RespValue::bulk_string(b.clone()))
-                        .collect(),
-                ),
-            ])
-        }
-        Some(_) => RespValue::wrong_type(),
-        None => RespValue::array(vec![
-            RespValue::bulk_string(Bytes::from("0")),
-            RespValue::array(vec![]),
-        ]),
-    }
+pub fn cmd_sscan(ctx: &mut CommandContext) -> RespValue {
+    collection_scan(ctx, Target::Set, |obj, cursor, opts| {
+        let RedisObject::Set(set) = obj else {
+            return None;
+        };
+        let (next, items) = scan_collection(
+            set.iter().map(|m| (m, ())),
+            cursor,
+            opts.count,
+            opts.pattern.as_deref(),
+        );
+        Some(scan_reply(
+            next,
+            items
+                .into_iter()
+                .map(|(b, _)| RespValue::bulk_string(b.clone()))
+                .collect(),
+        ))
+    })
 }
 
 pub fn cmd_hscan(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let cursor = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-
-    let mut pattern: Option<String> = None;
-    let mut count = 10usize;
-
-    let mut i = 3;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "MATCH" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    pattern = Some(String::from_utf8_lossy(&ctx.args[i]).to_string());
-                }
-            }
-            "COUNT" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    count = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(10);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let db = ctx.db();
-    match db.get(&key) {
-        Some(RedisObject::Hash(hash)) => {
-            let (new_cursor, matched) =
-                scan_collection(hash.iter(), cursor, count, pattern.as_deref());
-            let mut items = Vec::new();
-            for (k, v) in matched {
-                items.push(RespValue::bulk_string(k.clone()));
+    collection_scan(ctx, Target::Hash, |obj, cursor, opts| {
+        let RedisObject::Hash(hash) = obj else {
+            return None;
+        };
+        let (next, matched) = scan_collection(
+            hash.live_iter(),
+            cursor,
+            opts.count,
+            opts.pattern.as_deref(),
+        );
+        let mut items = Vec::with_capacity(matched.len() * 2);
+        for (k, v) in matched {
+            items.push(RespValue::bulk_string(k.clone()));
+            if !opts.only_keys {
                 items.push(RespValue::bulk_string(v.clone()));
             }
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
-                RespValue::array(items),
-            ])
         }
-        Some(_) => RespValue::wrong_type(),
-        None => RespValue::array(vec![
-            RespValue::bulk_string(Bytes::from("0")),
-            RespValue::array(vec![]),
-        ]),
-    }
+        Some(scan_reply(next, items))
+    })
 }
 
 pub fn cmd_zscan(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let cursor = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-
-    let mut pattern: Option<String> = None;
-    let mut count = 10usize;
-
-    let mut i = 3;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "MATCH" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    pattern = Some(String::from_utf8_lossy(&ctx.args[i]).to_string());
-                }
-            }
-            "COUNT" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    count = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(10);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let db = ctx.db();
-    match db.get(&key) {
-        Some(RedisObject::SortedSet(zset)) => {
-            let (new_cursor, matched) =
-                scan_collection(zset.members.iter(), cursor, count, pattern.as_deref());
-            let mut items = Vec::new();
-            for (m, s) in matched {
-                items.push(RespValue::bulk_string(m.clone()));
+    collection_scan(ctx, Target::Zset, |obj, cursor, opts| {
+        let RedisObject::SortedSet(zset) = obj else {
+            return None;
+        };
+        let (next, matched) = scan_collection(
+            zset.members.iter(),
+            cursor,
+            opts.count,
+            opts.pattern.as_deref(),
+        );
+        let mut items = Vec::with_capacity(matched.len() * 2);
+        for (m, s) in matched {
+            items.push(RespValue::bulk_string(m.clone()));
+            if !opts.only_keys {
                 items.push(RespValue::bulk_string(Bytes::from(
                     super::parse::format_double(*s),
                 )));
             }
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
-                RespValue::array(items),
-            ])
         }
-        Some(_) => RespValue::wrong_type(),
-        None => RespValue::array(vec![
-            RespValue::bulk_string(Bytes::from("0")),
-            RespValue::array(vec![]),
-        ]),
-    }
+        Some(scan_reply(next, items))
+    })
 }
 
 /// Position of a member in the cursor space: a fixed hash, so the cursor

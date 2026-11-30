@@ -67,55 +67,6 @@ pub fn cmd_latency(ctx: &mut CommandContext) -> RespValue {
 }
 
 // ============================================================
-// Per-field hash expiration — stubs (Phase 11.5)
-// ============================================================
-
-/// HEXPIRE — stub, returns error not supported.
-pub fn cmd_hexpire(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR not supported")
-}
-
-/// HPEXPIRE — stub, returns error not supported.
-pub fn cmd_hpexpire(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR not supported")
-}
-
-/// HEXPIREAT — stub, returns error not supported.
-pub fn cmd_hexpireat(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR not supported")
-}
-
-/// HPEXPIREAT — stub, returns error not supported.
-pub fn cmd_hpexpireat(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR not supported")
-}
-
-/// HPERSIST — returns -1 (no expiry).
-pub fn cmd_hpersist(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(-1)
-}
-
-/// HTTL — returns -1 (no expiry).
-pub fn cmd_httl(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(-1)
-}
-
-/// HPTTL — returns -1 (no expiry).
-pub fn cmd_hpttl(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(-1)
-}
-
-/// HEXPIRETIME — returns -1 (no expiry).
-pub fn cmd_hexpiretime(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(-1)
-}
-
-/// HPEXPIRETIME — returns -1 (no expiry).
-pub fn cmd_hpexpiretime(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(-1)
-}
-
-// ============================================================
 // CLIENT subcommand extensions (Phase 11.2)
 // These are handled inline in server_cmds.rs cmd_client
 // ============================================================

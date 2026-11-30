@@ -58,7 +58,7 @@ impl RedisObject {
             }
             RedisObject::Hash(h) => {
                 let items: usize = h.iter().map(|(k, v)| k.len() + v.len() + 48).sum();
-                items + 64
+                items + 64 + h.ttl_memory()
             }
             RedisObject::SortedSet(z) => {
                 let items: usize = z.members.keys().map(|k| k.len() + 56).sum();

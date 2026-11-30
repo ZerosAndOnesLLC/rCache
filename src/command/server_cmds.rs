@@ -44,18 +44,20 @@ pub fn cmd_flushall(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_swapdb(ctx: &mut CommandContext) -> RespValue {
-    let a = match super::parse::usize_(&ctx.args[1]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+    let index = |arg: &bytes::Bytes| {
+        super::parse::int(arg).filter(|v| (i32::MIN as i64..=i32::MAX as i64).contains(v))
     };
-    let b = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+    let Some(a) = index(&ctx.args[1]) else {
+        return RespValue::error("ERR invalid first DB index");
     };
-    if a >= ctx.store.db_count() || b >= ctx.store.db_count() {
-        return RespValue::error("ERR invalid DB index");
+    let Some(b) = index(&ctx.args[2]) else {
+        return RespValue::error("ERR invalid second DB index");
+    };
+    let n = ctx.store.db_count() as i64;
+    if !(0..n).contains(&a) || !(0..n).contains(&b) {
+        return RespValue::error("ERR DB index is out of range");
     }
-    ctx.store.swap_db(a, b);
+    ctx.store.swap_db(a as usize, b as usize);
     RespValue::ok()
 }
 
@@ -362,7 +364,8 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
                     if let crate::storage::types::RedisObject::String(b) = obj {
                         size = crate::compression::original_size(b) + 32;
                     }
-                    RespValue::integer(size as i64)
+                    // Valkey embeds the key in the value object.
+                    RespValue::integer((size + key.len()) as i64)
                 }
                 None => RespValue::Null,
             }
