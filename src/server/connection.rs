@@ -1499,8 +1499,12 @@ impl Connection {
         // Execute all queued commands atomically under the same lock
         let queued = std::mem::take(&mut self.tx_queue);
         let mut results = Vec::with_capacity(queued.len());
+        // Successful write commands, for AOF logging and cache invalidation.
+        let mut writes: Vec<Vec<Bytes>> = Vec::new();
 
         for args in queued {
+            let name = String::from_utf8_lossy(&args[0]).to_uppercase();
+            let logged = crate::persistence::aof::is_write_command(&name).then(|| args.clone());
             let mut ctx = CommandContext {
                 store: &mut store,
                 db_index: self.db_index,
@@ -1509,11 +1513,60 @@ impl Connection {
             };
             let result = self.state.registry.execute(&mut ctx);
             self.db_index = ctx.db_index;
+            if let Some(args) = logged
+                && !matches!(result, RespValue::Error(_))
+            {
+                writes.push(args);
+            }
             results.push(result);
         }
 
         drop(store);
+
+        if !writes.is_empty() {
+            self.log_transaction(&writes).await;
+        }
         RespValue::array(results)
+    }
+
+    /// Append a transaction's writes to the AOF as MULTI ... EXEC and send
+    /// client-side-caching invalidations for the keys they touched.
+    async fn log_transaction(&mut self, writes: &[Vec<Bytes>]) {
+        {
+            let mut aof = self.state.aof_writer.lock().await;
+            if let Some(writer) = aof.as_mut() {
+                let multi = [Bytes::from_static(b"MULTI")];
+                let exec = [Bytes::from_static(b"EXEC")];
+                let res = std::iter::once(&multi[..])
+                    .chain(writes.iter().map(Vec::as_slice))
+                    .chain(std::iter::once(&exec[..]))
+                    .try_for_each(|cmd| writer.append(cmd));
+                match res {
+                    Ok(()) => self.last_aof_offset = writer.write_offset(),
+                    Err(e) => tracing::error!("AOF write error: {}", e),
+                }
+            }
+        }
+
+        let mut keys: Vec<&Bytes> = writes.iter().filter_map(|w| w.get(1)).collect();
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let targets = {
+                let tracking = self.state.tracking.lock().await;
+                tracking.invalidation_targets(key, self.client_id)
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let invalidation = RespValue::Push(vec![
+                RespValue::bulk_string(Bytes::from("invalidate")),
+                RespValue::array(vec![RespValue::bulk_string(key.clone())]),
+            ]);
+            for sender in &targets {
+                let _ = sender.send(invalidation.clone());
+            }
+        }
     }
 
     fn handle_discard(&mut self) -> RespValue {

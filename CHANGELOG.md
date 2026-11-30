@@ -18,6 +18,9 @@
   `numreplicas > 0` the call waits out its timeout, as Redis does.
 
 ### Bug Fixes
+- Commands executed by `EXEC` are now written to the AOF (wrapped in
+  `MULTI`/`EXEC`) and invalidate client-side caches. Previously transactional
+  writes were never logged, so they were lost on restart from AOF.
 - `appendfsync everysec` now fsyncs pending AOF data from a 1-second background
   task. Previously fsync happened only on the next write after a second had
   passed, so the final writes before a quiet period could stay unsynced.
