@@ -18,9 +18,12 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Redis 7.2+ / Valkey 8 wire compatibility** — RESP2 and RESP3 (`HELLO 3`), with Redis 7 reply
   shapes in RESP3 (maps, sets, doubles)
 - **Core data types** — strings, lists, sets, hashes, sorted sets, streams (with consumer groups),
-  bitmaps, HyperLogLog, geospatial indexes, and Valkey 9.2 path hashes (`PH*`: binary paths with
-  field/value payloads, ancestor lookups with `PHPREFIXES`, subtree deletion and ordered path
-  scans; RDB and `DUMP` payloads are byte-compatible with Valkey)
+  bitmaps, HyperLogLog, geospatial indexes, with the Valkey 9 additions: per-field hash expiration
+  (`HSETEX`, `HGETEX`, `HGETDEL`, `HEXPIRE` family), `MSETEX`, `INCREX`, `DELEX`/`DELIFEQ`,
+  `SET ... IFEQ/IFNE`, `XDELEX`/`XACKDEL`, `GEOSEARCH ... BYPOLYGON`,
+  and Valkey 9.2 path hashes (`PH*`: binary paths with field/value payloads, ancestor lookups with
+  `PHPREFIXES`, subtree deletion and ordered path scans; RDB and `DUMP` payloads are byte-compatible
+  with Valkey)
 - **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
   `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
 - **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
@@ -132,7 +135,6 @@ Planned, not implemented yet. Some of these commands or flags are accepted today
 
 - Replication (`REPLICAOF`, `PSYNC`, `WAIT`) and cluster mode
 - Keyspace notifications (`notify-keyspace-events`)
-- Per-field hash expiration (`HEXPIRE` family)
 - Transparent value compression (`--compression-enabled` is parsed but not applied)
 - Namespace isolation (`NAMESPACE` commands exist but do not isolate keys)
 - Time series (`TS.*`) and vector similarity search (`VEC.*`)

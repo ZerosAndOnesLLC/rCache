@@ -25,6 +25,7 @@ pub mod flag {
     pub const DIRTY_CAS: u32 = 1 << 5; // d
     pub const NO_EVICT: u32 = 1 << 6; // e
     pub const NO_TOUCH: u32 = 1 << 7; // T
+    pub const IMPORT_SOURCE: u32 = 1 << 8; // I
 }
 
 pub struct ClientHandle {
@@ -167,6 +168,7 @@ impl ClientHandle {
             (flag::DIRTY_CAS, 'd'),
             (flag::NO_EVICT, 'e'),
             (flag::NO_TOUCH, 'T'),
+            (flag::IMPORT_SOURCE, 'I'),
         ] {
             if f & bit as u64 != 0 {
                 flags.push(ch);

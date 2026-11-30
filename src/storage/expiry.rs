@@ -7,6 +7,11 @@ const MAX_CYCLE_DURATION: Duration = Duration::from_millis(25);
 /// budget and starve subsequent DBs.
 const MAX_PER_DB_DURATION: Duration = Duration::from_millis(10);
 
+/// Volatile hashes visited, and hash fields deleted at most, per database
+/// per cycle.
+const FIELD_KEYS_PER_CYCLE: usize = 64;
+const FIELDS_PER_CYCLE: usize = 1024;
+
 /// Manages active key expiration across all databases.
 pub struct ExpirationManager {
     sample_size: usize,
@@ -25,6 +30,8 @@ impl ExpirationManager {
         let start = Instant::now();
         for db_index in 0..store.db_count() {
             let db = store.db_mut(db_index);
+            // Hash fields first: a bounded batch per database per cycle.
+            db.expire_fields_cycle(FIELD_KEYS_PER_CYCLE, FIELDS_PER_CYCLE);
             if db.expires_len() == 0 {
                 continue;
             }

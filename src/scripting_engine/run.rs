@@ -335,11 +335,9 @@ fn call_command_unrecorded(
 
     if state.collect_effects {
         // Keys removed by lazy expiry during the script are logged in order.
-        for (db, keys) in store.take_removed() {
-            for key in keys {
-                state
-                    .effects
-                    .push((db, vec![Bytes::from_static(b"DEL"), key]));
+        for (db, cmds) in store.take_removed() {
+            for cmd in cmds {
+                state.effects.push((db, cmd));
             }
         }
     }

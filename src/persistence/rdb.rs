@@ -66,16 +66,21 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
             crc: 0,
         };
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 12);
-        // Path hashes exist from Valkey 9.2's RDB 81 on, which Valkey only
-        // accepts under its own magic; other snapshots stay Redis 7.2 files.
+        // Path hashes (Valkey 9.2, RDB 81) and hashes with field TTLs
+        // (Valkey 9.0, RDB 80) are types Valkey only accepts under its own
+        // magic; other snapshots stay Redis 7.2 files.
         let has_path_hash = (0..store.db_count()).any(|i| {
             store
                 .db(i)
                 .iter()
                 .any(|(_, v)| matches!(v, crate::storage::RedisObject::PathHash(_)))
         });
+        let has_field_ttls =
+            (0..store.db_count()).any(|i| store.db(i).keys_with_volatile_items() > 0);
         if has_path_hash {
             buf.extend_from_slice(format!("VALKEY{:03}", RDB_VERSION_PATH_HASH).as_bytes());
+        } else if has_field_ttls {
+            buf.extend_from_slice(format!("VALKEY{:03}", rdb_value::RDB_VERSION_HASH_2).as_bytes());
         } else {
             buf.extend_from_slice(format!("REDIS{:04}", RDB_VERSION).as_bytes());
         }

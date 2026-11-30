@@ -549,8 +549,10 @@ pub fn cmd_phscan(ctx: &mut CommandContext) -> RespValue {
         }
         0
     } else {
+        // Compact payloads are handled above, so this one is never compact.
         let (next, page) = super::scan::scan_collection(
             payload.iter(),
+            false,
             cursor as usize,
             count,
             pattern.as_deref(),

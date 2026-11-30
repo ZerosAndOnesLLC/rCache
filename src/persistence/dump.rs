@@ -46,10 +46,12 @@ impl PayloadError {
 pub fn serialize(value: &RedisObject) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(value.estimate_memory() / 2 + 16);
     rdb_value::Encoder::new().write_typed_object(&mut buf, value)?;
-    // A path hash needs Valkey 9.2's RDB version; everything else keeps the
-    // Redis 7.2 version so Redis can restore it.
+    // Plain values stay loadable by Redis 7.2 / Valkey 8 (RDB 11); a hash
+    // with field TTLs or a path hash needs the Valkey version that
+    // introduced its type.
     let version = match value {
         RedisObject::PathHash(_) => rdb_value::RDB_VERSION_PATH_HASH,
+        _ if buf.first() == Some(&rdb_value::RDB_TYPE_HASH_2) => rdb_value::RDB_VERSION_HASH_2,
         _ => RDB_VERSION,
     };
     buf.extend_from_slice(&version.to_le_bytes());
@@ -72,8 +74,7 @@ pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
     let stored = u64::from_le_bytes(stored);
     let body = &payload[..ver_start];
 
-    let known = version <= RDB_VERSION || rdb_value::VALKEY_RDB_VERSIONS.contains(&version);
-    if known && crc64(&payload[..crc_start]) == stored {
+    if version_accepted(version) && crc64(&payload[..crc_start]) == stored {
         return decode_redis(body);
     }
     if rdb_legacy::legacy_crc64(&payload[..crc_start]) == stored
@@ -82,6 +83,22 @@ pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
         return Ok(value);
     }
     Err(PayloadError::VersionOrChecksum)
+}
+
+/// Newest RDB version (Valkey 9.2) whose DUMP payloads RESTORE accepts.
+const VALKEY_RDB_VERSION: u16 = 81;
+
+/// Valkey's `rdbIsVersionAccepted` for DUMP payloads: with
+/// `rdb-version-check strict` (the default) neither future versions nor the
+/// range reserved for foreign (non-OSS Redis) formats are accepted.
+fn version_accepted(version: u16) -> bool {
+    if version < 1 {
+        return false;
+    }
+    let relaxed = crate::runtime_config::get()
+        .value("rdb-version-check")
+        .is_some_and(|v| v == "relaxed");
+    relaxed || (version <= VALKEY_RDB_VERSION.max(RDB_VERSION) && !(12..=79).contains(&version))
 }
 
 fn decode_redis(body: &[u8]) -> Result<RedisObject, PayloadError> {

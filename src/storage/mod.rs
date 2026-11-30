@@ -2,6 +2,7 @@ pub mod clock;
 pub mod db;
 pub mod encoding;
 mod expiry;
+pub mod hash_ttl;
 pub mod path_hash;
 pub mod pause;
 mod store;

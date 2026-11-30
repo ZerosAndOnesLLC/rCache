@@ -208,6 +208,10 @@ static PARAMS: &[Param] = &[
     ),
     pa("set-proc-title", &[], Kind::Bool),
     pa("io-threads", &[], Kind::Int(1, 128)),
+    // Data-type behaviour (Valkey).
+    pa("rdb-version-check", &[], Kind::Enum(&["strict", "relaxed"])),
+    pa("hll-sparse-max-bytes", &[], Kind::Memory),
+    pa("import-mode", &[], Kind::Bool),
     pa(
         "key-load-delay",
         &[],
@@ -224,6 +228,9 @@ pub struct RuntimeConfig {
     slowlog_max_len: AtomicUsize,
     min_replicas_to_write: AtomicI64,
     min_replicas_max_lag: AtomicI64,
+    /// zset-max-listpack-entries / -value, read when a sorted set grows.
+    zset_max_listpack_entries: AtomicI64,
+    zset_max_listpack_value: AtomicI64,
     values: RwLock<BTreeMap<&'static str, String>>,
 }
 
@@ -388,6 +395,9 @@ impl RuntimeConfig {
             ("min-replicas-max-lag", "10"),
             ("set-proc-title", "yes"),
             ("io-threads", "1"),
+            ("rdb-version-check", "strict"),
+            ("hll-sparse-max-bytes", "3000"),
+            ("import-mode", "no"),
             ("key-load-delay", "0"),
         ] {
             v.insert(k, d.to_string());
@@ -401,6 +411,8 @@ impl RuntimeConfig {
             slowlog_max_len: AtomicUsize::new(cfg.slowlog_max_len),
             min_replicas_to_write: AtomicI64::new(0),
             min_replicas_max_lag: AtomicI64::new(10),
+            zset_max_listpack_entries: AtomicI64::new(128),
+            zset_max_listpack_value: AtomicI64::new(64),
             values: RwLock::new(v),
         }
     }
@@ -419,6 +431,13 @@ impl RuntimeConfig {
     }
     pub fn slowlog_log_slower_than(&self) -> i64 {
         self.slowlog_log_slower_than.load(Ordering::Relaxed)
+    }
+    /// (zset-max-listpack-entries, zset-max-listpack-value).
+    pub fn zset_listpack_limits(&self) -> (i64, i64) {
+        (
+            self.zset_max_listpack_entries.load(Ordering::Relaxed),
+            self.zset_max_listpack_value.load(Ordering::Relaxed),
+        )
     }
     pub fn slowlog_max_len(&self) -> usize {
         self.slowlog_max_len.load(Ordering::Relaxed)
@@ -636,6 +655,12 @@ impl RuntimeConfig {
                 "min-replicas-max-lag" => self
                     .min_replicas_max_lag
                     .store(v.parse().unwrap_or(10), Ordering::Relaxed),
+                "zset-max-listpack-entries" => self
+                    .zset_max_listpack_entries
+                    .store(v.parse().unwrap_or(128), Ordering::Relaxed),
+                "zset-max-listpack-value" => self
+                    .zset_max_listpack_value
+                    .store(v.parse().unwrap_or(64), Ordering::Relaxed),
                 "notify-keyspace-events" => {
                     crate::notification::set_flags(notify_flags.unwrap_or(0))
                 }
@@ -643,6 +668,7 @@ impl RuntimeConfig {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))
                 }
                 "acllog-max-len" => crate::command::acl::set_log_max_len(v.parse().unwrap_or(128)),
+                "import-mode" => crate::storage::pause::set_import_mode(v == "yes"),
                 "acl-pubsub-default" => {
                     crate::command::acl::set_pubsub_default_all(v == "allchannels")
                 }
