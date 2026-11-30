@@ -338,7 +338,7 @@ impl CommandRegistry {
         self.register("REPLICAOF", super::replication::cmd_replicaof, 3);
         self.register("SLAVEOF", super::replication::cmd_replicaof, 3); // alias
         self.register("REPLCONF", super::replication::cmd_replconf, -1);
-        self.register("PSYNC", super::replication::cmd_psync, 3);
+        self.register("PSYNC", super::replication::cmd_psync, -3);
         self.register("WAIT", super::replication::cmd_wait, 3);
 
         // === Stream commands ===
@@ -406,11 +406,11 @@ impl CommandRegistry {
         self.register("LOLWUT", super::server_cmds::cmd_lolwut, -1);
         self.register("HELLO", super::server_cmds::cmd_hello, -1);
         self.register("RESET", super::server_cmds::cmd_reset, 1);
-        self.register("DEBUG", super::server_cmds::cmd_debug, -1);
+        self.register("DEBUG", super::server_cmds::cmd_debug, -2);
 
         // === Persistence commands ===
         self.register("SAVE", super::persistence_cmds::cmd_save, 1);
-        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, 1);
+        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, -1);
         self.register("LASTSAVE", super::persistence_cmds::cmd_lastsave, 1);
         self.register("BGREWRITEAOF", super::persistence_cmds::cmd_bgrewriteaof, 1);
 
@@ -434,7 +434,7 @@ impl CommandRegistry {
         self.register("PUNSUBSCRIBE", super::stubs::cmd_punsubscribe_stub, -1);
         self.register("PUBLISH", super::stubs::cmd_publish, 3);
         self.register("PUBSUB", super::stubs::cmd_pubsub_stub, -2);
-        self.register("QUIT", super::stubs::cmd_quit_stub, 1);
+        self.register("QUIT", super::stubs::cmd_quit_stub, -1);
 
         // === Deprecated aliases (Group 2) ===
         self.register("HMSET", super::hash::cmd_hmset, -4);
@@ -562,5 +562,29 @@ impl CommandRegistry {
             super::ratelimit::cmd_ratelimit_acquire,
             4,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Registered arities must match Valkey's command table: a stricter
+    /// arity rejects valid calls, a looser one lets malformed calls through.
+    #[test]
+    fn arities_match_the_command_table() {
+        let registry = CommandRegistry::new();
+        let mut mismatches = Vec::new();
+        for (name, &arity) in registry.arities() {
+            let Some(def) = crate::command::command_info::table().get(name) else {
+                continue; // rCache-only command
+            };
+            let expected = def.get("arity").and_then(|a| a.as_i64()).unwrap_or(0) as i32;
+            if expected != arity {
+                mismatches.push(format!("{name}: registered {arity}, table {expected}"));
+            }
+        }
+        mismatches.sort();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }
