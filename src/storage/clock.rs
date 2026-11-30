@@ -5,6 +5,7 @@
 //! round trip is exact: `EXPIREAT k t` followed by `EXPIRETIME k` returns `t`.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ANCHOR: LazyLock<(Instant, i64)> = LazyLock::new(|| {
@@ -51,6 +52,26 @@ pub fn unix_ms_to_instant(ms: i64) -> Instant {
 /// Redis rounds remaining seconds to the nearest second.
 pub fn ms_to_rounded_secs(ms: i64) -> i64 {
     (ms + 500) / 1000
+}
+
+/// Cached Unix-ms clock for LRU access times (like Redis' `server.lruclock`):
+/// refreshed by the periodic expiry cycle, so touching a key on every read
+/// costs an atomic load instead of a clock call.
+static LRU_CLOCK_MS: AtomicI64 = AtomicI64::new(0);
+
+/// The cached LRU clock (initialised on first use).
+pub fn lru_clock_ms() -> i64 {
+    match LRU_CLOCK_MS.load(Ordering::Relaxed) {
+        0 => refresh_lru_clock(),
+        ms => ms,
+    }
+}
+
+/// Refresh the cached LRU clock; returns the new value.
+pub fn refresh_lru_clock() -> i64 {
+    let now = now_unix_ms();
+    LRU_CLOCK_MS.store(now, Ordering::Relaxed);
+    now
 }
 
 #[cfg(test)]

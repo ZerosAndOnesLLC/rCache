@@ -152,17 +152,7 @@ fn format_entry(id: &StreamId, fields: &[(Bytes, Bytes)]) -> RespValue {
     RespValue::array(vec![id_reply(id), RespValue::array(field_values)])
 }
 
-/// `addReplyHelp`
-fn help_reply(cmd: &str, lines: &[&str]) -> RespValue {
-    let mut out = vec![RespValue::simple_string(format!(
-        "{} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-        cmd.to_ascii_uppercase()
-    ))];
-    out.extend(lines.iter().map(|l| RespValue::simple_string(*l)));
-    out.push(RespValue::simple_string("HELP"));
-    out.push(RespValue::simple_string("    Print this help."));
-    RespValue::array(out)
-}
+use super::parse::help_reply;
 
 /// `addReplySubcommandSyntaxError`
 fn subcommand_syntax_error(args: &[Bytes]) -> RespValue {

@@ -223,20 +223,36 @@ pub fn cmd_keys(ctx: &mut CommandContext) -> RespValue {
     RespValue::array(items)
 }
 
+/// Whether an LFU eviction policy is configured (OBJECT FREQ/IDLETIME).
+fn lfu_policy() -> bool {
+    crate::runtime_config::get()
+        .maxmemory_policy()
+        .ends_with("-lfu")
+}
+
 pub fn cmd_object(ctx: &mut CommandContext) -> RespValue {
     if ctx.args.len() < 2 {
         return RespValue::wrong_arity("object");
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
-        "HELP" => RespValue::array(vec![
-            RespValue::simple_string("OBJECT subcommand [arguments]"),
-            RespValue::simple_string("ENCODING <key> - Return the encoding of a key."),
-            RespValue::simple_string("REFCOUNT <key> - Return the reference count of a key."),
-            RespValue::simple_string("IDLETIME <key> - Return the idle time of a key."),
-            RespValue::simple_string("FREQ <key> - Return the access frequency of a key."),
-            RespValue::simple_string("HELP - Return this help message."),
-        ]),
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "OBJECT",
+            &[
+                "ENCODING <key>",
+                "    Return the kind of internal representation used in order to store the value",
+                "    associated with a <key>.",
+                "FREQ <key>",
+                "    Return the access frequency index of the <key>. The returned integer is",
+                "    proportional to the logarithm of the recent access frequency of the key.",
+                "IDLETIME <key>",
+                "    Return the idle time of the <key>, that is the approximated number of",
+                "    seconds elapsed since the last access to the key.",
+                "REFCOUNT <key>",
+                "    Return the number of references of the value associated with the specified",
+                "    <key>.",
+            ],
+        ),
         "ENCODING" => {
             if ctx.args.len() < 3 {
                 return RespValue::wrong_arity("object|encoding");
@@ -244,7 +260,7 @@ pub fn cmd_object(ctx: &mut CommandContext) -> RespValue {
             let key = ctx.args[2].clone();
             let db = ctx.db();
             let raw = db.is_raw_string(&key);
-            match db.get(&key) {
+            match db.get_no_touch(&key) {
                 Some(obj) => RespValue::bulk_string(Bytes::from(obj.encoding_name(raw))),
                 None => RespValue::Null,
             }
@@ -265,11 +281,18 @@ pub fn cmd_object(ctx: &mut CommandContext) -> RespValue {
                 return RespValue::wrong_arity("object|idletime");
             }
             let key = ctx.args[2].clone();
-            if ctx.db().exists(&key) {
-                RespValue::integer(0)
-            } else {
-                RespValue::Null
+            let db = ctx.db();
+            if !db.exists(&key) {
+                return RespValue::Null;
             }
+            if lfu_policy() {
+                return RespValue::error(
+                    "ERR An LFU maxmemory policy is selected, idle time not tracked. Please \
+                     note that when switching between policies at runtime LRU and LFU data will \
+                     take some time to adjust.",
+                );
+            }
+            RespValue::integer((db.idle_ms(&key).unwrap_or(0) / 1000) as i64)
         }
         "FREQ" => {
             if ctx.args.len() < 3 {
@@ -279,6 +302,13 @@ pub fn cmd_object(ctx: &mut CommandContext) -> RespValue {
             let db = ctx.db();
             if !db.exists(&key) {
                 return RespValue::Null;
+            }
+            if !lfu_policy() {
+                return RespValue::error(
+                    "ERR An LFU maxmemory policy is not selected, access frequency not tracked. \
+                     Please note that when switching between policies at runtime LRU and LFU \
+                     data will take some time to adjust.",
+                );
             }
             let counter = db.lfu_of(&key).unwrap_or(0);
             RespValue::integer(counter as i64)
@@ -354,7 +384,7 @@ pub fn cmd_touch(ctx: &mut CommandContext) -> RespValue {
     let mut count = 0i64;
     let keys: Vec<Bytes> = ctx.args[1..].to_vec();
     for key in &keys {
-        if ctx.db().exists(key) {
+        if ctx.db().get(key).is_some() {
             count += 1;
         }
     }
@@ -508,6 +538,9 @@ pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
     db.set(key.clone(), value);
     if let Some(when) = expire_at {
         db.set_expire(&key, when);
+    }
+    if let Some(secs) = idletime {
+        db.set_idle_secs(&key, secs as u64);
     }
     if let Some(f) = freq {
         db.set_lfu(&key, f);

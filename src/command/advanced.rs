@@ -14,6 +14,19 @@ pub fn cmd_module(ctx: &mut CommandContext) -> RespValue {
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "MODULE",
+            &[
+                "LIST",
+                "    Return a list of loaded modules.",
+                "LOAD <path> [<arg> ...]",
+                "    Load a module library from <path>, passing to it any optional arguments.",
+                "LOADEX <path> [[CONFIG NAME VALUE] [CONFIG NAME VALUE]] [ARGS ...]",
+                "    Load a module library from <path>, while passing it module configurations and optional arguments.",
+                "UNLOAD <name>",
+                "    Unload a module.",
+            ],
+        ),
         "LIST" => RespValue::array(vec![]),
         "LOAD" | "LOADEX" => RespValue::error("ERR module system not supported"),
         "UNLOAD" => RespValue::error("ERR module system not supported"),
