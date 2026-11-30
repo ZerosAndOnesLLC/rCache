@@ -160,6 +160,12 @@ fn pausable_on_write_pause(cmd: &str, args: &[Bytes]) -> bool {
                 ))
             })
             .is_none_or(|read_only| !read_only),
+        "FCALL" => args
+            .get(1)
+            .and_then(|f| {
+                crate::scripting_engine::functions::function_read_only(&String::from_utf8_lossy(f))
+            })
+            .is_none_or(|read_only| !read_only),
         "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => false,
         _ => crate::persistence::propagate::is_write_command(cmd),
     }

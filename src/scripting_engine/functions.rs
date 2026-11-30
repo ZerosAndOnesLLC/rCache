@@ -409,6 +409,15 @@ pub(crate) fn counts() -> (usize, usize) {
         .unwrap_or((0, 0))
 }
 
+/// Whether function `name` declares `no-writes` (CLIENT PAUSE WRITE lets
+/// those run). `None` if it doesn't exist or a function is running and holds
+/// the engine; callers then treat it as a write.
+pub(crate) fn function_read_only(name: &str) -> Option<bool> {
+    let guard = ENGINE.try_lock().ok()?;
+    let f = guard.as_ref()?.libs.function(name)?;
+    Some(f.flags & super::shebang::FLAG_NO_WRITES != 0)
+}
+
 pub(crate) fn library_codes() -> Vec<Bytes> {
     let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     guard
