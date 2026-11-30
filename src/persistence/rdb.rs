@@ -356,7 +356,7 @@ pub(crate) fn read_value(
                 cursor = c;
                 list.push_back(item);
             }
-            RedisObject::List(list)
+            RedisObject::List(list.into())
         }
         RDB_TYPE_SET => {
             let (count, c) = read_bounded_count(data, cursor, "set")?;
@@ -367,7 +367,7 @@ pub(crate) fn read_value(
                 cursor = c;
                 set.insert(member);
             }
-            RedisObject::Set(set)
+            RedisObject::Set(set.into())
         }
         RDB_TYPE_SORTEDSET => {
             let (count, c) = read_bounded_count(data, cursor, "sortedset")?;
@@ -399,7 +399,7 @@ pub(crate) fn read_value(
                 cursor = c;
                 hash.insert(field, val);
             }
-            RedisObject::Hash(hash)
+            RedisObject::Hash(hash.into())
         }
         RDB_TYPE_STREAM => {
             // Read last_id
@@ -602,7 +602,7 @@ mod tests {
         list.push_back(Bytes::from("c"));
         store
             .db_mut(0)
-            .set_raw(Bytes::from("mylist"), RedisObject::List(list));
+            .set_raw(Bytes::from("mylist"), RedisObject::List(list.into()));
 
         save(&store, &path).unwrap();
 
@@ -624,7 +624,7 @@ mod tests {
         set.insert(Bytes::from("y"));
         store
             .db_mut(0)
-            .set_raw(Bytes::from("myset"), RedisObject::Set(set));
+            .set_raw(Bytes::from("myset"), RedisObject::Set(set.into()));
 
         save(&store, &path).unwrap();
 
@@ -646,7 +646,7 @@ mod tests {
         hash.insert(Bytes::from("field2"), Bytes::from("val2"));
         store
             .db_mut(0)
-            .set_raw(Bytes::from("myhash"), RedisObject::Hash(hash));
+            .set_raw(Bytes::from("myhash"), RedisObject::Hash(hash.into()));
 
         save(&store, &path).unwrap();
 

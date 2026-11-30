@@ -1,12 +1,25 @@
+//! Sorted-set commands, following Redis 7.2's t_zset.c: argument parsing,
+//! error messages, range semantics (rank, score and lex ranges with LIMIT),
+//! and the union/intersection/difference family (which also accepts plain
+//! sets as inputs, scoring their members 1).
+
 use super::registry::CommandContext;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
-use crate::storage::types::SortedSetData;
+use crate::storage::types::{ScoreKey, SortedSetData};
 use bytes::Bytes;
+use std::collections::HashMap;
+use std::ops::Bound;
 
 /// Upper bound on the magnitude of a negative ZRANDMEMBER `count` (the
 /// with-duplicates form), preventing an unbounded allocation.
 const MAX_RAND_COUNT: u64 = 1_000_000;
+
+const ERR_NOT_INT: &str = "ERR value is not an integer or out of range";
+const ERR_NOT_POSITIVE: &str = "ERR value is out of range, must be positive";
+const ERR_SCORE_RANGE: &str = "ERR min or max is not a float";
+const ERR_LEX_RANGE: &str = "ERR min or max not valid string range item";
+const ERR_SYNTAX: &str = "ERR syntax error";
 
 fn get_zset<'a>(
     ctx: &'a mut CommandContext,
@@ -43,6 +56,16 @@ fn ensure_zset<'a>(
     }
 }
 
+/// Type-check `key` without touching it: Ok(true) if it is a non-empty
+/// sorted set, Ok(false) if missing.
+fn peek_zset(ctx: &mut CommandContext, key: &Bytes) -> Result<bool, RespValue> {
+    match ctx.db().get(key) {
+        Some(RedisObject::SortedSet(z)) => Ok(!z.is_empty()),
+        Some(_) => Err(RespValue::wrong_type()),
+        None => Ok(false),
+    }
+}
+
 fn cleanup_empty_zset(ctx: &mut CommandContext, key: &Bytes) {
     let db = ctx.db();
     if let Some(RedisObject::SortedSet(z)) = db.get(key)
@@ -52,167 +75,644 @@ fn cleanup_empty_zset(ctx: &mut CommandContext, key: &Bytes) {
     }
 }
 
-fn collect_zset(ctx: &mut CommandContext, key: &Bytes) -> Result<SortedSetData, RespValue> {
-    match ctx.db().get(key) {
-        Some(RedisObject::SortedSet(z)) => Ok(z.clone()),
-        Some(_) => Err(RespValue::wrong_type()),
-        None => Ok(SortedSetData::new()),
-    }
+fn score_reply(score: f64) -> RespValue {
+    RespValue::bulk_string(Bytes::from(super::parse::format_double(score)))
 }
 
-fn parse_score_bound(s: &str) -> Option<(f64, bool)> {
-    if s == "-inf" {
-        Some((f64::NEG_INFINITY, true))
-    } else if s == "+inf" || s == "inf" {
-        Some((f64::INFINITY, true))
-    } else if let Some(rest) = s.strip_prefix('(') {
-        rest.parse::<f64>().ok().map(|v| (v, false))
-    } else {
-        s.parse::<f64>().ok().map(|v| (v, true))
-    }
+/// Parse a double like Redis' `string2d`: the whole argument must be a
+/// number (no surrounding spaces, not empty) and NaN is rejected.
+fn parse_double(b: &[u8]) -> Option<f64> {
+    let v: f64 = std::str::from_utf8(b).ok()?.parse().ok()?;
+    (!v.is_nan()).then_some(v)
 }
 
-pub fn cmd_zadd(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
+/// Parse a range bound like Redis' raw `strtod` use in zslParseRange:
+/// leading spaces are skipped and an empty string reads as 0.
+fn parse_range_double(b: &[u8]) -> Option<f64> {
+    if b.is_empty() {
+        return Some(0.0);
+    }
+    parse_double(std::str::from_utf8(b).ok()?.trim_start().as_bytes())
+}
 
-    let mut nx = false;
-    let mut xx = false;
-    let mut gt = false;
-    let mut lt = false;
-    let mut ch = false;
+fn parse_long(b: &Bytes) -> Result<i64, RespValue> {
+    super::parse::int(b).ok_or_else(|| RespValue::error(ERR_NOT_INT))
+}
 
-    let mut i = 2;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "NX" => {
-                nx = true;
-                i += 1;
+// ---------------------------------------------------------------------------
+// Ranges
+// ---------------------------------------------------------------------------
+
+struct ScoreRange {
+    min: f64,
+    max: f64,
+    minex: bool,
+    maxex: bool,
+}
+
+impl ScoreRange {
+    fn parse(min: &[u8], max: &[u8]) -> Result<Self, RespValue> {
+        let item = |b: &[u8]| -> Option<(f64, bool)> {
+            match b.first() {
+                Some(b'(') => parse_range_double(&b[1..]).map(|v| (v, true)),
+                _ => parse_range_double(b).map(|v| (v, false)),
             }
-            "XX" => {
-                xx = true;
-                i += 1;
-            }
-            "GT" => {
-                gt = true;
-                i += 1;
-            }
-            "LT" => {
-                lt = true;
-                i += 1;
-            }
-            "CH" => {
-                ch = true;
-                i += 1;
-            }
-            _ => break,
+        };
+        match (item(min), item(max)) {
+            (Some((min, minex)), Some((max, maxex))) => Ok(ScoreRange {
+                min,
+                max,
+                minex,
+                maxex,
+            }),
+            _ => Err(RespValue::error(ERR_SCORE_RANGE)),
         }
     }
 
-    if nx && xx {
-        return RespValue::error("ERR XX and NX options at the same time are not compatible");
+    fn gte_min(&self, v: f64) -> bool {
+        if self.minex {
+            v > self.min
+        } else {
+            v >= self.min
+        }
     }
 
-    if !(ctx.args.len() - i).is_multiple_of(2) {
-        return RespValue::wrong_arity("zadd");
+    fn lte_max(&self, v: f64) -> bool {
+        if self.maxex {
+            v < self.max
+        } else {
+            v <= self.max
+        }
     }
 
-    let pairs: Vec<(f64, Bytes)> = match ctx.args[i..]
-        .chunks(2)
-        .map(|c| {
-            let score: f64 = match String::from_utf8_lossy(&c[0]).parse() {
-                Ok(v) => v,
-                Err(_) => return Err(RespValue::error("ERR value is not a valid float")),
+    /// Members in range, ascending (or descending when `rev`).
+    fn iter<'a>(
+        &'a self,
+        z: &'a SortedSetData,
+        rev: bool,
+    ) -> Box<dyn Iterator<Item = &'a ScoreKey> + 'a> {
+        if !rev {
+            let start = ScoreKey {
+                score: self.min,
+                member: Bytes::new(),
             };
-            if score.is_nan() {
-                return Err(RespValue::error("ERR value is NaN"));
+            Box::new(
+                z.scores
+                    .range((Bound::Included(start), Bound::Unbounded))
+                    .skip_while(move |k| !self.gte_min(k.score))
+                    .take_while(move |k| self.lte_max(k.score)),
+            )
+        } else {
+            // Everything with a score <= max sorts before (next_up(max), "").
+            let upper = if self.max == f64::INFINITY {
+                Bound::Unbounded
+            } else {
+                Bound::Excluded(ScoreKey {
+                    score: self.max.next_up(),
+                    member: Bytes::new(),
+                })
+            };
+            Box::new(
+                z.scores
+                    .range((Bound::Unbounded, upper))
+                    .rev()
+                    .skip_while(move |k| !self.lte_max(k.score))
+                    .take_while(move |k| self.gte_min(k.score)),
+            )
+        }
+    }
+}
+
+enum LexBound {
+    NegInf,
+    PosInf,
+    Incl(Bytes),
+    Excl(Bytes),
+}
+
+struct LexRange {
+    min: LexBound,
+    max: LexBound,
+}
+
+impl LexRange {
+    fn parse(min: &Bytes, max: &Bytes) -> Result<Self, RespValue> {
+        let item = |b: &Bytes| -> Option<LexBound> {
+            match b.first()? {
+                b'+' if b.len() == 1 => Some(LexBound::PosInf),
+                b'-' if b.len() == 1 => Some(LexBound::NegInf),
+                b'[' => Some(LexBound::Incl(b.slice(1..))),
+                b'(' => Some(LexBound::Excl(b.slice(1..))),
+                _ => None,
             }
-            Ok((score, c[1].clone()))
-        })
-        .collect::<Result<Vec<_>, RespValue>>()
-    {
-        Ok(p) => p,
+        };
+        match (item(min), item(max)) {
+            (Some(min), Some(max)) => Ok(LexRange { min, max }),
+            _ => Err(RespValue::error(ERR_LEX_RANGE)),
+        }
+    }
+
+    fn gte_min(&self, m: &[u8]) -> bool {
+        match &self.min {
+            LexBound::NegInf => true,
+            LexBound::PosInf => false,
+            LexBound::Incl(b) => m >= &b[..],
+            LexBound::Excl(b) => m > &b[..],
+        }
+    }
+
+    fn lte_max(&self, m: &[u8]) -> bool {
+        match &self.max {
+            LexBound::NegInf => false,
+            LexBound::PosInf => true,
+            LexBound::Incl(b) => m <= &b[..],
+            LexBound::Excl(b) => m < &b[..],
+        }
+    }
+
+    /// Members in range in set order (or reversed). Lex ranges are only
+    /// meaningful when all scores are equal, as in Redis.
+    fn iter<'a>(
+        &'a self,
+        z: &'a SortedSetData,
+        rev: bool,
+    ) -> Box<dyn Iterator<Item = &'a ScoreKey> + 'a> {
+        if !rev {
+            Box::new(
+                z.scores
+                    .iter()
+                    .skip_while(move |k| !self.gte_min(&k.member))
+                    .take_while(move |k| self.lte_max(&k.member)),
+            )
+        } else {
+            Box::new(
+                z.scores
+                    .iter()
+                    .rev()
+                    .skip_while(move |k| !self.lte_max(&k.member))
+                    .take_while(move |k| self.gte_min(&k.member)),
+            )
+        }
+    }
+}
+
+/// Apply LIMIT offset/count: a negative offset yields nothing, a negative
+/// count means "all".
+fn apply_limit<'a, I: Iterator<Item = &'a ScoreKey> + 'a>(
+    it: I,
+    offset: i64,
+    limit: i64,
+) -> Box<dyn Iterator<Item = &'a ScoreKey> + 'a> {
+    if offset < 0 {
+        return Box::new(std::iter::empty());
+    }
+    let it = it.skip(offset as usize);
+    if limit < 0 {
+        Box::new(it)
+    } else {
+        Box::new(it.take(limit as usize))
+    }
+}
+
+/// Normalise a rank range Redis-style; None when empty.
+fn rank_bounds(len: usize, start: i64, end: i64) -> Option<(usize, usize)> {
+    let len = len as i64;
+    let mut start = if start < 0 { len + start } else { start };
+    let end = if end < 0 { len + end } else { end };
+    if start < 0 {
+        start = 0;
+    }
+    if start > end || start >= len {
+        return None;
+    }
+    Some((start as usize, end.min(len - 1) as usize))
+}
+
+fn rank_range(z: &SortedSetData, start: i64, end: i64, rev: bool) -> Vec<(Bytes, f64)> {
+    let Some((s, e)) = rank_bounds(z.len(), start, end) else {
+        return Vec::new();
+    };
+    let n = e - s + 1;
+    let pick = |k: &ScoreKey| (k.member.clone(), k.score);
+    if rev {
+        z.scores.iter().rev().skip(s).take(n).map(pick).collect()
+    } else {
+        z.scores.iter().skip(s).take(n).map(pick).collect()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RangeType {
+    Auto,
+    Rank,
+    Score,
+    Lex,
+}
+
+fn format_items(items: Vec<(Bytes, f64)>, withscores: bool) -> RespValue {
+    let mut out = Vec::with_capacity(items.len() * if withscores { 2 } else { 1 });
+    for (m, s) in items {
+        out.push(RespValue::bulk_string(m));
+        if withscores {
+            out.push(score_reply(s));
+        }
+    }
+    RespValue::array(out)
+}
+
+/// Redis' zrangeGenericCommand. `first` is the index of the source key;
+/// `store` is the ZRANGESTORE destination.
+fn zrange_generic(
+    ctx: &mut CommandContext,
+    first: usize,
+    store: Option<Bytes>,
+    mut rangetype: RangeType,
+    mut rev: Option<bool>,
+) -> RespValue {
+    let key = ctx.args[first].clone();
+    let mut minidx = first + 1;
+    let mut maxidx = first + 2;
+    let mut withscores = false;
+    let (mut offset, mut limit) = (0i64, -1i64);
+
+    let mut j = first + 3;
+    while j < ctx.args.len() {
+        let left = ctx.args.len() - j - 1;
+        let a = &ctx.args[j];
+        if store.is_none() && a.eq_ignore_ascii_case(b"WITHSCORES") {
+            withscores = true;
+        } else if a.eq_ignore_ascii_case(b"LIMIT") && left >= 2 {
+            offset = match parse_long(&ctx.args[j + 1]) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            limit = match parse_long(&ctx.args[j + 2]) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            j += 2;
+        } else if rev.is_none() && a.eq_ignore_ascii_case(b"REV") {
+            rev = Some(true);
+        } else if rangetype == RangeType::Auto && a.eq_ignore_ascii_case(b"BYLEX") {
+            rangetype = RangeType::Lex;
+        } else if rangetype == RangeType::Auto && a.eq_ignore_ascii_case(b"BYSCORE") {
+            rangetype = RangeType::Score;
+        } else {
+            return RespValue::error(ERR_SYNTAX);
+        }
+        j += 1;
+    }
+    let rev = rev.unwrap_or(false);
+    if rangetype == RangeType::Auto {
+        rangetype = RangeType::Rank;
+    }
+    if limit != -1 && rangetype == RangeType::Rank {
+        return RespValue::error(
+            "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+        );
+    }
+    if withscores && rangetype == RangeType::Lex {
+        return RespValue::error(
+            "ERR syntax error, WITHSCORES not supported in combination with BYLEX",
+        );
+    }
+    if rev && rangetype != RangeType::Rank {
+        std::mem::swap(&mut minidx, &mut maxidx);
+    }
+
+    enum Spec {
+        Rank(i64, i64),
+        Score(ScoreRange),
+        Lex(LexRange),
+    }
+    let (min, max) = (ctx.args[minidx].clone(), ctx.args[maxidx].clone());
+    let spec = match rangetype {
+        RangeType::Score => match ScoreRange::parse(&min, &max) {
+            Ok(r) => Spec::Score(r),
+            Err(e) => return e,
+        },
+        RangeType::Lex => match LexRange::parse(&min, &max) {
+            Ok(r) => Spec::Lex(r),
+            Err(e) => return e,
+        },
+        _ => match (parse_long(&min), parse_long(&max)) {
+            (Ok(s), Ok(e)) => Spec::Rank(s, e),
+            (Err(e), _) | (_, Err(e)) => return e,
+        },
+    };
+
+    let items: Vec<(Bytes, f64)> = match get_zset(ctx, &key) {
+        Ok(Some(z)) => {
+            let pick = |k: &ScoreKey| (k.member.clone(), k.score);
+            match &spec {
+                Spec::Rank(s, e) => rank_range(z, *s, *e, rev),
+                Spec::Score(r) => apply_limit(r.iter(z, rev), offset, limit)
+                    .map(pick)
+                    .collect(),
+                Spec::Lex(r) => apply_limit(r.iter(z, rev), offset, limit)
+                    .map(pick)
+                    .collect(),
+            }
+        }
+        Ok(None) => Vec::new(),
         Err(e) => return e,
     };
 
-    if pairs.is_empty() {
-        return RespValue::wrong_arity("zadd");
+    match store {
+        None => format_items(items, withscores),
+        Some(dst) => {
+            let n = items.len() as i64;
+            let mut result = SortedSetData::new();
+            for (m, s) in items {
+                result.insert(m, s);
+            }
+            ctx.db().store_result(dst, RedisObject::SortedSet(result));
+            RespValue::integer(n)
+        }
+    }
+}
+
+pub fn cmd_zrange(ctx: &mut CommandContext) -> RespValue {
+    zrange_generic(ctx, 1, None, RangeType::Auto, None)
+}
+
+pub fn cmd_zrangestore(ctx: &mut CommandContext) -> RespValue {
+    let dst = ctx.args[1].clone();
+    zrange_generic(ctx, 2, Some(dst), RangeType::Auto, None)
+}
+
+pub fn cmd_zrevrange(ctx: &mut CommandContext) -> RespValue {
+    zrange_generic(ctx, 1, None, RangeType::Rank, Some(true))
+}
+
+pub fn cmd_zrangebyscore(ctx: &mut CommandContext) -> RespValue {
+    zrange_generic(ctx, 1, None, RangeType::Score, Some(false))
+}
+
+pub fn cmd_zrevrangebyscore(ctx: &mut CommandContext) -> RespValue {
+    zrange_generic(ctx, 1, None, RangeType::Score, Some(true))
+}
+
+pub fn cmd_zrangebylex(ctx: &mut CommandContext) -> RespValue {
+    zrange_generic(ctx, 1, None, RangeType::Lex, Some(false))
+}
+
+pub fn cmd_zrevrangebylex(ctx: &mut CommandContext) -> RespValue {
+    zrange_generic(ctx, 1, None, RangeType::Lex, Some(true))
+}
+
+pub fn cmd_zcount(ctx: &mut CommandContext) -> RespValue {
+    let key = ctx.args[1].clone();
+    let range = match ScoreRange::parse(&ctx.args[2], &ctx.args[3]) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    match get_zset(ctx, &key) {
+        Ok(Some(z)) => RespValue::integer(range.iter(z, false).count() as i64),
+        Ok(None) => RespValue::integer(0),
+        Err(e) => e,
+    }
+}
+
+pub fn cmd_zlexcount(ctx: &mut CommandContext) -> RespValue {
+    let key = ctx.args[1].clone();
+    let range = match LexRange::parse(&ctx.args[2], &ctx.args[3]) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    match get_zset(ctx, &key) {
+        Ok(Some(z)) => RespValue::integer(range.iter(z, false).count() as i64),
+        Ok(None) => RespValue::integer(0),
+        Err(e) => e,
+    }
+}
+
+fn zremrange_generic(ctx: &mut CommandContext, rangetype: RangeType) -> RespValue {
+    let key = ctx.args[1].clone();
+    let (a, b) = (ctx.args[2].clone(), ctx.args[3].clone());
+    let to_remove: Vec<Bytes> = match rangetype {
+        RangeType::Score => {
+            let r = match ScoreRange::parse(&a, &b) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            match get_zset(ctx, &key) {
+                Ok(Some(z)) => r.iter(z, false).map(|k| k.member.clone()).collect(),
+                Ok(None) => return RespValue::integer(0),
+                Err(e) => return e,
+            }
+        }
+        RangeType::Lex => {
+            let r = match LexRange::parse(&a, &b) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            match get_zset(ctx, &key) {
+                Ok(Some(z)) => r.iter(z, false).map(|k| k.member.clone()).collect(),
+                Ok(None) => return RespValue::integer(0),
+                Err(e) => return e,
+            }
+        }
+        _ => {
+            let (s, e) = match (parse_long(&a), parse_long(&b)) {
+                (Ok(s), Ok(e)) => (s, e),
+                (Err(e), _) | (_, Err(e)) => return e,
+            };
+            match get_zset(ctx, &key) {
+                Ok(Some(z)) => rank_range(z, s, e, false)
+                    .into_iter()
+                    .map(|(m, _)| m)
+                    .collect(),
+                Ok(None) => return RespValue::integer(0),
+                Err(e) => return e,
+            }
+        }
+    };
+    if to_remove.is_empty() {
+        return RespValue::integer(0);
+    }
+    if let Ok(Some(z)) = get_zset_mut(ctx, &key) {
+        for m in &to_remove {
+            z.remove(m);
+        }
+    }
+    cleanup_empty_zset(ctx, &key);
+    RespValue::integer(to_remove.len() as i64)
+}
+
+pub fn cmd_zremrangebyscore(ctx: &mut CommandContext) -> RespValue {
+    zremrange_generic(ctx, RangeType::Score)
+}
+
+pub fn cmd_zremrangebylex(ctx: &mut CommandContext) -> RespValue {
+    zremrange_generic(ctx, RangeType::Lex)
+}
+
+pub fn cmd_zremrangebyrank(ctx: &mut CommandContext) -> RespValue {
+    zremrange_generic(ctx, RangeType::Rank)
+}
+
+// ---------------------------------------------------------------------------
+// ZADD / ZINCRBY / ZREM / scores
+// ---------------------------------------------------------------------------
+
+pub fn cmd_zadd(ctx: &mut CommandContext) -> RespValue {
+    zadd_generic(ctx, false)
+}
+
+pub fn cmd_zincrby(ctx: &mut CommandContext) -> RespValue {
+    zadd_generic(ctx, true)
+}
+
+/// ZADD / ZINCRBY (`incr` forced on), following Redis' zaddGenericCommand.
+fn zadd_generic(ctx: &mut CommandContext, force_incr: bool) -> RespValue {
+    let key = ctx.args[1].clone();
+    let (mut nx, mut xx, mut gt, mut lt, mut ch, mut incr) =
+        (false, false, false, false, false, force_incr);
+
+    let mut i = 2;
+    while i < ctx.args.len() {
+        let opt = &ctx.args[i];
+        if opt.eq_ignore_ascii_case(b"NX") {
+            nx = true;
+        } else if opt.eq_ignore_ascii_case(b"XX") {
+            xx = true;
+        } else if opt.eq_ignore_ascii_case(b"CH") {
+            ch = true;
+        } else if opt.eq_ignore_ascii_case(b"INCR") {
+            incr = true;
+        } else if opt.eq_ignore_ascii_case(b"GT") {
+            gt = true;
+        } else if opt.eq_ignore_ascii_case(b"LT") {
+            lt = true;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+
+    let rest = ctx.args.len() - i;
+    if rest == 0 || !rest.is_multiple_of(2) {
+        return RespValue::error(ERR_SYNTAX);
+    }
+    if nx && xx {
+        return RespValue::error("ERR XX and NX options at the same time are not compatible");
+    }
+    if (gt && nx) || (lt && nx) || (gt && lt) {
+        return RespValue::error(
+            "ERR GT, LT, and/or NX options at the same time are not compatible",
+        );
+    }
+    if incr && rest > 2 {
+        return RespValue::error("ERR INCR option supports a single increment-element pair");
+    }
+
+    let mut pairs: Vec<(f64, Bytes)> = Vec::with_capacity(rest / 2);
+    for c in ctx.args[i..].chunks(2) {
+        match parse_double(&c[0]) {
+            Some(v) => pairs.push((v, c[1].clone())),
+            None => return RespValue::error("ERR value is not a valid float"),
+        }
+    }
+
+    let exists = match ctx.db().get(&key) {
+        Some(RedisObject::SortedSet(_)) => true,
+        Some(_) => return RespValue::wrong_type(),
+        None => false,
+    };
+    if !exists && xx {
+        return if incr {
+            RespValue::Null
+        } else {
+            RespValue::integer(0)
+        };
     }
 
     let zset = match ensure_zset(ctx, &key) {
         Ok(z) => z,
         Err(e) => return e,
     };
+    // Redis sizes a new set from the element count and the first member.
+    zset.size_hint(pairs.len(), if exists { 0 } else { pairs[0].1.len() });
 
-    let mut added = 0i64;
-    let mut changed = 0i64;
-
+    let (mut added, mut updated, mut processed) = (0i64, 0i64, 0usize);
+    let mut last_score = 0.0;
+    let mut nan = false;
     for (score, member) in pairs {
-        let existing_score = zset.score(&member);
-
-        if nx && existing_score.is_some() {
-            continue;
-        }
-        if xx && existing_score.is_none() {
-            continue;
-        }
-
-        if let Some(old_score) = existing_score {
-            let should_update = if gt && lt {
-                false
-            } else if gt {
-                score > old_score
-            } else if lt {
-                score < old_score
-            } else {
-                true
-            };
-
-            if should_update && score != old_score {
-                zset.insert(member, score);
-                changed += 1;
+        match zset.score(&member) {
+            Some(cur) => {
+                if nx {
+                    continue;
+                }
+                let new = if incr { score + cur } else { score };
+                if new.is_nan() {
+                    nan = true;
+                    break;
+                }
+                if (lt && new >= cur) || (gt && new <= cur) {
+                    continue;
+                }
+                processed += 1;
+                last_score = new;
+                if new != cur {
+                    zset.insert(member, new);
+                    updated += 1;
+                }
             }
-        } else {
-            zset.insert(member, score);
-            added += 1;
-            changed += 1;
+            None => {
+                if xx {
+                    continue;
+                }
+                zset.insert(member, score);
+                processed += 1;
+                last_score = score;
+                added += 1;
+            }
         }
     }
+    if added == 0 {
+        cleanup_empty_zset(ctx, &key);
+    }
+    if nan {
+        return RespValue::error("ERR resulting score is not a number (NaN)");
+    }
 
-    if ch {
-        RespValue::integer(changed)
+    if incr {
+        if processed > 0 {
+            score_reply(last_score)
+        } else {
+            RespValue::Null
+        }
     } else {
-        RespValue::integer(added)
+        RespValue::integer(if ch { added + updated } else { added })
     }
 }
 
 pub fn cmd_zrem(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
-    let members: Vec<Bytes> = ctx.args[2..].to_vec();
-    match get_zset_mut(ctx, &key) {
-        Ok(Some(zset)) => {
-            let mut removed = 0i64;
-            for m in members {
-                if zset.remove(&m) {
-                    removed += 1;
-                }
-            }
-            cleanup_empty_zset(ctx, &key);
-            RespValue::integer(removed)
-        }
-        Ok(None) => RespValue::integer(0),
-        Err(e) => e,
+    match peek_zset(ctx, &key) {
+        Ok(true) => {}
+        Ok(false) => return RespValue::integer(0),
+        Err(e) => return e,
     }
+    let members: Vec<Bytes> = ctx.args[2..].to_vec();
+    let mut removed = 0i64;
+    if let Ok(Some(z)) = get_zset_mut(ctx, &key) {
+        for m in &members {
+            if z.remove(m) {
+                removed += 1;
+            }
+        }
+    }
+    cleanup_empty_zset(ctx, &key);
+    RespValue::integer(removed)
 }
 
 pub fn cmd_zscore(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     let member = ctx.args[2].clone();
     match get_zset(ctx, &key) {
-        Ok(Some(zset)) => match zset.score(&member) {
-            Some(s) => RespValue::bulk_string(Bytes::from(format!("{}", s))),
-            None => RespValue::Null,
-        },
+        Ok(Some(z)) => z.score(&member).map(score_reply).unwrap_or(RespValue::Null),
         Ok(None) => RespValue::Null,
         Err(e) => e,
     }
@@ -222,595 +722,323 @@ pub fn cmd_zmscore(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     let members: Vec<Bytes> = ctx.args[2..].to_vec();
     match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let results: Vec<RespValue> = members
+        Ok(z) => RespValue::array(
+            members
                 .iter()
-                .map(|m| match zset.score(m) {
-                    Some(s) => RespValue::bulk_string(Bytes::from(format!("{}", s))),
-                    None => RespValue::Null,
+                .map(|m| {
+                    z.and_then(|z| z.score(m))
+                        .map(score_reply)
+                        .unwrap_or(RespValue::Null)
                 })
-                .collect();
-            RespValue::array(results)
-        }
-        Ok(None) => RespValue::array(members.iter().map(|_| RespValue::Null).collect()),
+                .collect(),
+        ),
         Err(e) => e,
     }
-}
-
-pub fn cmd_zincrby(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let delta = match super::parse::float(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not a valid float"),
-    };
-    let member = ctx.args[3].clone();
-
-    let zset = match ensure_zset(ctx, &key) {
-        Ok(z) => z,
-        Err(e) => return e,
-    };
-
-    let new_score = zset.score(&member).unwrap_or(0.0) + delta;
-    if new_score.is_nan() || new_score.is_infinite() {
-        return RespValue::error("ERR increment would produce NaN or Infinity");
-    }
-    zset.insert(member, new_score);
-    RespValue::bulk_string(Bytes::from(format!("{}", new_score)))
 }
 
 pub fn cmd_zcard(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     match get_zset(ctx, &key) {
-        Ok(Some(zset)) => RespValue::integer(zset.len() as i64),
+        Ok(Some(z)) => RespValue::integer(z.len() as i64),
         Ok(None) => RespValue::integer(0),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zcount(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let (min, min_inclusive) = match parse_score_bound(&min_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-    let (max, max_inclusive) = match parse_score_bound(&max_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let count = zset
-                .range_by_score_bounded(min, min_inclusive, max, max_inclusive)
-                .len();
-            RespValue::integer(count as i64)
-        }
-        Ok(None) => RespValue::integer(0),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zrange(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_arg = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_arg = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let mut byscore = false;
-    let mut bylex = false;
-    let mut rev = false;
-    let mut withscores = false;
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-
-    let mut i = 4;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "BYSCORE" => byscore = true,
-            "BYLEX" => bylex = true,
-            "REV" => rev = true,
-            "WITHSCORES" => withscores = true,
-            "LIMIT" => {
-                i += 1;
-                if i + 1 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                limit_offset = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-                i += 1;
-                limit_count = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-            }
-            _ => return RespValue::error("ERR syntax error"),
-        }
-        i += 1;
-    }
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let mut items: Vec<(Bytes, f64)> = if byscore {
-                let (min, min_incl) = match parse_score_bound(&min_arg) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR min or max is not a float"),
-                };
-                let (max, max_incl) = match parse_score_bound(&max_arg) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR min or max is not a float"),
-                };
-                zset.range_by_score_bounded(min, min_incl, max, max_incl)
-            } else if bylex {
-                // Simplified lex range: return all members
-                zset.range_by_index(0, -1)
-            } else {
-                let start: i64 = min_arg.parse().unwrap_or(0);
-                let stop: i64 = max_arg.parse().unwrap_or(-1);
-                zset.range_by_index(start, stop)
-            };
-
-            if rev {
-                items.reverse();
-            }
-
-            if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-                items = items.into_iter().skip(offset).take(count).collect();
-            }
-
-            format_zset_response(items, withscores)
-        }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zrangebyscore(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let (min, min_incl) = match parse_score_bound(&min_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-    let (max, max_incl) = match parse_score_bound(&max_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-
-    let mut withscores = false;
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-
-    let mut i = 4;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "WITHSCORES" => withscores = true,
-            "LIMIT" => {
-                i += 1;
-                if i + 1 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                limit_offset = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-                i += 1;
-                limit_count = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let mut items = zset.range_by_score_bounded(min, min_incl, max, max_incl);
-            if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-                items = items.into_iter().skip(offset).take(count).collect();
-            }
-            format_zset_response(items, withscores)
-        }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zrevrange(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let start = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    let stop = match super::parse::int(&ctx.args[3]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-
-    let withscores =
-        ctx.args.len() > 4 && String::from_utf8_lossy(&ctx.args[4]).to_uppercase() == "WITHSCORES";
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            // ZREVRANGE uses reverse indices: 0 = highest score, 1 = second highest, etc.
-            let len = zset.len() as i64;
-            let fwd_start = if start < 0 {
-                (len + start).max(0)
-            } else {
-                start.min(len)
-            };
-            let fwd_stop = if stop < 0 {
-                (len + stop).max(0)
-            } else {
-                stop.min(len - 1)
-            };
-            // Convert reverse indices to forward: rev_idx 0 -> fwd_idx (len-1)
-            let real_start = len - 1 - fwd_stop;
-            let real_stop = len - 1 - fwd_start;
-            let mut items = zset.range_by_index(real_start, real_stop);
-            items.reverse();
-            format_zset_response(items, withscores)
-        }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zrevrangebyscore(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let max_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let min_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let (min, min_incl) = match parse_score_bound(&min_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-    let (max, max_incl) = match parse_score_bound(&max_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-
-    let mut withscores = false;
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-
-    let mut i = 4;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "WITHSCORES" => withscores = true,
-            "LIMIT" => {
-                i += 1;
-                if i + 1 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                limit_offset = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-                i += 1;
-                limit_count = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let mut items = zset.range_by_score_bounded(min, min_incl, max, max_incl);
-            items.reverse();
-            if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-                items = items.into_iter().skip(offset).take(count).collect();
-            }
-            format_zset_response(items, withscores)
-        }
-        Ok(None) => RespValue::array(vec![]),
         Err(e) => e,
     }
 }
 
 pub fn cmd_zrank(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let member = ctx.args[2].clone();
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => match zset.rank(&member) {
-            Some(r) => RespValue::integer(r as i64),
-            None => RespValue::Null,
-        },
-        Ok(None) => RespValue::Null,
-        Err(e) => e,
-    }
+    zrank_generic(ctx, false)
 }
 
 pub fn cmd_zrevrank(ctx: &mut CommandContext) -> RespValue {
+    zrank_generic(ctx, true)
+}
+
+/// ZRANK / ZREVRANK key member [WITHSCORE]
+fn zrank_generic(ctx: &mut CommandContext, reverse: bool) -> RespValue {
+    let name = if reverse { "zrevrank" } else { "zrank" };
+    if ctx.args.len() > 4 {
+        return RespValue::wrong_arity(name);
+    }
     let key = ctx.args[1].clone();
     let member = ctx.args[2].clone();
+    let withscore = match ctx.args.get(3) {
+        None => false,
+        Some(a) if a.eq_ignore_ascii_case(b"WITHSCORE") => true,
+        Some(_) => return RespValue::error(ERR_SYNTAX),
+    };
+    let missing = if withscore {
+        RespValue::NullArray
+    } else {
+        RespValue::Null
+    };
     match get_zset(ctx, &key) {
-        Ok(Some(zset)) => match zset.rev_rank(&member) {
-            Some(r) => RespValue::integer(r as i64),
-            None => RespValue::Null,
-        },
-        Ok(None) => RespValue::Null,
+        Ok(Some(z)) => {
+            let rank = if reverse {
+                z.rev_rank(&member)
+            } else {
+                z.rank(&member)
+            };
+            match (rank, z.score(&member)) {
+                (Some(r), Some(score)) if withscore => {
+                    RespValue::array(vec![RespValue::integer(r as i64), score_reply(score)])
+                }
+                (Some(r), _) => RespValue::integer(r as i64),
+                _ => missing,
+            }
+        }
+        Ok(None) => missing,
         Err(e) => e,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pops
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Where {
+    Min,
+    Max,
+}
+
+fn pop_n(ctx: &mut CommandContext, key: &Bytes, wh: Where, count: usize) -> Vec<(Bytes, f64)> {
+    let mut out = Vec::new();
+    if let Ok(Some(z)) = get_zset_mut(ctx, key) {
+        for _ in 0..count {
+            let item = match wh {
+                Where::Min => z.pop_min(),
+                Where::Max => z.pop_max(),
+            };
+            match item {
+                Some(v) => out.push(v),
+                None => break,
+            }
+        }
+    }
+    cleanup_empty_zset(ctx, key);
+    out
+}
+
+fn zpop_minmax(ctx: &mut CommandContext, wh: Where) -> RespValue {
+    if ctx.args.len() > 3 {
+        return RespValue::error(ERR_SYNTAX);
+    }
+    let key = ctx.args[1].clone();
+    let count = match ctx.args.get(2) {
+        None => 1,
+        Some(a) => match super::parse::int(a) {
+            Some(v) if v >= 0 => v as usize,
+            Some(_) => return RespValue::error(ERR_NOT_POSITIVE),
+            None => return RespValue::error(ERR_NOT_INT),
+        },
+    };
+    match peek_zset(ctx, &key) {
+        Ok(true) => {}
+        Ok(false) => return RespValue::array(vec![]),
+        Err(e) => return e,
+    }
+    if count == 0 {
+        return RespValue::array(vec![]);
+    }
+    format_items(pop_n(ctx, &key, wh, count), true)
 }
 
 pub fn cmd_zpopmin(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let count: usize = if ctx.args.len() > 2 {
-        match super::parse::usize_(&ctx.args[2]) {
-            Some(v) => v,
-            None => return RespValue::error("ERR value is not an integer or out of range"),
-        }
-    } else {
-        1
-    };
-
-    match get_zset_mut(ctx, &key) {
-        Ok(Some(zset)) => {
-            let mut items = Vec::new();
-            for _ in 0..count {
-                match zset.pop_min() {
-                    Some((member, score)) => {
-                        items.push(RespValue::bulk_string(member));
-                        items.push(RespValue::bulk_string(Bytes::from(format!("{}", score))));
-                    }
-                    None => break,
-                }
-            }
-            cleanup_empty_zset(ctx, &key);
-            RespValue::array(items)
-        }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
-    }
+    zpop_minmax(ctx, Where::Min)
 }
 
 pub fn cmd_zpopmax(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let count: usize = if ctx.args.len() > 2 {
-        match super::parse::usize_(&ctx.args[2]) {
-            Some(v) => v,
-            None => return RespValue::error("ERR value is not an integer or out of range"),
-        }
-    } else {
-        1
-    };
+    zpop_minmax(ctx, Where::Max)
+}
 
-    match get_zset_mut(ctx, &key) {
-        Ok(Some(zset)) => {
-            let mut items = Vec::new();
-            for _ in 0..count {
-                match zset.pop_max() {
-                    Some((member, score)) => {
-                        items.push(RespValue::bulk_string(member));
-                        items.push(RespValue::bulk_string(Bytes::from(format!("{}", score))));
-                    }
-                    None => break,
+/// BZPOPMIN / BZPOPMAX non-blocking attempt: [key, member, score].
+fn bzpop(ctx: &mut CommandContext, wh: Where) -> RespValue {
+    let keys: Vec<Bytes> = ctx.args[1..ctx.args.len() - 1].to_vec();
+    for key in &keys {
+        match peek_zset(ctx, key) {
+            Ok(true) => {
+                if let Some((m, s)) = pop_n(ctx, key, wh, 1).pop() {
+                    return RespValue::array(vec![
+                        RespValue::bulk_string(key.clone()),
+                        RespValue::bulk_string(m),
+                        score_reply(s),
+                    ]);
                 }
             }
-            cleanup_empty_zset(ctx, &key);
-            RespValue::array(items)
+            Ok(false) => continue,
+            Err(e) => return e,
         }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
     }
+    RespValue::NullArray
 }
+
+pub fn cmd_bzpopmin(ctx: &mut CommandContext) -> RespValue {
+    bzpop(ctx, Where::Min)
+}
+
+pub fn cmd_bzpopmax(ctx: &mut CommandContext) -> RespValue {
+    bzpop(ctx, Where::Max)
+}
+
+/// ZMPOP / BZMPOP: `numkeys_idx` is the position of numkeys.
+fn zmpop_generic(ctx: &mut CommandContext, numkeys_idx: usize) -> RespValue {
+    let numkeys = match super::parse::int(&ctx.args[numkeys_idx]) {
+        Some(v) if v > 0 => v as usize,
+        _ => return RespValue::error("ERR numkeys should be greater than 0"),
+    };
+    let where_idx = match numkeys_idx
+        .checked_add(numkeys)
+        .and_then(|v| v.checked_add(1))
+    {
+        Some(v) if v < ctx.args.len() => v,
+        _ => return RespValue::error(ERR_SYNTAX),
+    };
+    let wh = if ctx.args[where_idx].eq_ignore_ascii_case(b"MIN") {
+        Where::Min
+    } else if ctx.args[where_idx].eq_ignore_ascii_case(b"MAX") {
+        Where::Max
+    } else {
+        return RespValue::error(ERR_SYNTAX);
+    };
+    let mut count: Option<usize> = None;
+    let mut i = where_idx + 1;
+    while i < ctx.args.len() {
+        if count.is_none() && ctx.args[i].eq_ignore_ascii_case(b"COUNT") && i + 1 < ctx.args.len() {
+            count = match super::parse::int(&ctx.args[i + 1]) {
+                Some(v) if v > 0 => Some(v as usize),
+                _ => return RespValue::error("ERR count should be greater than 0"),
+            };
+            i += 2;
+        } else {
+            return RespValue::error(ERR_SYNTAX);
+        }
+    }
+    let count = count.unwrap_or(1);
+
+    let keys: Vec<Bytes> = ctx.args[numkeys_idx + 1..where_idx].to_vec();
+    for key in &keys {
+        match peek_zset(ctx, key) {
+            Ok(true) => {
+                let items = pop_n(ctx, key, wh, count);
+                return RespValue::array(vec![
+                    RespValue::bulk_string(key.clone()),
+                    RespValue::array(
+                        items
+                            .into_iter()
+                            .map(|(m, s)| {
+                                RespValue::array(vec![RespValue::bulk_string(m), score_reply(s)])
+                            })
+                            .collect(),
+                    ),
+                ]);
+            }
+            Ok(false) => continue,
+            Err(e) => return e,
+        }
+    }
+    RespValue::NullArray
+}
+
+pub fn cmd_zmpop(ctx: &mut CommandContext) -> RespValue {
+    zmpop_generic(ctx, 1)
+}
+
+pub fn cmd_bzmpop(ctx: &mut CommandContext) -> RespValue {
+    zmpop_generic(ctx, 2)
+}
+
+// ---------------------------------------------------------------------------
+// ZRANDMEMBER
+// ---------------------------------------------------------------------------
 
 pub fn cmd_zrandmember(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
-    let count = if ctx.args.len() > 2 {
-        match String::from_utf8_lossy(&ctx.args[2]).parse::<i64>() {
-            Ok(v) => Some(v),
-            Err(_) => return RespValue::error("ERR value is not an integer or out of range"),
+    let mut withscores = false;
+    let count = match ctx.args.get(2) {
+        None => None,
+        Some(a) => {
+            let l = match super::parse::int(a) {
+                Some(i64::MIN) => {
+                    return RespValue::error(
+                        "ERR value is out of range, value must between -9223372036854775807 \
+                         and 9223372036854775807",
+                    );
+                }
+                Some(v) => v,
+                None => return RespValue::error(ERR_NOT_INT),
+            };
+            match ctx.args.len() {
+                3 => {}
+                4 if ctx.args[3].eq_ignore_ascii_case(b"WITHSCORES") => {
+                    withscores = true;
+                    if !(-(i64::MAX / 2)..=i64::MAX / 2).contains(&l) {
+                        return RespValue::error("ERR value is out of range");
+                    }
+                }
+                _ => return RespValue::error(ERR_SYNTAX),
+            }
+            Some(l)
         }
-    } else {
-        None
     };
 
-    let withscores =
-        ctx.args.len() > 3 && String::from_utf8_lossy(&ctx.args[3]).to_uppercase() == "WITHSCORES";
-
-    let db = ctx.db();
-    match db.get(&key) {
-        Some(RedisObject::SortedSet(zset)) => {
-            if zset.is_empty() {
-                return if count.is_some() {
-                    RespValue::array(vec![])
-                } else {
-                    RespValue::Null
-                };
-            }
-
-            use rand::seq::IteratorRandom;
-            let mut rng = rand::rng();
-
-            match count {
-                None => {
-                    let (member, _) = zset.random_member().unwrap();
-                    RespValue::bulk_string(member.clone())
-                }
-                Some(n) if n >= 0 => {
-                    let n = n as usize;
-                    let all: Vec<(Bytes, f64)> = zset.range_by_index(0, -1);
-                    let selected: Vec<(Bytes, f64)> = all
-                        .iter()
-                        .sample(&mut rng, n.min(all.len()))
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    if withscores {
-                        let mut items = Vec::new();
-                        for (m, s) in &selected {
-                            items.push(RespValue::bulk_string(m.clone()));
-                            items.push(RespValue::bulk_string(Bytes::from(format!("{}", s))));
-                        }
-                        RespValue::array(items)
-                    } else {
-                        RespValue::array(
-                            selected
-                                .into_iter()
-                                .map(|(m, _)| RespValue::bulk_string(m))
-                                .collect(),
-                        )
-                    }
-                }
-                Some(n) => {
-                    // Negative count allows duplicates; cap the magnitude and
-                    // guard i64::MIN to avoid an unbounded allocation.
-                    let n = match n.checked_neg() {
-                        Some(v) if v as u64 <= MAX_RAND_COUNT => v as usize,
-                        _ => return RespValue::error("ERR count value is out of range"),
-                    };
-                    use rand::seq::IndexedRandom;
-                    let all: Vec<(Bytes, f64)> = zset.range_by_index(0, -1);
-                    let mut items = Vec::new();
-                    for _ in 0..n {
-                        let (m, s) = all.choose(&mut rng).unwrap();
-                        if withscores {
-                            items.push(RespValue::bulk_string(m.clone()));
-                            items.push(RespValue::bulk_string(Bytes::from(format!("{}", s))));
-                        } else {
-                            items.push(RespValue::bulk_string(m.clone()));
-                        }
-                    }
-                    RespValue::array(items)
-                }
-            }
-        }
-        Some(_) => RespValue::wrong_type(),
-        None => {
-            if count.is_some() {
+    let z = match get_zset(ctx, &key) {
+        Ok(Some(z)) => z,
+        Ok(None) => {
+            return if count.is_some() {
                 RespValue::array(vec![])
             } else {
                 RespValue::Null
+            };
+        }
+        Err(e) => return e,
+    };
+
+    use rand::seq::{IndexedRandom, IteratorRandom};
+    let mut rng = rand::rng();
+    match count {
+        None => match z.random_member() {
+            Some((m, _)) => RespValue::bulk_string(m.clone()),
+            None => RespValue::Null,
+        },
+        Some(n) if n >= 0 => {
+            let n = (n as usize).min(z.len());
+            let picked: Vec<(Bytes, f64)> = z
+                .members
+                .iter()
+                .sample(&mut rng, n)
+                .into_iter()
+                .map(|(m, s)| (m.clone(), *s))
+                .collect();
+            format_items(picked, withscores)
+        }
+        Some(n) => {
+            // Negative count allows duplicates; cap the magnitude to avoid an
+            // unbounded allocation.
+            let n = n.unsigned_abs();
+            if n > MAX_RAND_COUNT {
+                return RespValue::error("ERR count value is out of range");
             }
+            let all: Vec<(&Bytes, &f64)> = z.members.iter().collect();
+            let picked: Vec<(Bytes, f64)> = (0..n)
+                .filter_map(|_| all.choose(&mut rng).map(|(m, s)| ((*m).clone(), **s)))
+                .collect();
+            format_items(picked, withscores)
         }
     }
 }
 
-pub fn cmd_zunionstore(ctx: &mut CommandContext) -> RespValue {
-    zstore_op(ctx, SetOp::Union)
-}
+// ---------------------------------------------------------------------------
+// ZUNION / ZINTER / ZDIFF (+STORE) / ZINTERCARD
+// ---------------------------------------------------------------------------
 
-pub fn cmd_zinterstore(ctx: &mut CommandContext) -> RespValue {
-    zstore_op(ctx, SetOp::Inter)
-}
-
-pub fn cmd_zdiffstore(ctx: &mut CommandContext) -> RespValue {
-    zstore_op(ctx, SetOp::Diff)
-}
-
+#[derive(Clone, Copy, PartialEq)]
 enum SetOp {
     Union,
     Inter,
     Diff,
 }
 
-fn zstore_op(ctx: &mut CommandContext, op: SetOp) -> RespValue {
-    let dest = ctx.args[1].clone();
-    let numkeys = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-
-    if ctx.args.len() < 3 + numkeys {
-        return RespValue::wrong_arity("zstore");
-    }
-
-    let keys: Vec<Bytes> = ctx.args[3..3 + numkeys].to_vec();
-
-    // Parse WEIGHTS and AGGREGATE
-    let mut weights: Vec<f64> = vec![1.0; numkeys];
-    let mut aggregate = Aggregate::Sum;
-
-    let mut i = 3 + numkeys;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "WEIGHTS" => {
-                for weight in weights.iter_mut().take(numkeys) {
-                    i += 1;
-                    if i < ctx.args.len() {
-                        *weight = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(1.0);
-                    }
-                }
-            }
-            "AGGREGATE" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    let agg = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-                    aggregate = match agg.as_str() {
-                        "MIN" => Aggregate::Min,
-                        "MAX" => Aggregate::Max,
-                        _ => Aggregate::Sum,
-                    };
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let mut sets: Vec<SortedSetData> = Vec::new();
-    for key in &keys {
-        sets.push(match collect_zset(ctx, key) {
-            Ok(z) => z,
-            Err(e) => return e,
-        });
-    }
-
-    let mut result = SortedSetData::new();
-
-    match op {
-        SetOp::Union => {
-            for (idx, set) in sets.iter().enumerate() {
-                for (member, &score) in &set.members {
-                    let weighted = score * weights[idx];
-                    let existing = result.score(member);
-                    let new_score = match existing {
-                        Some(e) => aggregate.apply(e, weighted),
-                        None => weighted,
-                    };
-                    result.insert(member.clone(), new_score);
-                }
-            }
-        }
-        SetOp::Inter => {
-            if sets.is_empty() {
-                // empty result
-            } else {
-                let first = &sets[0];
-                for (member, &score) in &first.members {
-                    let mut combined = score * weights[0];
-                    let mut in_all = true;
-                    for (idx, set) in sets.iter().enumerate().skip(1) {
-                        match set.score(member) {
-                            Some(s) => combined = aggregate.apply(combined, s * weights[idx]),
-                            None => {
-                                in_all = false;
-                                break;
-                            }
-                        }
-                    }
-                    if in_all {
-                        result.insert(member.clone(), combined);
-                    }
-                }
-            }
-        }
-        SetOp::Diff => {
-            if let Some(first) = sets.first() {
-                for (member, &score) in &first.members {
-                    let in_others = sets[1..].iter().any(|s| s.score(member).is_some());
-                    if !in_others {
-                        result.insert(member.clone(), score * weights[0]);
-                    }
-                }
-            }
-        }
-    }
-
-    let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::SortedSet(result));
-    RespValue::integer(len)
-}
-
+#[derive(Clone, Copy)]
 enum Aggregate {
     Sum,
     Min,
@@ -818,681 +1046,280 @@ enum Aggregate {
 }
 
 impl Aggregate {
-    fn apply(&self, a: f64, b: f64) -> f64 {
+    fn apply(self, a: f64, b: f64) -> f64 {
         match self {
-            Aggregate::Sum => a + b,
+            Aggregate::Sum => {
+                let v = a + b;
+                // inf + -inf: Redis uses 0 rather than NaN.
+                if v.is_nan() { 0.0 } else { v }
+            }
             Aggregate::Min => a.min(b),
             Aggregate::Max => a.max(b),
         }
     }
 }
 
-pub fn cmd_zlexcount(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
+/// One input of a set operation: a sorted set, or a plain set scored 1.
+struct Source {
+    items: HashMap<Bytes, f64>,
+    weight: f64,
+}
 
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let all = zset.range_by_index(0, -1);
-            let count = all
-                .iter()
-                .filter(|(m, _)| lex_in_range(m, &min_str, &max_str))
-                .count();
-            RespValue::integer(count as i64)
-        }
-        Ok(None) => RespValue::integer(0),
-        Err(e) => e,
+impl Source {
+    fn weighted(&self, s: f64) -> f64 {
+        let v = s * self.weight;
+        if v.is_nan() { 0.0 } else { v }
     }
 }
 
-fn lex_in_range(member: &Bytes, min: &str, max: &str) -> bool {
-    let m = String::from_utf8_lossy(member);
-
-    let above_min = if min == "-" {
-        true
-    } else if let Some(rest) = min.strip_prefix('(') {
-        m.as_ref() > rest
-    } else if let Some(rest) = min.strip_prefix('[') {
-        m.as_ref() >= rest
-    } else {
-        true
-    };
-
-    let below_max = if max == "+" {
-        true
-    } else if let Some(rest) = max.strip_prefix('(') {
-        m.as_ref() < rest
-    } else if let Some(rest) = max.strip_prefix('[') {
-        m.as_ref() <= rest
-    } else {
-        true
-    };
-
-    above_min && below_max
+enum Output {
+    Reply,
+    Store(Bytes),
+    Card,
 }
 
-fn format_zset_response(items: Vec<(Bytes, f64)>, withscores: bool) -> RespValue {
-    if withscores {
-        let mut result = Vec::with_capacity(items.len() * 2);
-        for (member, score) in items {
-            result.push(RespValue::bulk_string(member));
-            result.push(RespValue::bulk_string(Bytes::from(format!("{}", score))));
-        }
-        RespValue::array(result)
-    } else {
-        RespValue::array(
-            items
-                .into_iter()
-                .map(|(m, _)| RespValue::bulk_string(m))
-                .collect(),
-        )
-    }
-}
-
-pub fn cmd_zrangestore(ctx: &mut CommandContext) -> RespValue {
-    let dst = ctx.args[1].clone();
-    let src = ctx.args[2].clone();
-    let min_arg = String::from_utf8_lossy(&ctx.args[3]).to_string();
-    let max_arg = String::from_utf8_lossy(&ctx.args[4]).to_string();
-
-    let mut byscore = false;
-    let mut bylex = false;
-    let mut rev = false;
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-
-    let mut i = 5;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "BYSCORE" => byscore = true,
-            "BYLEX" => bylex = true,
-            "REV" => rev = true,
-            "LIMIT" => {
-                i += 1;
-                if i + 1 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                limit_offset = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-                i += 1;
-                limit_count = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-            }
-            _ => return RespValue::error("ERR syntax error"),
-        }
-        i += 1;
-    }
-
-    let items = match get_zset(ctx, &src) {
-        Ok(Some(zset)) => {
-            let mut items: Vec<(Bytes, f64)> = if byscore {
-                let (min, min_incl) = match parse_score_bound(&min_arg) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR min or max is not a float"),
-                };
-                let (max, max_incl) = match parse_score_bound(&max_arg) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR min or max is not a float"),
-                };
-                zset.range_by_score_bounded(min, min_incl, max, max_incl)
-            } else if bylex {
-                let all = zset.range_by_index(0, -1);
-                all.into_iter()
-                    .filter(|(m, _)| lex_in_range(m, &min_arg, &max_arg))
-                    .collect()
-            } else {
-                let start: i64 = min_arg.parse().unwrap_or(0);
-                let stop: i64 = max_arg.parse().unwrap_or(-1);
-                zset.range_by_index(start, stop)
-            };
-
-            if rev {
-                items.reverse();
-            }
-
-            if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-                items = items.into_iter().skip(offset).take(count).collect();
-            }
-
-            items
-        }
-        Ok(None) => vec![],
-        Err(e) => return e,
-    };
-
-    let len = items.len() as i64;
-    let mut result = SortedSetData::new();
-    for (member, score) in items {
-        result.insert(member, score);
-    }
-    if result.is_empty() {
-        ctx.db().remove(&dst);
-    } else {
-        ctx.db().set(dst, RedisObject::SortedSet(result));
-    }
-    RespValue::integer(len)
-}
-
-pub fn cmd_zunion(ctx: &mut CommandContext) -> RespValue {
-    zset_op(ctx, SetOp::Union, false)
-}
-
-pub fn cmd_zinter(ctx: &mut CommandContext) -> RespValue {
-    zset_op(ctx, SetOp::Inter, false)
-}
-
-pub fn cmd_zdiff(ctx: &mut CommandContext) -> RespValue {
-    zset_op(ctx, SetOp::Diff, false)
-}
-
-fn zset_op(ctx: &mut CommandContext, op: SetOp, _store: bool) -> RespValue {
-    let numkeys = match super::parse::usize_(&ctx.args[1]) {
+fn zsetop_generic(
+    ctx: &mut CommandContext,
+    numkeys_idx: usize,
+    op: SetOp,
+    output: Output,
+    name: &str,
+) -> RespValue {
+    let setnum = match super::parse::int(&ctx.args[numkeys_idx]) {
         Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+        None => return RespValue::error(ERR_NOT_INT),
     };
+    if setnum < 1 {
+        return RespValue::error(format!(
+            "ERR at least 1 input key is needed for '{}' command",
+            name
+        ));
+    }
+    if setnum as u64 > (ctx.args.len() - numkeys_idx - 1) as u64 {
+        return RespValue::error(ERR_SYNTAX);
+    }
+    let setnum = setnum as usize;
+    let first = numkeys_idx + 1;
+    let keys: Vec<Bytes> = ctx.args[first..first + setnum].to_vec();
 
-    if ctx.args.len() < 2 + numkeys {
-        return RespValue::wrong_arity("zunion");
+    let mut sources: Vec<Source> = Vec::with_capacity(setnum);
+    for key in &keys {
+        let items = match ctx.db().get(key) {
+            Some(RedisObject::SortedSet(z)) => z.members.clone(),
+            Some(RedisObject::Set(s)) => s.iter().map(|m| (m.clone(), 1.0)).collect(),
+            Some(_) => return RespValue::wrong_type(),
+            None => HashMap::new(),
+        };
+        sources.push(Source { items, weight: 1.0 });
     }
 
-    let keys: Vec<Bytes> = ctx.args[2..2 + numkeys].to_vec();
-
-    let mut weights: Vec<f64> = vec![1.0; numkeys];
+    let card_only = matches!(output, Output::Card);
     let mut aggregate = Aggregate::Sum;
     let mut withscores = false;
-
-    let mut i = 2 + numkeys;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "WEIGHTS" => {
-                for weight in weights.iter_mut().take(numkeys) {
-                    i += 1;
-                    if i < ctx.args.len() {
-                        *weight = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(1.0);
-                    }
+    let mut limit = 0usize;
+    let mut j = first + setnum;
+    while j < ctx.args.len() {
+        let remaining = ctx.args.len() - j;
+        let a = &ctx.args[j];
+        if op != SetOp::Diff
+            && !card_only
+            && remaining > setnum
+            && a.eq_ignore_ascii_case(b"WEIGHTS")
+        {
+            for (k, src) in sources.iter_mut().enumerate() {
+                match parse_double(&ctx.args[j + 1 + k]) {
+                    Some(w) => src.weight = w,
+                    None => return RespValue::error("ERR weight value is not a float"),
                 }
             }
-            "AGGREGATE" => {
-                i += 1;
-                if i < ctx.args.len() {
-                    let agg = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-                    aggregate = match agg.as_str() {
-                        "MIN" => Aggregate::Min,
-                        "MAX" => Aggregate::Max,
-                        _ => Aggregate::Sum,
-                    };
-                }
-            }
-            "WITHSCORES" => withscores = true,
-            _ => {}
+            j += setnum + 1;
+        } else if op != SetOp::Diff
+            && !card_only
+            && remaining >= 2
+            && a.eq_ignore_ascii_case(b"AGGREGATE")
+        {
+            let v = &ctx.args[j + 1];
+            aggregate = if v.eq_ignore_ascii_case(b"SUM") {
+                Aggregate::Sum
+            } else if v.eq_ignore_ascii_case(b"MIN") {
+                Aggregate::Min
+            } else if v.eq_ignore_ascii_case(b"MAX") {
+                Aggregate::Max
+            } else {
+                return RespValue::error(ERR_SYNTAX);
+            };
+            j += 2;
+        } else if matches!(output, Output::Reply) && a.eq_ignore_ascii_case(b"WITHSCORES") {
+            withscores = true;
+            j += 1;
+        } else if card_only && remaining >= 2 && a.eq_ignore_ascii_case(b"LIMIT") {
+            limit = match super::parse::int(&ctx.args[j + 1]) {
+                Some(v) if v >= 0 => v as usize,
+                _ => return RespValue::error("ERR LIMIT can't be negative"),
+            };
+            j += 2;
+        } else {
+            return RespValue::error(ERR_SYNTAX);
         }
-        i += 1;
     }
 
-    let mut sets: Vec<SortedSetData> = Vec::new();
-    for key in &keys {
-        sets.push(match collect_zset(ctx, key) {
-            Ok(z) => z,
-            Err(e) => return e,
-        });
+    // Redis processes union/intersection inputs from the smallest up.
+    if op != SetOp::Diff {
+        sources.sort_by_key(|s| s.items.len());
     }
 
-    let mut result = SortedSetData::new();
-
+    let mut result: HashMap<Bytes, f64> = HashMap::new();
     match op {
-        SetOp::Union => {
-            for (idx, set) in sets.iter().enumerate() {
-                for (member, &score) in &set.members {
-                    let weighted = score * weights[idx];
-                    let existing = result.score(member);
-                    let new_score = match existing {
-                        Some(e) => aggregate.apply(e, weighted),
-                        None => weighted,
-                    };
-                    result.insert(member.clone(), new_score);
-                }
-            }
-        }
         SetOp::Inter => {
-            if !sets.is_empty() {
-                let first = &sets[0];
-                for (member, &score) in &first.members {
-                    let mut combined = score * weights[0];
-                    let mut in_all = true;
-                    for (idx, set) in sets.iter().enumerate().skip(1) {
-                        match set.score(member) {
-                            Some(s) => combined = aggregate.apply(combined, s * weights[idx]),
-                            None => {
-                                in_all = false;
-                                break;
-                            }
+            let (head, rest) = sources.split_first().expect("setnum >= 1");
+            let mut count = 0usize;
+            for (m, &s) in &head.items {
+                let mut score = head.weighted(s);
+                let mut all = true;
+                for other in rest {
+                    match other.items.get(m) {
+                        Some(&os) => score = aggregate.apply(score, other.weighted(os)),
+                        None => {
+                            all = false;
+                            break;
                         }
                     }
-                    if in_all {
-                        result.insert(member.clone(), combined);
+                }
+                if !all {
+                    continue;
+                }
+                if card_only {
+                    count += 1;
+                    if limit > 0 && count >= limit {
+                        break;
                     }
+                } else {
+                    result.insert(m.clone(), score);
+                }
+            }
+            if card_only {
+                return RespValue::integer(count as i64);
+            }
+        }
+        SetOp::Union => {
+            for src in &sources {
+                for (m, &s) in &src.items {
+                    let v = src.weighted(s);
+                    result
+                        .entry(m.clone())
+                        .and_modify(|cur| *cur = aggregate.apply(*cur, v))
+                        .or_insert(v);
                 }
             }
         }
         SetOp::Diff => {
-            if let Some(first) = sets.first() {
-                for (member, &score) in &first.members {
-                    let in_others = sets[1..].iter().any(|s| s.score(member).is_some());
-                    if !in_others {
-                        result.insert(member.clone(), score * weights[0]);
-                    }
+            let (head, rest) = sources.split_first().expect("setnum >= 1");
+            for (m, &s) in &head.items {
+                if !rest.iter().any(|o| o.items.contains_key(m)) {
+                    result.insert(m.clone(), s);
                 }
             }
         }
     }
 
-    let items: Vec<(Bytes, f64)> = result.range_by_index(0, -1);
-    format_zset_response(items, withscores)
+    let mut zset = SortedSetData::new();
+    for (m, s) in result {
+        zset.insert(m, s);
+    }
+    match output {
+        Output::Store(dst) => {
+            let n = zset.len() as i64;
+            ctx.db().store_result(dst, RedisObject::SortedSet(zset));
+            RespValue::integer(n)
+        }
+        _ => format_items(
+            zset.scores
+                .iter()
+                .map(|k| (k.member.clone(), k.score))
+                .collect(),
+            withscores,
+        ),
+    }
+}
+
+pub fn cmd_zunionstore(ctx: &mut CommandContext) -> RespValue {
+    let dst = ctx.args[1].clone();
+    zsetop_generic(ctx, 2, SetOp::Union, Output::Store(dst), "zunionstore")
+}
+
+pub fn cmd_zinterstore(ctx: &mut CommandContext) -> RespValue {
+    let dst = ctx.args[1].clone();
+    zsetop_generic(ctx, 2, SetOp::Inter, Output::Store(dst), "zinterstore")
+}
+
+pub fn cmd_zdiffstore(ctx: &mut CommandContext) -> RespValue {
+    let dst = ctx.args[1].clone();
+    zsetop_generic(ctx, 2, SetOp::Diff, Output::Store(dst), "zdiffstore")
+}
+
+pub fn cmd_zunion(ctx: &mut CommandContext) -> RespValue {
+    zsetop_generic(ctx, 1, SetOp::Union, Output::Reply, "zunion")
+}
+
+pub fn cmd_zinter(ctx: &mut CommandContext) -> RespValue {
+    zsetop_generic(ctx, 1, SetOp::Inter, Output::Reply, "zinter")
+}
+
+pub fn cmd_zdiff(ctx: &mut CommandContext) -> RespValue {
+    zsetop_generic(ctx, 1, SetOp::Diff, Output::Reply, "zdiff")
 }
 
 pub fn cmd_zintercard(ctx: &mut CommandContext) -> RespValue {
-    let range = match super::parse::numkeys(&ctx.args, 1) {
-        Ok(r) => r,
-        Err(e) => return e,
-    };
-    let keys: Vec<Bytes> = ctx.args[range.clone()].to_vec();
-
-    let mut limit = 0usize;
-    let mut i = range.end;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_ascii_uppercase();
-        if opt == "LIMIT" && i + 1 < ctx.args.len() {
-            limit = match super::parse::int(&ctx.args[i + 1]) {
-                Some(v) if v >= 0 => v as usize,
-                _ => return RespValue::error("ERR LIMIT can't be negative"),
-            };
-            i += 2;
-        } else {
-            return RespValue::error("ERR syntax error");
-        }
-    }
-
-    let mut sets: Vec<SortedSetData> = Vec::new();
-    for key in &keys {
-        sets.push(match collect_zset(ctx, key) {
-            Ok(z) => z,
-            Err(e) => return e,
-        });
-    }
-
-    if sets.is_empty() {
-        return RespValue::integer(0);
-    }
-
-    let first = &sets[0];
-    let mut count = 0usize;
-    for member in first.members.keys() {
-        let in_all = sets[1..].iter().all(|s| s.score(member).is_some());
-        if in_all {
-            count += 1;
-            if limit > 0 && count >= limit {
-                break;
-            }
-        }
-    }
-
-    RespValue::integer(count as i64)
+    zsetop_generic(ctx, 1, SetOp::Inter, Output::Card, "zintercard")
 }
 
-pub fn cmd_zmpop(ctx: &mut CommandContext) -> RespValue {
-    let numkeys = match super::parse::usize_(&ctx.args[1]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if ctx.args.len() < 2 + numkeys + 1 {
-        return RespValue::wrong_arity("zmpop");
-    }
-
-    let keys: Vec<Bytes> = ctx.args[2..2 + numkeys].to_vec();
-    let direction = String::from_utf8_lossy(&ctx.args[2 + numkeys]).to_uppercase();
-
-    let mut count = 1usize;
-    let mut i = 3 + numkeys;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        if opt == "COUNT" {
-            i += 1;
-            if i < ctx.args.len() {
-                count = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(1);
-            }
+    fn zset(items: &[(&str, f64)]) -> SortedSetData {
+        let mut z = SortedSetData::new();
+        for (m, s) in items {
+            z.insert(Bytes::from(m.to_string()), *s);
         }
-        i += 1;
+        z
     }
 
-    for key in &keys {
-        match get_zset_mut(ctx, key) {
-            Ok(Some(zset)) => {
-                if zset.is_empty() {
-                    continue;
-                }
-                let mut results = Vec::new();
-                for _ in 0..count {
-                    let item = match direction.as_str() {
-                        "MIN" => zset.pop_min(),
-                        "MAX" => zset.pop_max(),
-                        _ => return RespValue::error("ERR syntax error"),
-                    };
-                    match item {
-                        // Redis replies with [member, score] pairs.
-                        Some((member, score)) => results.push(RespValue::array(vec![
-                            RespValue::bulk_string(member),
-                            RespValue::bulk_string(Bytes::from(format!("{}", score))),
-                        ])),
-                        None => break,
-                    }
-                }
-                cleanup_empty_zset(ctx, key);
-                return RespValue::array(vec![
-                    RespValue::bulk_string(key.clone()),
-                    RespValue::array(results),
-                ]);
-            }
-            Ok(None) => continue,
-            Err(e) => return e,
-        }
+    fn members<'a>(it: impl Iterator<Item = &'a ScoreKey>) -> Vec<String> {
+        it.map(|k| String::from_utf8_lossy(&k.member).to_string())
+            .collect()
     }
 
-    RespValue::NullArray
-}
-
-// === Blocking sorted set stubs (non-blocking immediate check) ===
-
-pub fn cmd_bzpopmin(ctx: &mut CommandContext) -> RespValue {
-    // Non-blocking stub: check keys immediately, ignore timeout
-    let keys: Vec<Bytes> = ctx.args[1..ctx.args.len() - 1].to_vec();
-
-    for key in &keys {
-        match get_zset_mut(ctx, key) {
-            Ok(Some(zset)) => {
-                if let Some((member, score)) = zset.pop_min() {
-                    cleanup_empty_zset(ctx, key);
-                    return RespValue::array(vec![
-                        RespValue::bulk_string(key.clone()),
-                        RespValue::bulk_string(member),
-                        RespValue::bulk_string(Bytes::from(format!("{}", score))),
-                    ]);
-                }
-            }
-            Ok(None) => continue,
-            Err(e) => return e,
-        }
+    #[test]
+    fn score_ranges() {
+        let z = zset(&[("a", 1.0), ("b", 2.0), ("c", 3.0), ("d", 3.0)]);
+        let r = ScoreRange::parse(b"(1", b"3").unwrap();
+        assert_eq!(members(r.iter(&z, false)), ["b", "c", "d"]);
+        assert_eq!(members(r.iter(&z, true)), ["d", "c", "b"]);
+        let r = ScoreRange::parse(b"-inf", b"(3").unwrap();
+        assert_eq!(members(r.iter(&z, true)), ["b", "a"]);
+        assert!(ScoreRange::parse(b"1", b"nan").is_err());
+        assert!(ScoreRange::parse(b"x", b"1").is_err());
     }
 
-    RespValue::NullArray
-}
-
-pub fn cmd_bzpopmax(ctx: &mut CommandContext) -> RespValue {
-    // Non-blocking stub: check keys immediately, ignore timeout
-    let keys: Vec<Bytes> = ctx.args[1..ctx.args.len() - 1].to_vec();
-
-    for key in &keys {
-        match get_zset_mut(ctx, key) {
-            Ok(Some(zset)) => {
-                if let Some((member, score)) = zset.pop_max() {
-                    cleanup_empty_zset(ctx, key);
-                    return RespValue::array(vec![
-                        RespValue::bulk_string(key.clone()),
-                        RespValue::bulk_string(member),
-                        RespValue::bulk_string(Bytes::from(format!("{}", score))),
-                    ]);
-                }
-            }
-            Ok(None) => continue,
-            Err(e) => return e,
-        }
+    #[test]
+    fn lex_ranges() {
+        let z = zset(&[("a", 0.0), ("b", 0.0), ("c", 0.0), ("d", 0.0)]);
+        let lr = |a: &str, b: &str| {
+            LexRange::parse(&Bytes::from(a.to_string()), &Bytes::from(b.to_string())).unwrap()
+        };
+        assert_eq!(members(lr("[b", "(d").iter(&z, false)), ["b", "c"]);
+        assert_eq!(members(lr("-", "+").iter(&z, true)), ["d", "c", "b", "a"]);
+        assert!(members(lr("+", "-").iter(&z, false)).is_empty());
+        assert!(LexRange::parse(&Bytes::from("foo"), &Bytes::from("+")).is_err());
     }
 
-    RespValue::NullArray
-}
-
-pub fn cmd_bzmpop(ctx: &mut CommandContext) -> RespValue {
-    // Non-blocking stub: ignore timeout (first arg), then delegate to zmpop logic
-    // BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]
-    if ctx.args.len() < 4 {
-        return RespValue::wrong_arity("bzmpop");
-    }
-
-    let numkeys = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-
-    if ctx.args.len() < 3 + numkeys + 1 {
-        return RespValue::wrong_arity("bzmpop");
-    }
-
-    let keys: Vec<Bytes> = ctx.args[3..3 + numkeys].to_vec();
-    let direction = String::from_utf8_lossy(&ctx.args[3 + numkeys]).to_uppercase();
-
-    let mut count = 1usize;
-    let mut i = 4 + numkeys;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        if opt == "COUNT" {
-            i += 1;
-            if i < ctx.args.len() {
-                count = String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(1);
-            }
-        }
-        i += 1;
-    }
-
-    for key in &keys {
-        match get_zset_mut(ctx, key) {
-            Ok(Some(zset)) => {
-                if zset.is_empty() {
-                    continue;
-                }
-                let mut results = Vec::new();
-                for _ in 0..count {
-                    let item = match direction.as_str() {
-                        "MIN" => zset.pop_min(),
-                        "MAX" => zset.pop_max(),
-                        _ => return RespValue::error("ERR syntax error"),
-                    };
-                    match item {
-                        // Redis replies with [member, score] pairs.
-                        Some((member, score)) => results.push(RespValue::array(vec![
-                            RespValue::bulk_string(member),
-                            RespValue::bulk_string(Bytes::from(format!("{}", score))),
-                        ])),
-                        None => break,
-                    }
-                }
-                cleanup_empty_zset(ctx, key);
-                return RespValue::array(vec![
-                    RespValue::bulk_string(key.clone()),
-                    RespValue::array(results),
-                ]);
-            }
-            Ok(None) => continue,
-            Err(e) => return e,
-        }
-    }
-
-    RespValue::NullArray
-}
-
-// ============================================================
-// ZRANGEBYLEX / ZREVRANGEBYLEX -- deprecated wrappers
-// ============================================================
-
-pub fn cmd_zrangebylex(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-
-    let mut i = 4;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        if opt == "LIMIT" {
-            i += 1;
-            if i + 1 >= ctx.args.len() {
-                return RespValue::error("ERR syntax error");
-            }
-            limit_offset = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-            i += 1;
-            limit_count = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-        }
-        i += 1;
-    }
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let all = zset.range_by_index(0, -1);
-            let mut items: Vec<(Bytes, f64)> = all
-                .into_iter()
-                .filter(|(m, _)| lex_in_range(m, &min_str, &max_str))
-                .collect();
-            if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-                items = items.into_iter().skip(offset).take(count).collect();
-            }
-            format_zset_response(items, false)
-        }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zrevrangebylex(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let max_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let min_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-
-    let mut i = 4;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        if opt == "LIMIT" {
-            i += 1;
-            if i + 1 >= ctx.args.len() {
-                return RespValue::error("ERR syntax error");
-            }
-            limit_offset = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-            i += 1;
-            limit_count = Some(String::from_utf8_lossy(&ctx.args[i]).parse().unwrap_or(0));
-        }
-        i += 1;
-    }
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let all = zset.range_by_index(0, -1);
-            let mut items: Vec<(Bytes, f64)> = all
-                .into_iter()
-                .filter(|(m, _)| lex_in_range(m, &min_str, &max_str))
-                .collect();
-            items.reverse();
-            if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-                items = items.into_iter().skip(offset).take(count).collect();
-            }
-            format_zset_response(items, false)
-        }
-        Ok(None) => RespValue::array(vec![]),
-        Err(e) => e,
-    }
-}
-
-// ============================================================
-// ZREMRANGEBYLEX / ZREMRANGEBYRANK / ZREMRANGEBYSCORE
-// ============================================================
-
-pub fn cmd_zremrangebylex(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let to_remove: Vec<Bytes> = zset
-                .range_by_index(0, -1)
-                .into_iter()
-                .filter(|(m, _)| lex_in_range(m, &min_str, &max_str))
-                .map(|(m, _)| m)
-                .collect();
-            let count = to_remove.len() as i64;
-            if let Ok(Some(zset)) = get_zset_mut(ctx, &key) {
-                for m in &to_remove {
-                    zset.remove(m);
-                }
-            }
-            cleanup_empty_zset(ctx, &key);
-            RespValue::integer(count)
-        }
-        Ok(None) => RespValue::integer(0),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zremrangebyrank(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let start = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    let stop = match super::parse::int(&ctx.args[3]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let items = zset.range_by_index(start, stop);
-            let to_remove: Vec<Bytes> = items.into_iter().map(|(m, _)| m).collect();
-            let count = to_remove.len() as i64;
-            if let Ok(Some(zset)) = get_zset_mut(ctx, &key) {
-                for m in &to_remove {
-                    zset.remove(m);
-                }
-            }
-            cleanup_empty_zset(ctx, &key);
-            RespValue::integer(count)
-        }
-        Ok(None) => RespValue::integer(0),
-        Err(e) => e,
-    }
-}
-
-pub fn cmd_zremrangebyscore(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let min_str = String::from_utf8_lossy(&ctx.args[2]).to_string();
-    let max_str = String::from_utf8_lossy(&ctx.args[3]).to_string();
-
-    let (min, min_incl) = match parse_score_bound(&min_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-    let (max, max_incl) = match parse_score_bound(&max_str) {
-        Some(v) => v,
-        None => return RespValue::error("ERR min or max is not a float"),
-    };
-
-    match get_zset(ctx, &key) {
-        Ok(Some(zset)) => {
-            let items = zset.range_by_score_bounded(min, min_incl, max, max_incl);
-            let to_remove: Vec<Bytes> = items.into_iter().map(|(m, _)| m).collect();
-            let count = to_remove.len() as i64;
-            if let Ok(Some(zset)) = get_zset_mut(ctx, &key) {
-                for m in &to_remove {
-                    zset.remove(m);
-                }
-            }
-            cleanup_empty_zset(ctx, &key);
-            RespValue::integer(count)
-        }
-        Ok(None) => RespValue::integer(0),
-        Err(e) => e,
+    #[test]
+    fn rank_bounds_match_redis() {
+        assert_eq!(rank_bounds(4, 0, -1), Some((0, 3)));
+        assert_eq!(rank_bounds(4, 0, -5), None);
+        assert_eq!(rank_bounds(4, 5, -1), None);
+        assert_eq!(rank_bounds(4, -10, 1), Some((0, 1)));
+        assert_eq!(rank_bounds(4, 2, 100), Some((2, 3)));
     }
 }

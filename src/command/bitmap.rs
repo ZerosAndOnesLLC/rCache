@@ -60,8 +60,9 @@ pub fn cmd_setbit(ctx: &mut CommandContext) -> RespValue {
         data[byte_idx] &= !(1 << bit_idx);
     }
 
-    ctx.db()
-        .set_keep_ttl(key, RedisObject::String(Bytes::from(data)));
+    let db = ctx.db();
+    db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
+    db.mark_raw_string(&key);
     RespValue::integer(old_bit as i64)
 }
 

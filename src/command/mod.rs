@@ -19,6 +19,7 @@ mod scan;
 pub(crate) mod scripting;
 pub(crate) mod server_cmds;
 mod set;
+mod sort;
 mod sorted_set;
 mod stream;
 mod strings;

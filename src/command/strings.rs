@@ -260,7 +260,10 @@ pub fn cmd_decrby(ctx: &mut CommandContext) -> RespValue {
         Ok(v) => v,
         Err(e) => return e,
     };
-    incr_by(ctx, -delta)
+    match delta.checked_neg() {
+        Some(d) => incr_by(ctx, d),
+        None => RespValue::error("ERR decrement would overflow"),
+    }
 }
 
 fn incr_by(ctx: &mut CommandContext, delta: i64) -> RespValue {
@@ -306,21 +309,10 @@ pub fn cmd_incrbyfloat(ctx: &mut CommandContext) -> RespValue {
         return RespValue::error("ERR increment would produce NaN or Infinity");
     }
 
-    let s = format_float(new_val);
+    let s = super::parse::format_human_float(new_val);
     let db = ctx.db();
     db.set_keep_ttl(key, RedisObject::String(Bytes::from(s.clone())));
     RespValue::bulk_string(Bytes::from(s))
-}
-
-fn format_float(f: f64) -> String {
-    if f == f.trunc() && f.abs() < 1e17 {
-        // Print as integer-like if it's a whole number
-        let s = format!("{:.1}", f);
-        // But Redis uses up to 17 significant digits
-        s
-    } else {
-        format!("{}", f)
-    }
 }
 
 pub fn cmd_append(ctx: &mut CommandContext) -> RespValue {
@@ -333,7 +325,8 @@ pub fn cmd_append(ctx: &mut CommandContext) -> RespValue {
             let mut new_val = existing.to_vec();
             new_val.extend_from_slice(&append_value);
             let len = new_val.len() as i64;
-            db.set_keep_ttl(key, RedisObject::String(Bytes::from(new_val)));
+            db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(new_val)));
+            db.mark_raw_string(&key);
             RespValue::integer(len)
         }
         Some(_) => RespValue::wrong_type(),
@@ -397,11 +390,24 @@ pub fn cmd_getrange(ctx: &mut CommandContext) -> RespValue {
 
 pub fn cmd_setrange(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
-    let offset = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
+    let offset = match super::parse::int(&ctx.args[2]) {
+        Some(v) if v >= 0 => v as usize,
+        Some(_) => return RespValue::error("ERR offset is out of range"),
         None => return RespValue::error("ERR value is not an integer or out of range"),
     };
     let value = ctx.args[3].clone();
+
+    let db = ctx.db();
+    let existing = match db.get(&key) {
+        Some(RedisObject::String(b)) => Some(b),
+        Some(_) => return RespValue::wrong_type(),
+        None => None,
+    };
+    // Setting nothing changes nothing: no key is created and an existing
+    // value keeps its encoding.
+    if value.is_empty() {
+        return RespValue::integer(existing.map_or(0, |b| b.len() as i64));
+    }
 
     // Cap the resulting length at Redis's 512 MB string limit to prevent an
     // attacker-controlled offset from forcing a huge allocation, and to avoid
@@ -416,20 +422,15 @@ pub fn cmd_setrange(ctx: &mut CommandContext) -> RespValue {
         }
     };
 
-    let db = ctx.db();
-    let mut existing = match db.get(&key) {
-        Some(RedisObject::String(b)) => b.to_vec(),
-        Some(_) => return RespValue::wrong_type(),
-        None => Vec::new(),
-    };
-
-    if needed > existing.len() {
-        existing.resize(needed, 0);
+    let mut buf = existing.map(|b| b.to_vec()).unwrap_or_default();
+    if needed > buf.len() {
+        buf.resize(needed, 0);
     }
-    existing[offset..offset + value.len()].copy_from_slice(&value);
-    let len = existing.len() as i64;
+    buf[offset..offset + value.len()].copy_from_slice(&value);
+    let len = buf.len() as i64;
     let db = ctx.db();
-    db.set_keep_ttl(key, RedisObject::String(Bytes::from(existing)));
+    db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(buf)));
+    db.mark_raw_string(&key);
     RespValue::integer(len)
 }
 

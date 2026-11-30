@@ -3,6 +3,13 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::time::Instant;
 
+/// High bit of a key's version: its string value was last written by a
+/// command that leaves Redis' string object unencoded (APPEND, SETRANGE,
+/// SETBIT, ...), so OBJECT ENCODING reports `raw` whatever the content.
+/// Stored in the version map so plain GET/SET pay nothing for it: every
+/// write assigns a fresh version, which clears the flag.
+const RAW_STRING: u64 = 1 << 63;
+
 /// Initial LFU counter value for new keys (matches Redis LFU_INIT_VAL).
 const LFU_INIT_VAL: u8 = 5;
 
@@ -146,6 +153,19 @@ impl Database {
         if !self.watched.is_empty() && self.watched.contains_key(key) {
             self.ready.push(key.clone());
         }
+    }
+
+    /// Mark the string at `key` as raw-encoded (see `RAW_STRING`). Call after
+    /// the write that produced it.
+    pub fn mark_raw_string(&mut self, key: &Bytes) {
+        if self.data.contains_key(key) {
+            *self.versions.entry(key.clone()).or_insert(0) |= RAW_STRING;
+        }
+    }
+
+    /// Whether the string at `key` was marked raw by `mark_raw_string`.
+    pub fn is_raw_string(&self, key: &Bytes) -> bool {
+        self.versions.get(key).is_some_and(|v| v & RAW_STRING != 0)
     }
 
     /// Monotonic key version. Returns None if the key doesn't exist.
@@ -451,8 +471,12 @@ impl Database {
             self.touch_lru(&to);
             self.touch_lfu(&to);
             // The destination changed: WATCH and blocked clients must see it.
+            let raw = self.is_raw_string(from);
             self.versions.remove(from);
             self.bump_version(&to);
+            if raw {
+                self.mark_raw_string(&to);
+            }
             true
         } else {
             false
@@ -499,6 +523,8 @@ impl Database {
             // [C4] Remove old destination's lru/lfu entries if replacing
             self.lru_map.remove(&to);
             self.lfu_map.remove(&to);
+            // The copy carries the source's TTL, not the replaced key's.
+            self.expires.remove(&to);
             // [C3] Add new destination's memory
             let new_size = to.len() + value.estimate_memory() + 64;
             self.used_memory += new_size;
@@ -509,7 +535,11 @@ impl Database {
             // [C4] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
+            let raw = self.is_raw_string(from);
             self.bump_version(&to);
+            if raw {
+                self.mark_raw_string(&to);
+            }
             true
         } else {
             false
@@ -694,7 +724,30 @@ pub fn glob_match(pattern: &str, input: &str) -> bool {
     glob_match_inner(&pat, &inp)
 }
 
+/// Redis' matcher recurses once per `*` group and gives up (no match) past
+/// 1000 levels, to protect against abusive patterns. For patterns with that
+/// many groups, return each `*` position's group number so the iterative
+/// matcher can reproduce the cut-off.
+fn star_groups(pat: &[char]) -> Option<Vec<u32>> {
+    const MAX_NESTING: usize = 1000;
+    if pat.iter().filter(|c| **c == '*').count() <= MAX_NESTING {
+        return None;
+    }
+    let mut ranks = vec![0u32; pat.len()];
+    let mut n = 0u32;
+    for i in 0..pat.len() {
+        if pat[i] == '*' {
+            if i == 0 || pat[i - 1] != '*' {
+                n += 1;
+            }
+            ranks[i] = n;
+        }
+    }
+    Some(ranks)
+}
+
 fn glob_match_inner(pat: &[char], inp: &[char]) -> bool {
+    let ranks = star_groups(pat);
     let mut pi = 0;
     let mut ii = 0;
     let mut star_pi = None;
@@ -705,6 +758,12 @@ fn glob_match_inner(pat: &[char], inp: &[char]) -> bool {
             pi += 1;
             ii += 1;
         } else if pi < pat.len() && pat[pi] == '*' {
+            if let Some(r) = &ranks
+                && r[pi] > 1000
+                && pat[pi..].iter().any(|c| *c != '*')
+            {
+                return false;
+            }
             star_pi = Some(pi);
             star_ii = Some(ii);
             pi += 1;
@@ -799,6 +858,9 @@ mod tests {
 
     #[test]
     fn test_glob_match() {
+        let deep = "*?".repeat(2000);
+        assert!(!glob_match(&deep, &"a".repeat(2000)));
+        assert!(glob_match(&deep[..200], &"a".repeat(200)));
         assert!(glob_match("*", "anything"));
         assert!(glob_match("h?llo", "hello"));
         assert!(glob_match("h?llo", "hallo"));

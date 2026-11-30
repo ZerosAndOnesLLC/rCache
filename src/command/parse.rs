@@ -81,3 +81,99 @@ pub fn numkeys(
     }
     Ok(first..first + n)
 }
+
+/// Format a float the way INCRBYFLOAT / HINCRBYFLOAT reply: plain decimal
+/// (no exponent), no trailing `.0`, and never a negative zero.
+pub fn format_human_float(f: f64) -> String {
+    if f == 0.0 {
+        return "0".to_string();
+    }
+    format!("{}", f)
+}
+
+/// Format a double the way Redis replies with one (`d2string`): `inf`,
+/// `-inf`, `nan`, `-0`, integers without a fraction, otherwise the shortest
+/// round-trip digits, switching to scientific notation like `fpconv_dtoa`.
+pub fn format_double(f: f64) -> String {
+    if f.is_nan() {
+        return "nan".to_string();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "inf" } else { "-inf" }.to_string();
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0" } else { "0" }.to_string();
+    }
+    // double2ll: exact integers within +/- LLONG_MAX/2 print as integers.
+    const HALF: f64 = (i64::MAX / 2) as f64;
+    if (-HALF..=HALF).contains(&f) && f.fract() == 0.0 {
+        return (f as i64).to_string();
+    }
+    // Shortest round-trip digits and the decimal exponent.
+    let sci = format!("{:e}", f.abs());
+    let (mantissa, exp10) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp10: i32 = exp10.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let ndigits = digits.len() as i32;
+    let k = exp10 - (ndigits - 1);
+    let exp = exp10.abs();
+    let mut out = String::with_capacity(32);
+    if f < 0.0 {
+        out.push('-');
+    }
+    if k >= 0 && exp < ndigits + 7 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', k as usize));
+    } else if k < 0 && (k > -7 || exp < 4) {
+        let offset = ndigits + k;
+        if offset <= 0 {
+            out.push_str("0.");
+            out.extend(std::iter::repeat_n('0', (-offset) as usize));
+            out.push_str(&digits);
+        } else {
+            out.push_str(&digits[..offset as usize]);
+            out.push('.');
+            out.push_str(&digits[offset as usize..]);
+        }
+    } else {
+        let nd = (ndigits as usize).min(if f < 0.0 { 17 } else { 18 });
+        out.push_str(&digits[..1]);
+        if nd > 1 {
+            out.push('.');
+            out.push_str(&digits[1..nd]);
+        }
+        out.push('e');
+        out.push(if exp10 < 0 { '-' } else { '+' });
+        out.push_str(&exp.to_string());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubles_format_like_redis() {
+        assert_eq!(format_double(1.5), "1.5");
+        assert_eq!(format_double(3.0), "3");
+        assert_eq!(format_double(-0.0), "-0");
+        assert_eq!(format_double(f64::INFINITY), "inf");
+        assert_eq!(format_double(f64::MAX), "1.7976931348623157e+308");
+        assert_eq!(format_double(0.0001), "0.0001");
+        assert_eq!(format_double(1e-7), "1e-7");
+        assert_eq!(format_double(1.5e-7), "1.5e-7");
+        assert_eq!(format_double(1e20), "1e+20");
+        assert_eq!(format_double(1e30), "1e+30");
+        assert_eq!(format_double(123456.789), "123456.789");
+        assert_eq!(format_double(-2.5), "-2.5");
+    }
+
+    #[test]
+    fn human_floats() {
+        assert_eq!(format_human_float(34359738368.0), "34359738368");
+        assert_eq!(format_human_float(-0.0), "0");
+        assert_eq!(format_human_float(1.9), "1.9");
+        assert_eq!(format_human_float(5e-7), "0.0000005");
+    }
+}
