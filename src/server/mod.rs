@@ -1,10 +1,11 @@
 mod acl_clients;
+pub(crate) mod admission;
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
 mod client_filter;
 pub(crate) mod clients;
 mod connection;
-mod info;
+pub(crate) mod info;
 pub(crate) mod listener;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
@@ -161,6 +162,17 @@ impl SharedState {
         self.commands_processed.store(0, Ordering::Relaxed);
         self.connections_total.store(0, Ordering::Relaxed);
         crate::command::acl::reset_counts();
+        for counter in [
+            &admission::REJECTED,
+            &admission::REJECTED_PRIORITY,
+            &clients::NET_INPUT_BYTES,
+            &clients::NET_OUTPUT_BYTES,
+            &clients::EVICTED_CLIENTS,
+            &clients::OBUF_DISCONNECTIONS,
+            &clients::QBUF_LIMIT_DISCONNECTIONS,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
         self.store.lock().await.reset_stats();
     }
 
@@ -304,6 +316,19 @@ impl Server {
                 tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
+                // Evict in the background too, so memory goes back under
+                // maxmemory without waiting for a command (e.g. after a
+                // CLIENT PAUSE, during which nothing is evicted).
+                let rc = crate::runtime_config::get();
+                if rc.maxmemory() > 0 && expire_state.active_pause().is_none() {
+                    let _ = store.check_memory_limit(
+                        rc.maxmemory(),
+                        &rc.maxmemory_policy(),
+                        rc.maxmemory_samples(),
+                        rc.lfu_log_factor(),
+                        rc.lfu_decay_time(),
+                    );
+                }
                 crate::notification::flush(&expire_state, &mut store).await;
                 tracking::process(&expire_state, &mut store, None);
                 if expire_state.aof_active {
@@ -324,8 +349,6 @@ impl Server {
             }
         });
 
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.config.maxclients));
-
         // Start TLS listener if configured
         if let Some(tls_port) = self.config.tls_port {
             let cert_file = self
@@ -345,7 +368,6 @@ impl Server {
             tracing::info!("TLS listening on {}", tls_addr);
 
             let tls_state = Arc::clone(&state);
-            let tls_semaphore = Arc::clone(&semaphore);
             tokio::spawn(async move {
                 loop {
                     let (socket, addr) = match tls_listener.accept().await {
@@ -365,18 +387,16 @@ impl Server {
                         continue;
                     }
 
-                    let permit = match tls_semaphore.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            tracing::warn!("Max clients reached, rejecting TLS {}", addr);
-                            continue;
-                        }
+                    // Refused before the handshake: the client just sees
+                    // the connection drop (as with Valkey over TLS).
+                    let Some(slot) = admission::admit(&state, addr.ip()) else {
+                        tracing::warn!("Max clients reached, rejecting TLS {}", addr);
+                        continue;
                     };
 
                     let acceptor = tls_acceptor.clone();
                     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
                     state.connections_total.fetch_add(1, Ordering::Relaxed);
-                    state.connected_clients.fetch_add(1, Ordering::Relaxed);
 
                     tokio::spawn(async move {
                         // Bound the TLS handshake so a client that completes TCP
@@ -401,6 +421,7 @@ impl Server {
                                     Some(addr),
                                     local,
                                 );
+                                conn.set_priority(slot.priority);
                                 if let Err(e) = conn.handle().await {
                                     tracing::debug!("TLS connection {} error: {}", addr, e);
                                 }
@@ -412,8 +433,7 @@ impl Server {
                                 tracing::debug!("TLS handshake timed out from {}", addr);
                             }
                         }
-                        state.connected_clients.fetch_sub(1, Ordering::Relaxed);
-                        drop(permit);
+                        drop(slot);
                         tracing::debug!("TLS connection {} closed", addr);
                     });
                 }
@@ -421,7 +441,7 @@ impl Server {
         }
 
         // Client listeners; CONFIG SET port/bind replaces them at runtime.
-        let listeners = listener::Listeners::start(&state, semaphore, listeners)?;
+        let listeners = listener::Listeners::start(&state, listeners)?;
         crate::runtime_config::set_listen_hook(Box::new(move |bind: &str, port: u16| {
             listeners.rebind(bind, port).map_err(|e| {
                 tracing::warn!("CONFIG SET could not listen on {}:{}: {}", bind, port, e);

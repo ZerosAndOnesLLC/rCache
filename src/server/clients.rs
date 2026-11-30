@@ -28,6 +28,7 @@ pub mod flag {
     pub const READONLY: u32 = 1 << 8; // r
     pub const TRACKING_BCAST: u32 = 1 << 9; // B
     pub const CLOSE_AFTER_REPLY: u32 = 1 << 10; // c
+    pub const PRIORITY: u32 = 1 << 11; // H
 }
 
 /// Flags in CLIENT LIST order.
@@ -43,6 +44,7 @@ const FLAG_LETTERS: &[(u32, char)] = &[
     (flag::READONLY, 'r'),
     (flag::NO_EVICT, 'e'),
     (flag::NO_TOUCH, 'T'),
+    (flag::PRIORITY, 'H'),
 ];
 
 /// Client capabilities (CLIENT CAPA).
@@ -412,6 +414,10 @@ impl ClientHandle {
 /// stats `client_output_buffer_limit_disconnections`).
 pub static OBUF_DISCONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
+/// DEBUG PAUSE-CRON: the clients cron (and idle query-buffer release) is
+/// paused.
+pub static CRON_PAUSED: AtomicBool = AtomicBool::new(false);
+
 /// Bytes read from / written to clients (INFO stats total_net_*_bytes).
 pub static NET_INPUT_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static NET_OUTPUT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -500,6 +506,9 @@ impl ClientRegistry {
     /// memory and enforce soft output-buffer limits of clients whose output
     /// is stuck.
     pub fn cron(&self) {
+        if CRON_PAUSED.load(Ordering::Relaxed) {
+            return;
+        }
         for h in self.all() {
             h.recheck_obuf_limit();
             if !h.is_killed() {

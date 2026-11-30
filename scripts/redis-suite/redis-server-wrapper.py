@@ -39,6 +39,11 @@ DIRECT = {
 }
 
 
+# Directives not passed on: the wrapper handles them, or they only matter to
+# the real server's process management.
+SKIP = {"dir", "user", "daemonize", "pidfile", "logfile", "include", "loadmodule"}
+
+
 def parse_config(lines):
     out = []
     for line in lines:
@@ -84,6 +89,10 @@ def main():
             flags += ["--user", " ".join(vals)]
         elif name in DIRECT and vals:
             flags += [DIRECT[name], " ".join(vals)]
+        elif name not in SKIP:
+            # Any other parameter: rCache applies it like CONFIG SET (and
+            # ignores ones it doesn't know).
+            flags += ["--" + name, " ".join(vals)]
     if workdir:
         os.makedirs(workdir, exist_ok=True)
         os.chdir(workdir)

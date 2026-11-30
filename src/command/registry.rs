@@ -320,7 +320,7 @@ impl CommandRegistry {
         self.register("REPLICAOF", super::replication::cmd_replicaof, 3);
         self.register("SLAVEOF", super::replication::cmd_replicaof, 3); // alias
         self.register("REPLCONF", super::replication::cmd_replconf, -1);
-        self.register("PSYNC", super::replication::cmd_psync, 3);
+        self.register("PSYNC", super::replication::cmd_psync, -3);
         self.register("WAIT", super::replication::cmd_wait, 3);
 
         // === Stream commands ===
@@ -386,11 +386,11 @@ impl CommandRegistry {
         self.register("LOLWUT", super::server_cmds::cmd_lolwut, -1);
         self.register("HELLO", super::server_cmds::cmd_hello, -1);
         self.register("RESET", super::server_cmds::cmd_reset, 1);
-        self.register("DEBUG", super::server_cmds::cmd_debug, -1);
+        self.register("DEBUG", super::server_cmds::cmd_debug, -2);
 
         // === Persistence commands ===
         self.register("SAVE", super::persistence_cmds::cmd_save, 1);
-        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, 1);
+        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, -1);
         self.register("LASTSAVE", super::persistence_cmds::cmd_lastsave, 1);
         self.register("BGREWRITEAOF", super::persistence_cmds::cmd_bgrewriteaof, 1);
 
@@ -404,7 +404,7 @@ impl CommandRegistry {
         // These are intercepted in connection.rs but registered for COMMAND INFO.
         self.register("AUTH", super::stubs::cmd_auth_stub, -2);
         self.register("MULTI", super::stubs::cmd_multi_stub, 1);
-        self.register("EXEC", super::stubs::cmd_exec_stub, 1);
+        self.register("EXEC", super::stubs::cmd_exec_stub, -1);
         self.register("DISCARD", super::stubs::cmd_discard_stub, 1);
         self.register("WATCH", super::stubs::cmd_watch_stub, -2);
         self.register("UNWATCH", super::stubs::cmd_unwatch_stub, 1);
@@ -414,7 +414,7 @@ impl CommandRegistry {
         self.register("PUNSUBSCRIBE", super::stubs::cmd_punsubscribe_stub, -1);
         self.register("PUBLISH", super::stubs::cmd_publish, 3);
         self.register("PUBSUB", super::stubs::cmd_pubsub_stub, -2);
-        self.register("QUIT", super::stubs::cmd_quit_stub, 1);
+        self.register("QUIT", super::stubs::cmd_quit_stub, -1);
 
         // === Deprecated aliases (Group 2) ===
         self.register("HMSET", super::hash::cmd_hmset, -4);
@@ -451,13 +451,14 @@ impl CommandRegistry {
         self.register("RESTORE-ASKING", super::keys::cmd_restore, -4);
         self.register("MIGRATE", super::stubs::cmd_migrate_stub, -6);
         self.register("MONITOR", super::stubs::cmd_monitor, 1);
-        self.register("WAITAOF", super::stubs::cmd_waitaof, 3);
+        self.register("WAITAOF", super::stubs::cmd_waitaof, 4);
         self.register("EVAL_RO", super::scripting::cmd_eval, -3);
         self.register("EVALSHA_RO", super::scripting::cmd_evalsha, -3);
         self.register("SPUBLISH", super::stubs::cmd_spublish, 3);
         self.register("SSUBSCRIBE", super::stubs::cmd_ssubscribe_stub, -2);
         self.register("SUNSUBSCRIBE", super::stubs::cmd_sunsubscribe_stub, -1);
         self.register("COMMANDLOG", super::commandlog::cmd_commandlog, -2);
+        self.register("HOTKEYS", super::hotkeys::cmd_hotkeys, -2);
         self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, -3);
         self.register("PFSELFTEST", super::stubs::cmd_pfselftest, 1);
         self.register("FAILOVER", super::stubs::cmd_failover, -1);

@@ -97,7 +97,8 @@ pub fn cmd_info(ctx: &mut CommandContext) -> RespValue {
 
     let info = format!(
         "# Server\r\n\
-         redis_version:7.2.0\r\n\
+         redis_version:7.2.4\r\n\
+         valkey_version:9.2.1\r\n\
          rcache_version:{}\r\n\
          redis_mode:standalone\r\n\
          os:{}\r\n\
@@ -334,14 +335,19 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
 
 /// LOLWUT command - display server art.
 pub fn cmd_lolwut(_ctx: &mut CommandContext) -> RespValue {
+    let (name, version) = crate::server::info::wire_identity();
+    let name = if name == "redis" { "Redis" } else { "Valkey" };
     let art = format!(
         "rCache v{}\n\
          ____   ____          _          \n\
          |  _ \\ / ___|__ _ ___| |__   ___ \n\
          | |_) | |   / _` / __| '_ \\ / _ \\\n\
          |  _ <| |__| (_| \\__ \\ | | |  __/\n\
-         |_| \\_\\\\____\\__,_|___/_| |_|\\___|\n",
-        env!("CARGO_PKG_VERSION")
+         |_| \\_\\\\____\\__,_|___/_| |_|\\___|\n\
+         {} ver. {}\n",
+        env!("CARGO_PKG_VERSION"),
+        name,
+        version
     );
     RespValue::bulk_string(bytes::Bytes::from(art))
 }
@@ -375,6 +381,18 @@ pub fn cmd_debug(ctx: &mut CommandContext) -> RespValue {
             RespValue::ok()
         }
         "SET-ACTIVE-EXPIRE" => RespValue::ok(),
+        // DEBUG PAUSE-CRON 0|1: stop / resume the clients cron (query
+        // buffer release, client memory accounting).
+        "PAUSE-CRON" if ctx.args.len() == 3 => match &ctx.args[2][..] {
+            b"0" | b"1" => {
+                crate::server::clients::CRON_PAUSED.store(
+                    &ctx.args[2][..] == b"1",
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                RespValue::ok()
+            }
+            _ => RespValue::error("ERR value is not an integer or out of range"),
+        },
         "JMAP" => RespValue::ok(),
         "RELOAD" => RespValue::ok(),
         "LOADAOF" => RespValue::ok(),

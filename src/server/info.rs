@@ -56,6 +56,25 @@ pub const REDIS_COMPAT_VERSION: &str = "7.2.4";
 /// Valkey release whose behaviour rCache follows.
 pub const VALKEY_COMPAT_VERSION: &str = "9.2.1";
 
+/// Name and version rCache gives in HELLO and LOLWUT: Valkey's, or with
+/// `extended-redis-compatibility yes` Redis's (as Valkey does). rCache
+/// identifies itself in INFO (`server_name`, `rcache_version`).
+pub fn wire_identity() -> (&'static str, &'static str) {
+    if redis_compat() {
+        ("redis", REDIS_COMPAT_VERSION)
+    } else {
+        ("valkey", VALKEY_COMPAT_VERSION)
+    }
+}
+
+/// `extended-redis-compatibility` is on.
+pub fn redis_compat() -> bool {
+    crate::runtime_config::get()
+        .value("extended-redis-compatibility")
+        .as_deref()
+        == Some("yes")
+}
+
 /// Resolve INFO arguments to the list of sections to print, in Redis order.
 fn wanted_sections(args: &[String]) -> Vec<&'static str> {
     if args.is_empty() {
@@ -143,7 +162,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     "# Server\r\nredis_version:{REDIS_COMPAT_VERSION}\r\nserver_name:rcache\r\n\
                      valkey_version:{VALKEY_COMPAT_VERSION}\r\nvalkey_release_stage:ga\r\nrcache_version:{}\r\n\
                      redis_git_sha1:00000000\r\nredis_git_dirty:0\r\nredis_build_id:0\r\n\
-                     server_mode:standalone\r\nredis_mode:standalone\r\nos:{} {}\r\n\
+                     {}_mode:standalone\r\nos:{} {}\r\n\
                      arch_bits:{}\r\nmonotonic_clock:POSIX clock_gettime\r\nmultiplexing_api:{}\r\n\
                      atomicvar_api:c11-builtin\r\ngcc_version:0.0.0\r\nprocess_id:{}\r\nprocess_supervised:no\r\n\
                      run_id:{}\r\ntcp_port:{}\r\nserver_time_usec:{}\r\nuptime_in_seconds:{}\r\n\
@@ -151,6 +170,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      config_file:\r\nio_threads_active:0\r\navailability_zone:{}\r\n\
                      listener0:name=tcp{},port={}\r\n",
                     env!("CARGO_PKG_VERSION"),
+                    if redis_compat() { "redis" } else { "server" },
                     std::env::consts::OS,
                     std::env::consts::ARCH,
                     usize::BITS,
@@ -196,7 +216,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 };
                 let _ = write!(
                     out,
-                    "# Clients\r\nconnected_clients:{}\r\nconnected_priority_clients:0\r\n\
+                    "# Clients\r\nconnected_clients:{}\r\nconnected_priority_clients:{}\r\n\
                      cluster_connections:0\r\nmaxclients:{}\r\n\
                      client_recent_max_input_buffer:0\r\nclient_recent_max_output_buffer:0\r\n\
                      blocked_clients:{}\r\ntracking_clients:{}\r\npubsub_clients:{}\r\n\
@@ -205,6 +225,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      total_blocking_keys_on_nokey:{}\r\npaused_reason:{reason}\r\n\
                      paused_actions:{actions}\r\npaused_timeout_milliseconds:{remaining}\r\n",
                     all.len(),
+                    super::admission::PRIORITY_CLIENTS.load(Ordering::Relaxed),
                     rc.int("maxclients"),
                     state.clients.count_flag(flag::BLOCKED),
                     state.clients.count_flag(flag::TRACKING),
@@ -262,7 +283,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     out,
                     "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
                      instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
-                     rejected_connections:0\r\nrejected_priority_connections:0\r\nsync_full:0\r\n\
+                     rejected_connections:{}\r\nrejected_priority_connections:{}\r\nsync_full:0\r\n\
                      sync_partial_ok:0\r\nsync_partial_err:0\r\n\
                      expired_keys:{expired}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
                      evicted_keys:{evicted}\r\nevicted_clients:{}\r\nkeyspace_hits:{hits}\r\n\
@@ -279,6 +300,8 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.commands_processed.load(Ordering::Relaxed),
                     super::clients::NET_INPUT_BYTES.load(Ordering::Relaxed),
                     super::clients::NET_OUTPUT_BYTES.load(Ordering::Relaxed),
+                    super::admission::REJECTED.load(Ordering::Relaxed),
+                    super::admission::REJECTED_PRIORITY.load(Ordering::Relaxed),
                     super::clients::EVICTED_CLIENTS.load(Ordering::Relaxed),
                     extra.pubsub_channels,
                     extra.pubsub_patterns,

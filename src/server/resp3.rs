@@ -50,6 +50,7 @@ impl Hint {
             "HGETALL" => flat_to_map(reply),
             "CONFIG" if self.sub == "GET" => flat_to_map(reply),
             "CONFIG" if self.sub == "INFO" => map_items(reply, flat_to_map),
+            "HOTKEYS" if self.sub == "GET" => map_items(reply, flat_to_map),
             "ACL" if self.sub == "GETUSER" => flat_to_map(reply),
             "XINFO" => match self.sub.as_str() {
                 "STREAM" => flat_to_map(reply),

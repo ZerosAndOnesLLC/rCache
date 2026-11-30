@@ -74,13 +74,7 @@ pub(crate) struct Param {
 
 /// Settings Valkey can change at runtime but rCache fixes at startup: the
 /// current value is accepted (a no-op) so a CONFIG GET/SET round trip works.
-const FIXED_AT_STARTUP: &[&str] = &[
-    "appendonly",
-    "tls-port",
-    "io-threads",
-    "unixsocket",
-    "cluster-enabled",
-];
+const FIXED_AT_STARTUP: &[&str] = &["appendonly", "tls-port", "unixsocket", "cluster-enabled"];
 
 /// Error reply for writes refused by min-replicas-to-write.
 pub const NOREPLICAS: &str = "NOREPLICAS Not enough good replicas to write.";
@@ -431,6 +425,9 @@ fn canonical(rc: &RuntimeConfig, p: &Param, raw: &str) -> Result<String, String>
                 .collect::<Vec<_>>()
                 .join(" "))
         }
+        Kind::Str if p.name == "priority-subnets" => crate::server::admission::parse_subnets(raw)
+            .map(|_| raw.to_string())
+            .ok_or_else(|| "Invalid IP address or CIDR subnet in priority-subnets".to_string()),
         Kind::Str => Ok(raw.to_string()),
         Kind::Special => special_value(rc, p, raw),
     }
@@ -832,6 +829,18 @@ impl RuntimeConfig {
                     };
                     self.maxmemory_clients.store(bytes, Ordering::Relaxed);
                 }
+                "hotkeys-top-k" => {
+                    crate::command::hotkeys::configure(Some(n() as usize), None, None)
+                }
+                "hotkeys-sampling-percentage" => {
+                    crate::command::hotkeys::configure(None, Some(n() as u64), None)
+                }
+                "hotkeys-window-seconds" => {
+                    crate::command::hotkeys::configure(None, None, Some(n() as u64))
+                }
+                "priority-subnets" => crate::server::admission::set_subnets(
+                    crate::server::admission::parse_subnets(v).unwrap_or_default(),
+                ),
                 "client-query-buffer-limit" => self
                     .client_query_buffer_limit
                     .store(n() as usize, Ordering::Relaxed),

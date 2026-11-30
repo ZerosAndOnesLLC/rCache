@@ -6,6 +6,7 @@ pub(crate) mod command_info;
 pub(crate) mod commandlog;
 mod geo;
 mod hash;
+pub(crate) mod hotkeys;
 mod hyperloglog;
 mod json;
 mod keys;

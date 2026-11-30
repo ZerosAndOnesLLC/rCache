@@ -116,7 +116,8 @@ pub struct Connection {
     watch_mem: usize,
     sub_mem: usize,
     tx_error: bool,
-    watch_keys: Vec<(Bytes, Option<u64>)>,
+    /// WATCHed (db, key)s and their versions when first watched.
+    watch_keys: std::collections::HashMap<(usize, Bytes), Option<u64>>,
     // Client-side caching: options while tracking is on, the CLIENT CACHING
     // flag for the next command or transaction, and the message channel
     // (also used by clients redirecting to this one).
@@ -159,6 +160,9 @@ pub struct Connection {
     // The query buffer was trimmed while idle; skip bulk pre-sizing until
     // more data is read.
     qbuf_trimmed: bool,
+    /// The query buffer held an incomplete command since it was last
+    /// released (it is reported in CLIENT LIST until then).
+    qbuf_private: bool,
     /// Replies not yet written: large ones as their own chunks, small ones
     /// gathered in `out_tail`; `out_len` bytes in all.
     out_chunks: Vec<Bytes>,
@@ -336,7 +340,7 @@ impl Connection {
             watch_mem: 0,
             sub_mem: 0,
             tx_error: false,
-            watch_keys: Vec::new(),
+            watch_keys: std::collections::HashMap::new(),
             tracking: None,
             tracking_caching: false,
             tracking_tx,
@@ -356,10 +360,17 @@ impl Connection {
             script_stats: Vec::new(),
             last_exec_us: None,
             qbuf_trimmed: false,
+            qbuf_private: false,
             out_chunks: Vec::new(),
             out_tail: BytesMut::new(),
             out_len: 0,
         }
+    }
+
+    /// Mark the client as admitted from a priority subnet (CLIENT LIST `H`).
+    pub fn set_priority(&self, priority: bool) {
+        self.handle
+            .set_flag(super::clients::flag::PRIORITY, priority);
     }
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -432,6 +443,10 @@ impl Connection {
                 }
 
                 // Read more data from the socket, bounded by an idle timeout.
+                // An incomplete command keeps the buffer as the client's own.
+                if !self.buffer.is_empty() {
+                    self.qbuf_private = true;
+                }
                 self.manage_query_buffer();
                 self.report_query_buffer();
                 let can_release = (self.buffer.is_empty() && self.buffer.capacity() > 0)
@@ -452,8 +467,13 @@ impl Connection {
                     // Idle with an empty buffer: release it (like Redis's
                     // clientsCron), then keep waiting.
                     _ = tokio::time::sleep(QUERY_BUF_IDLE_RELEASE), if can_release => {
+                        if super::clients::CRON_PAUSED.load(Ordering::Relaxed) {
+                            // DEBUG PAUSE-CRON: try again later.
+                            continue;
+                        }
                         if self.buffer.is_empty() {
                             self.buffer = BytesMut::new();
+                            self.qbuf_private = false;
                         } else {
                             // Partial command: keep only what is buffered.
                             let mut trimmed = BytesMut::with_capacity(self.buffer.len());
@@ -489,8 +509,6 @@ impl Connection {
                     self.cleanup_pubsub().await;
                     return Ok(());
                 }
-                // maxmemory-clients counts what was just read.
-                self.report_query_buffer();
             }
         }
     }
@@ -716,9 +734,10 @@ impl Connection {
                     crate::protocol::request::Request::Command(args, n) => (args, n),
                 };
             {
-                // Query-buffer size while this command runs (CLIENT LIST qbuf).
-                self.report_query_buffer();
+                // While the command runs, the query buffer holds only what
+                // follows it (CLIENT LIST qbuf).
                 let _ = self.buffer.split_to(consumed);
+                self.report_query_buffer();
 
                 let cmd_name = args
                     .first()
@@ -757,7 +776,6 @@ impl Connection {
                     response
                 };
                 self.sync_handle();
-                self.state.clients.account(&self.handle);
                 if matches!(
                     cmd_name.as_str(),
                     "WATCH"
@@ -772,9 +790,12 @@ impl Connection {
                         | "UNSUBSCRIBE"
                         | "PUNSUBSCRIBE"
                         | "SUNSUBSCRIBE"
+                        | "CLIENT"
                 ) {
                     self.update_client_mem();
                 }
+                // maxmemory-clients: the command may have grown the client.
+                self.state.clients.account(&self.handle);
 
                 // Record latency stats. Skip on auth-related rejections so an
                 // unauthenticated probe can't populate command-name histograms
@@ -889,12 +910,22 @@ impl Connection {
 
     /// Publish the query buffer's used/free sizes (CLIENT LIST qbuf/qbuf-free)
     /// and the client's memory (maxmemory-clients).
+    ///
+    /// Like Valkey, whose clients read into a shared buffer and only keep a
+    /// buffer of their own once a command arrives incomplete, a client
+    /// whose buffer was never needed for that reports none (complete
+    /// commands passing through it are not the client's memory).
     fn report_query_buffer(&self) {
-        self.handle.qbuf.store(self.buffer.len(), Ordering::Relaxed);
-        self.handle.qbuf_free.store(
-            self.buffer.capacity() - self.buffer.len(),
-            Ordering::Relaxed,
-        );
+        let (used, free) = if !self.qbuf_private {
+            (0, 0)
+        } else {
+            (
+                self.buffer.len(),
+                self.buffer.capacity() - self.buffer.len(),
+            )
+        };
+        self.handle.qbuf.store(used, Ordering::Relaxed);
+        self.handle.qbuf_free.store(free, Ordering::Relaxed);
         self.state.clients.account(&self.handle);
     }
 
@@ -951,9 +982,16 @@ impl Connection {
         self.handle
             .watch
             .store(self.watch_keys.len(), Ordering::Relaxed);
+        // Broadcast-tracking prefixes (CLIENT TRACKING ... PREFIX).
+        let prefixes: usize = self.tracking.as_ref().map_or(0, |t| {
+            t.prefixes
+                .iter()
+                .map(|p| p.len() + CLIENT_ENTRY_OVERHEAD)
+                .sum()
+        });
         self.handle
             .extra_mem
-            .store(self.watch_mem + self.sub_mem, Ordering::Relaxed);
+            .store(self.watch_mem + self.sub_mem + prefixes, Ordering::Relaxed);
     }
 
     /// RESP3 sends (un)subscribe confirmations as push messages.
@@ -1024,7 +1062,9 @@ impl Connection {
         }
 
         // Handle AUTH
-        if cmd_name == "AUTH" {
+        // Inside MULTI an authenticated client's AUTH is queued and runs in
+        // EXEC (as in Valkey).
+        if cmd_name == "AUTH" && !(self.in_multi && self.authenticated) {
             // Fed (with the password redacted) whether or not it succeeds, as in Redis.
             self.feed_monitors(&cmd_name, &args);
             return self.handle_auth(&args).await;
@@ -1043,7 +1083,12 @@ impl Connection {
         }
 
         // Feed MONITOR clients (only commands that passed auth and ACL checks).
-        self.feed_monitors(&cmd_name, &args);
+        // Like Valkey, a transaction shows as MULTI, its commands when EXEC
+        // runs them, then EXEC: queued commands and EXEC are fed later.
+        let queued = self.in_multi && !matches!(cmd_name.as_str(), "DISCARD" | "QUIT" | "RESET");
+        if cmd_name != "EXEC" && !queued {
+            self.feed_monitors(&cmd_name, &args);
+        }
 
         // A script running past busy-reply-threshold: only ALLOW_BUSY
         // commands are served; everything else gets BUSY.
@@ -1173,7 +1218,9 @@ impl Connection {
             return self.handle_multi();
         }
         if cmd_name == "EXEC" {
-            return self.handle_exec(&args).await;
+            let reply = self.handle_exec(&args).await;
+            self.feed_monitors(&cmd_name, &args);
+            return reply;
         }
         if cmd_name == "DISCARD" {
             return self.handle_discard();
@@ -1376,7 +1423,7 @@ impl Connection {
         // refuse writes if still over the limit. Scripts are not refused
         // here: they check OOM against their flags and each command they call.
         let cfg = crate::runtime_config::get();
-        if is_write || cfg.maxmemory() > 0 {
+        if (is_write || cfg.maxmemory() > 0) && self.state.active_pause().is_none() {
             let over = store
                 .check_memory_limit(
                     cfg.maxmemory(),
@@ -1418,7 +1465,17 @@ impl Connection {
         if track_reads {
             ctx.store.set_track_reads(true);
         }
+        if crate::command::hotkeys::enabled() {
+            crate::command::hotkeys::record(ctx.db_index, &ctx.args);
+        }
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        if crate::command::hotkeys::enabled() && !matches!(result, RespValue::Error(_)) {
+            match cmd_name.as_str() {
+                "FLUSHALL" => crate::command::hotkeys::purge(None),
+                "FLUSHDB" => crate::command::hotkeys::purge(Some(exec_db)),
+                _ => {}
+            }
+        }
         if track_reads {
             ctx.store.set_track_reads(false);
         }
@@ -2277,16 +2334,17 @@ impl Connection {
 
     /// Build the HELLO response, using Map for RESP3 and flat Array for RESP2.
     fn build_hello_response(&self, proto: u8) -> RespValue {
+        let (server_name, version) = super::info::wire_identity();
         let entries = vec![
+            // Valkey's name and the Valkey release rCache follows: clients
+            // (valkey-cli among them) decide on features from them.
             (
                 RespValue::bulk_string(Bytes::from("server")),
-                RespValue::bulk_string(Bytes::from("rcache")),
+                RespValue::bulk_string(Bytes::from(server_name)),
             ),
-            // The Valkey release rCache follows: clients (valkey-cli
-            // among them) compare it with commands' `since` versions.
             (
                 RespValue::bulk_string(Bytes::from("version")),
-                RespValue::bulk_string(Bytes::from(super::info::VALKEY_COMPAT_VERSION)),
+                RespValue::bulk_string(Bytes::from(version)),
             ),
             (
                 RespValue::bulk_string(Bytes::from("proto")),
@@ -2744,7 +2802,9 @@ impl Connection {
     async fn oom_refusal(&mut self, cmd_name: &str, args: &[Bytes]) -> Option<String> {
         let cfg = crate::runtime_config::get();
         let max = cfg.maxmemory();
-        if max == 0 || crate::memory::used() <= max {
+        // While clients are paused nothing is evicted, and nothing is
+        // refused for memory either (as in Valkey).
+        if max == 0 || crate::memory::used() <= max || self.state.active_pause().is_some() {
             return None;
         }
         let refused = if cmd_name == "EXEC" {
@@ -2886,9 +2946,8 @@ impl Connection {
 
         // Check WATCH keys under the same lock
         if !self.watch_keys.is_empty() {
-            let db = store.db_mut(self.db_index);
-            for (key, version) in &self.watch_keys {
-                let current_version = compute_key_version(db, key);
+            for ((db_index, key), version) in &self.watch_keys {
+                let current_version = compute_key_version(store.db_mut(*db_index), key);
                 if *version != current_version {
                     self.tx_queue.clear();
                     self.watch_keys.clear();
@@ -2936,6 +2995,8 @@ impl Connection {
                     reason
                 ));
                 (e, args)
+            } else if name == "AUTH" {
+                (self.handle_auth(&args).await, args)
             } else if name == "CLIENT" {
                 (self.handle_client(&args).await, args)
             } else if name == "INFO" {
@@ -2961,7 +3022,17 @@ impl Connection {
                 if track_reads {
                     ctx.store.set_track_reads(true);
                 }
+                if crate::command::hotkeys::enabled() {
+                    crate::command::hotkeys::record(ctx.db_index, &ctx.args);
+                }
                 let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
+                if crate::command::hotkeys::enabled() {
+                    match name.as_str() {
+                        "FLUSHALL" => crate::command::hotkeys::purge(None),
+                        "FLUSHDB" => crate::command::hotkeys::purge(Some(ctx.db_index)),
+                        _ => {}
+                    }
+                }
                 if track_reads {
                     ctx.store.set_track_reads(false);
                 }
@@ -2979,6 +3050,7 @@ impl Connection {
                 (result, std::mem::take(&mut ctx.args))
             };
             self.commandlog_record(&args, started.elapsed().as_micros() as u64, 0, 0);
+            self.feed_monitors(&name, &args);
             if let Some(args) = logged {
                 if self.state.aof_active {
                     aof_entries.extend(super::aof_log::command_entries(
@@ -3035,9 +3107,14 @@ impl Connection {
         let db = store.db_mut(self.db_index);
 
         for key in keys {
-            let version = compute_key_version(db, &key);
-            self.watch_mem += key.len() + CLIENT_ENTRY_OVERHEAD;
-            self.watch_keys.push((key, version));
+            // Watching a key again keeps its first version (as in Valkey).
+            if let std::collections::hash_map::Entry::Vacant(e) =
+                self.watch_keys.entry((self.db_index, key))
+            {
+                let version = compute_key_version(db, &e.key().1);
+                self.watch_mem += e.key().1.len() + CLIENT_ENTRY_OVERHEAD;
+                e.insert(version);
+            }
         }
 
         RespValue::ok()
