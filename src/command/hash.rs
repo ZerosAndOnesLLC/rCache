@@ -62,6 +62,8 @@ fn hset_generic(ctx: &mut CommandContext, name: &str) -> RespValue {
         }
     }
 
+    // Redis counts every field written.
+    ctx.db().record_changes((pairs.len() / 2) as u64);
     RespValue::integer(added)
 }
 
@@ -131,6 +133,7 @@ pub fn cmd_hdel(ctx: &mut CommandContext) -> RespValue {
                     removed += 1;
                 }
             }
+            ctx.db().record_changes(removed as u64);
             cleanup_empty_hash(ctx, &key);
             RespValue::integer(removed)
         }

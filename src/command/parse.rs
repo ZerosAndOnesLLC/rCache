@@ -149,6 +149,19 @@ pub fn format_double(f: f64) -> String {
     out
 }
 
+/// Redis' `addReplyHelp`: header, the command's lines, then HELP.
+pub fn help_reply(cmd: &str, lines: &[&str]) -> crate::protocol::RespValue {
+    use crate::protocol::RespValue;
+    let mut out = vec![RespValue::simple_string(format!(
+        "{} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        cmd.to_ascii_uppercase()
+    ))];
+    out.extend(lines.iter().map(|l| RespValue::simple_string(*l)));
+    out.push(RespValue::simple_string("HELP"));
+    out.push(RespValue::simple_string("    Print this help."));
+    RespValue::array(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

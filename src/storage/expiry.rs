@@ -21,6 +21,7 @@ impl ExpirationManager {
     /// Repeats sampling if >25% of sampled keys were expired (Redis behavior).
     /// Time-budgeted to avoid starving command processing.
     pub fn run_cycle(&self, store: &mut Store) {
+        super::clock::refresh_lru_clock();
         let start = Instant::now();
         for db_index in 0..store.db_count() {
             let db = store.db_mut(db_index);

@@ -241,6 +241,20 @@ pub fn cmd_slowlog(ctx: &mut CommandContext) -> RespValue {
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "SLOWLOG",
+            &[
+                "GET [<count>]",
+                "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
+                "    Entries are made of:",
+                "    id, timestamp, time in microseconds, arguments array, client IP and port,",
+                "    client name",
+                "LEN",
+                "    Return the length of the slowlog.",
+                "RESET",
+                "    Reset the slowlog.",
+            ],
+        ),
         "GET" => {
             // Default 10 entries; -1 means all.
             let count = match ctx.args.get(2).map(super::parse::int) {
@@ -320,6 +334,22 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "MEMORY",
+            &[
+                "DOCTOR",
+                "    Return memory problems reports.",
+                "MALLOC-STATS",
+                "    Return internal statistics report from the memory allocator.",
+                "PURGE",
+                "    Attempt to purge dirty pages for reclamation by the allocator.",
+                "STATS",
+                "    Return information about the memory usage of the server.",
+                "USAGE <key> [SAMPLES <count>]",
+                "    Return memory in bytes used by <key> and its value. Nested values are",
+                "    sampled up to <count> times (default: 5, 0 means sample all).",
+            ],
+        ),
         "USAGE" => {
             if ctx.args.len() < 3 {
                 return RespValue::wrong_arity("memory|usage");

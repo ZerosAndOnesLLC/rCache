@@ -56,6 +56,9 @@ pub struct Database {
     /// instead of rehashing the entire value.
     pub(crate) versions: HashMap<Bytes, u64>,
     pub(crate) version_clock: u64,
+    /// Version bumps that are not separate changes for the dirty counter
+    /// (see `discount_change`).
+    uncounted: u64,
     /// While loading (AOF replay), keys never expire lazily: a logged command
     /// must see the same key state it saw at runtime. Expired keys are removed
     /// by the active expiry cycle once loading completes.
@@ -87,6 +90,7 @@ impl Database {
             used_memory: 0,
             versions: HashMap::new(),
             version_clock: 0,
+            uncounted: 0,
             loading: false,
             log_removals: false,
             removed_log: Vec::new(),
@@ -228,7 +232,32 @@ impl Database {
 
     /// (keyspace_hits, keyspace_misses, modifications) for INFO.
     pub fn stats(&self) -> (u64, u64, u64) {
-        (self.hits, self.misses, self.version_clock)
+        (
+            self.hits,
+            self.misses,
+            self.version_clock.wrapping_sub(self.uncounted),
+        )
+    }
+
+    /// Mutable access for bookkeeping after a write that already bumped the
+    /// key's version: no lazy expiry, LRU/LFU touch or version bump, so the
+    /// change is not counted twice.
+    pub fn peek_mut(&mut self, key: &Bytes) -> Option<&mut RedisObject> {
+        self.data.get_mut(key)
+    }
+
+    /// The last version bump was part of a change already counted (e.g. the
+    /// push half of LMOVE): keep WATCH/blocking semantics but don't count it
+    /// as another change in INFO rdb_changes_since_last_save.
+    pub fn discount_change(&mut self) {
+        self.uncounted = self.uncounted.wrapping_add(1);
+    }
+
+    /// The last write (one version bump) was `n` changes in Redis' dirty
+    /// accounting (e.g. LPUSH of n elements, or 0 for an SADD that added
+    /// nothing).
+    pub fn record_changes(&mut self, n: u64) {
+        self.uncounted = self.uncounted.wrapping_add(1).wrapping_sub(n);
     }
 
     /// Get a mutable reference to a value. Bumps the key's version because
@@ -552,7 +581,7 @@ impl Database {
 
     /// Get the type name of a key.
     pub fn key_type(&mut self, key: &Bytes) -> &'static str {
-        match self.get(key) {
+        match self.get_no_touch(key) {
             Some(obj) => obj.type_name(),
             None => "none",
         }
@@ -664,7 +693,8 @@ impl Database {
 
     fn touch_lru(&mut self, key: &Bytes) {
         self.lru_clock += 1;
-        self.lru_map.insert(key.clone(), self.lru_clock);
+        self.lru_map
+            .insert(key.clone(), super::clock::lru_clock_ms().max(0) as u64);
     }
 
     /// Update the LFU counter for a key using default parameters (log_factor=10, decay_time=1).
@@ -769,9 +799,47 @@ impl Database {
         self.expires.keys().cloned().collect()
     }
 
-    /// Get the LRU clock value for a key.
+    /// Get the LRU access time (Unix ms, cached clock) for a key.
     pub fn lru_of(&self, key: &Bytes) -> Option<u64> {
         self.lru_map.get(key).copied()
+    }
+
+    /// Milliseconds since `key` was last accessed (OBJECT IDLETIME).
+    pub fn idle_ms(&self, key: &Bytes) -> Option<u64> {
+        if !self.data.contains_key(key) {
+            return None;
+        }
+        let now = super::clock::lru_clock_ms().max(0) as u64;
+        Some(
+            self.lru_map
+                .get(key)
+                .map_or(0, |at| now.saturating_sub(*at)),
+        )
+    }
+
+    /// Set the last access time to `secs` seconds ago (RESTORE IDLETIME).
+    pub fn set_idle_secs(&mut self, key: &Bytes, secs: u64) {
+        if self.data.contains_key(key) {
+            let now = super::clock::lru_clock_ms().max(0) as u64;
+            self.lru_map
+                .insert(key.clone(), now.saturating_sub(secs.saturating_mul(1000)));
+        }
+    }
+
+    /// Look up a key without touching its access time or frequency (Redis'
+    /// LOOKUP_NOTOUCH: TYPE, TTL, OBJECT, ...). Lazy expiry still applies.
+    pub fn get_no_touch(&mut self, key: &Bytes) -> Option<&RedisObject> {
+        if self.expire_lazily(key) {
+            self.misses += 1;
+            return None;
+        }
+        let value = self.data.get(key);
+        if value.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        value
     }
 
     /// Get the time-to-live remaining for a key, if it has an expiry.

@@ -42,17 +42,24 @@ pub fn cmd_setbit(ctx: &mut CommandContext) -> RespValue {
         return e;
     }
 
-    let mut data = get_or_create_string(ctx, &key);
-
     let byte_idx = offset / 8;
     let bit_idx = 7 - (offset % 8);
 
-    // Extend if needed
+    // Read first: a SETBIT that changes nothing (same bit, no growth, key
+    // exists) must not count as a write.
+    let (existed, old_bit) = match ctx.db().get(&key) {
+        Some(RedisObject::String(b)) => (true, b.get(byte_idx).map(|byte| (byte >> bit_idx) & 1)),
+        _ => (false, None),
+    };
+    if existed && old_bit == Some(value) {
+        return RespValue::integer(value as i64);
+    }
+    let old_bit = old_bit.unwrap_or(0);
+
+    let mut data = get_or_create_string(ctx, &key);
     if byte_idx >= data.len() {
         data.resize(byte_idx + 1, 0);
     }
-
-    let old_bit = (data[byte_idx] >> bit_idx) & 1;
 
     if value == 1 {
         data[byte_idx] |= 1 << bit_idx;
@@ -523,6 +530,7 @@ fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
 
     let existed = ctx.db().exists(&key);
     let mut data = get_or_create_string(ctx, &key);
+    let orig_len = data.len();
     let mut changed = false;
     let mut results = Vec::with_capacity(steps.len());
     for s in &steps {
@@ -563,7 +571,7 @@ fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
                     results.push(RespValue::Null);
                 } else {
                     write_bits(&mut data, s.offset, s.bits, new);
-                    changed = true;
+                    changed |= read_bits(&data, s.offset, s.bits, s.signed) != old;
                     results.push(RespValue::integer(reply));
                 }
             }
@@ -580,8 +588,8 @@ fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
     if let Some(len) = highest {
         if data.len() < len {
             data.resize(len, 0);
-            changed = true;
         }
+        changed |= data.len() != orig_len;
         if changed || !existed {
             let db = ctx.db();
             db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
