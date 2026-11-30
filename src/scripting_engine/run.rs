@@ -152,7 +152,7 @@ fn denied_in_scripts(name: &str, args: &[Bytes]) -> bool {
         | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "SCRIPT" | "FUNCTION" | "DEBUG" | "SAVE"
         | "BGSAVE" | "BGREWRITEAOF" | "SHUTDOWN" | "SLAVEOF" | "REPLICAOF" | "ROLE"
         | "FAILOVER" | "QUIT" | "RESET" | "WAITAOF" | "MODULE" | "LATENCY" | "CONFIG"
-        | "CLIENT" | "NAMESPACE" | "MIGRATE" => true,
+        | "CLIENT" | "NAMESPACE" => true,
         "ACL" => sub() != "HELP",
         "CLUSTER" => sub() == "RESET",
         _ => false,
@@ -254,12 +254,23 @@ fn call_command(
     let monitor_line = stats::monitoring()
         .then(|| crate::server::monitor::format_line(&name, state.db, "lua", &args))
         .flatten();
+    // Kept for the command log only while its slow log is on (a clone of
+    // reference-counted arguments).
+    let slow_log_args =
+        (crate::runtime_config::get().log_threshold(crate::runtime_config::LogType::Slow) >= 0)
+            .then(|| args.clone());
     let started = Instant::now();
     let result = call_command_unrecorded(store, state, args);
     if let (Some(line), Ok(_)) = (monitor_line, &result) {
         stats::push_monitor_line(line);
     }
     let usec = started.elapsed().as_micros() as u64;
+    if let Some(args) = slow_log_args
+        && result.is_ok()
+        && crate::command::commandlog::wanted(crate::runtime_config::LogType::Slow, usec)
+    {
+        stats::push_slow_call(args, usec);
+    }
     match &result {
         Ok(RespValue::Error(e)) => stats::record(known, Outcome::Failed(e), usec),
         Ok(_) => stats::record(known, Outcome::Ok, usec),

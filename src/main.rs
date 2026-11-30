@@ -28,7 +28,10 @@ async fn main() {
         .init();
 
     let config = Config::from_args();
-    runtime_config::init(&config);
+    if let Err(e) = runtime_config::init(&config) {
+        eprintln!("\n*** FATAL CONFIG ERROR ***\n>>> {}", e);
+        std::process::exit(1);
+    }
     // requirepass is the default user's password; `user` directives and the
     // ACL file are applied after it (they may redefine the default user).
     if let Some(pass) = config.requirepass.as_deref() {

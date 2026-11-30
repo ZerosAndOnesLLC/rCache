@@ -267,6 +267,16 @@ impl Database {
         }
     }
 
+    /// Look up a key with lazy expiry but without statistics, LRU/LFU
+    /// touches or keymiss events (Valkey's LOOKUP_NOSTATS | LOOKUP_NOTOUCH |
+    /// LOOKUP_NONOTIFY), as EXEC conditions read keys.
+    pub fn get_quiet(&mut self, key: &Bytes) -> Option<&RedisObject> {
+        if self.expire_lazily(key) {
+            return None;
+        }
+        self.data.get(key)
+    }
+
     /// Get a value, performing lazy expiration check.
     pub fn get(&mut self, key: &Bytes) -> Option<&RedisObject> {
         if self.expire_lazily(key) {

@@ -3,6 +3,7 @@ mod advanced;
 mod bitmap;
 mod cluster;
 pub(crate) mod command_info;
+pub(crate) mod commandlog;
 mod geo;
 mod hash;
 mod hyperloglog;

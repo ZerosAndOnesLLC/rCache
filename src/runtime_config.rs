@@ -1,241 +1,146 @@
-//! Runtime configuration: the values behind CONFIG GET / CONFIG SET.
+//! Runtime configuration: the values behind CONFIG GET / SET / INFO.
 //!
-//! Initialised once from the command-line `Config`. Values read on hot paths
-//! (eviction, slowlog) live in atomics; everything else is kept as the
-//! canonical string Redis would return. Parameters for features rCache does
-//! not implement (for example listpack size thresholds) are accepted and
-//! stored so clients and tooling that set them keep working; OBJECT ENCODING
-//! uses the encoding thresholds to report the encoding Redis would choose.
+//! Every parameter Valkey 9.2.1 has is known (see `params.rs`), validated
+//! the way Valkey validates it and reported with the same metadata by
+//! CONFIG INFO. Initialised once from the command-line `Config`. Values read
+//! on hot paths (eviction, command log, output-buffer limits) live in
+//! atomics; everything else is kept as the canonical string Valkey would
+//! return. Parameters for features rCache does not implement (replication,
+//! cluster, TLS tuning, ...) are accepted and stored so clients and tooling
+//! that set them keep working; FEATURES.md lists which ones take effect.
+
+mod params;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use crate::config::Config;
+use params::PARAMS;
 
+/// How a parameter's value is parsed and validated (Valkey's config types).
 #[derive(Clone, Copy)]
-enum Kind {
-    /// Integer within an inclusive range.
-    Int(i64, i64),
-    /// Byte size; accepts k/kb/m/mb/g/gb suffixes. Stored as plain bytes.
-    Memory,
-    /// Byte size, or a percentage of maxmemory written `N%` (0-100).
-    MemoryOrPercent,
+pub(crate) enum Kind {
     Bool,
+    /// Integer within an inclusive range.
+    Int(i128, i128),
+    /// Byte size (k/kb/m/mb/g/gb suffixes); a negative lower bound also
+    /// allows plain negative integers (Valkey's SIGNED_MEMORY_CONFIG).
+    Memory(i128, i128),
+    /// Byte size, or a percentage written `N%` (stored negated, as Valkey
+    /// does, so the lower bound is minus the largest percentage).
+    MemoryOrPercent(i128, i128),
+    /// Octal integer (unixsocketperm).
+    Octal(i128, i128),
     Enum(&'static [&'static str]),
-    /// Free-form string (validated by `apply` where needed).
+    /// Space-separated set of enum values (shutdown-on-sigterm).
+    EnumMulti(&'static [&'static str]),
     Str,
+    /// Values with their own syntax (save, bind, client-output-buffer-limit, ...).
+    Special,
 }
 
-struct Param {
+/// Parameter flags (Valkey's config flags).
+pub(crate) mod flags {
+    pub const NONE: u16 = 0;
+    pub const IMMUTABLE: u16 = 1;
+    pub const SENSITIVE: u16 = 1 << 1;
+    pub const DEBUG: u16 = 1 << 2;
+    pub const MULTI_ARG: u16 = 1 << 3;
+    pub const HIDDEN: u16 = 1 << 4;
+    pub const PROTECTED: u16 = 1 << 5;
+    pub const DENY_LOADING: u16 = 1 << 6;
+}
+use flags::*;
+
+/// CONFIG INFO flag names, in Valkey's order.
+const FLAG_NAMES: &[(u16, &str)] = &[
+    (IMMUTABLE, "immutable"),
+    (SENSITIVE, "sensitive"),
+    (DEBUG, "debug"),
+    (MULTI_ARG, "multi-arg"),
+    (HIDDEN, "hidden"),
+    (PROTECTED, "protected"),
+    (DENY_LOADING, "deny-loading"),
+];
+
+pub(crate) struct Param {
     name: &'static str,
-    aliases: &'static [&'static str],
+    alias: Option<&'static str>,
     kind: Kind,
-    mutable: bool,
+    flags: u16,
+    default: &'static str,
 }
 
-const POLICIES: &[&str] = &[
-    "volatile-lru",
-    "volatile-lfu",
-    "volatile-random",
-    "volatile-ttl",
-    "allkeys-lru",
-    "allkeys-lfu",
-    "allkeys-random",
-    "noeviction",
+/// Settings Valkey can change at runtime but rCache fixes at startup: the
+/// current value is accepted (a no-op) so a CONFIG GET/SET round trip works.
+const FIXED_AT_STARTUP: &[&str] = &[
+    "appendonly",
+    "tls-port",
+    "io-threads",
+    "unixsocket",
+    "cluster-enabled",
 ];
 
-const fn p(name: &'static str, kind: Kind, mutable: bool) -> Param {
-    Param {
-        name,
-        aliases: &[],
-        kind,
-        mutable,
-    }
+/// Error reply for writes refused by min-replicas-to-write.
+pub const NOREPLICAS: &str = "NOREPLICAS Not enough good replicas to write.";
+
+/// Output-buffer limit classes (CLIENT LIST / client-output-buffer-limit).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClientClass {
+    Normal = 0,
+    Replica = 1,
+    Pubsub = 2,
 }
 
-const fn pa(name: &'static str, aliases: &'static [&'static str], kind: Kind) -> Param {
-    Param {
-        name,
-        aliases,
-        kind,
-        mutable: true,
-    }
+/// One class's client-output-buffer-limit: bytes (0 = none) and seconds.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ObufLimit {
+    pub hard: u64,
+    pub soft: u64,
+    pub soft_seconds: u64,
 }
 
-static PARAMS: &[Param] = &[
-    // Immutable at runtime.
-    p("port", Kind::Int(0, 65535), true),
-    p("bind", Kind::Str, true),
-    p("databases", Kind::Int(1, i32::MAX as i64), false),
-    p("dir", Kind::Str, false),
-    p("dbfilename", Kind::Str, false),
-    p("appendfilename", Kind::Str, false),
-    p("appendonly", Kind::Bool, false),
-    p("tls-port", Kind::Int(0, 65535), false),
-    p("daemonize", Kind::Bool, false),
-    p("cluster-enabled", Kind::Bool, false),
-    p("aclfile", Kind::Str, false),
-    // Empty: rCache is always a master.
-    Param {
-        name: "replicaof",
-        aliases: &["slaveof"],
-        kind: Kind::Str,
-        mutable: false,
-    },
-    // Mutable, applied.
-    p("maxmemory", Kind::Memory, true),
-    p("maxmemory-policy", Kind::Enum(POLICIES), true),
-    p("maxmemory-samples", Kind::Int(1, 64), true),
-    p("lfu-log-factor", Kind::Int(0, i32::MAX as i64), true),
-    p("lfu-decay-time", Kind::Int(0, i32::MAX as i64), true),
-    p("slowlog-log-slower-than", Kind::Int(-1, i64::MAX), true),
-    p("slowlog-max-len", Kind::Int(0, i64::MAX), true),
-    p("requirepass", Kind::Str, true),
-    p("acllog-max-len", Kind::Int(0, i32::MAX as i64), true),
-    p(
-        "acl-pubsub-default",
-        Kind::Enum(&["allchannels", "resetchannels"]),
-        true,
-    ),
-    p(
-        "appendfsync",
-        Kind::Enum(&["always", "everysec", "no"]),
-        true,
-    ),
-    p("hz", Kind::Int(1, 500), true),
-    p("protected-mode", Kind::Bool, true),
-    p("notify-keyspace-events", Kind::Str, true),
-    p("maxclients", Kind::Int(1, i32::MAX as i64), true),
-    p("timeout", Kind::Int(0, i32::MAX as i64), true),
-    // Encoding thresholds: stored, used by OBJECT ENCODING.
-    pa(
-        "hash-max-listpack-entries",
-        &["hash-max-ziplist-entries"],
-        Kind::Int(0, i64::MAX),
-    ),
-    pa(
-        "hash-max-listpack-value",
-        &["hash-max-ziplist-value"],
-        Kind::Int(0, i64::MAX),
-    ),
-    pa(
-        "list-max-listpack-size",
-        &["list-max-ziplist-size"],
-        Kind::Int(i32::MIN as i64, i32::MAX as i64),
-    ),
-    pa("list-compress-depth", &[], Kind::Int(0, i32::MAX as i64)),
-    pa("set-max-intset-entries", &[], Kind::Int(0, i64::MAX)),
-    pa("set-max-listpack-entries", &[], Kind::Int(0, i64::MAX)),
-    pa("set-max-listpack-value", &[], Kind::Int(0, i64::MAX)),
-    pa(
-        "zset-max-listpack-entries",
-        &["zset-max-ziplist-entries"],
-        Kind::Int(0, i64::MAX),
-    ),
-    pa(
-        "zset-max-listpack-value",
-        &["zset-max-ziplist-value"],
-        Kind::Int(0, i64::MAX),
-    ),
-    pa("stream-node-max-bytes", &[], Kind::Memory),
-    pa("stream-node-max-entries", &[], Kind::Int(0, i64::MAX)),
-    // Accepted for compatibility; no effect in rCache.
-    pa("activerehashing", &[], Kind::Bool),
-    pa("active-expire-effort", &[], Kind::Int(1, 10)),
-    pa("lazyfree-lazy-eviction", &[], Kind::Bool),
-    pa("lazyfree-lazy-expire", &[], Kind::Bool),
-    pa("lazyfree-lazy-server-del", &[], Kind::Bool),
-    pa("lazyfree-lazy-user-del", &[], Kind::Bool),
-    pa("lazyfree-lazy-user-flush", &[], Kind::Bool),
-    pa("latency-tracking", &[], Kind::Bool),
-    pa("latency-monitor-threshold", &[], Kind::Int(0, i64::MAX)),
-    pa(
-        "lua-time-limit",
-        &["busy-reply-threshold"],
-        Kind::Int(0, i64::MAX),
-    ),
-    pa("save", &[], Kind::Str),
-    pa("proto-max-bulk-len", &[], Kind::Memory),
-    pa("client-query-buffer-limit", &[], Kind::Memory),
-    pa("repl-backlog-size", &[], Kind::Memory),
-    pa("maxmemory-clients", &[], Kind::MemoryOrPercent),
-    pa(
-        "key-load-delay",
-        &[],
-        Kind::Int(i32::MIN as i64, i32::MAX as i64),
-    ),
-    pa("client-output-buffer-limit", &[], Kind::Str),
-    pa("tracking-table-max-keys", &[], Kind::Int(0, i64::MAX)),
-    pa("close-on-oom", &[], Kind::Bool),
-    pa("activedefrag", &[], Kind::Bool),
-    pa(
-        "appendfsync-no-rewrite",
-        &["no-appendfsync-on-rewrite"],
-        Kind::Bool,
-    ),
-    pa(
-        "loglevel",
-        &[],
-        Kind::Enum(&["debug", "verbose", "notice", "warning", "nothing"]),
-    ),
-    pa(
-        "enable-debug-command",
-        &[],
-        Kind::Enum(&["yes", "no", "local"]),
-    ),
-    pa(
-        "enable-protected-configs",
-        &[],
-        Kind::Enum(&["yes", "no", "local"]),
-    ),
-    pa(
-        "enable-module-command",
-        &[],
-        Kind::Enum(&["yes", "no", "local"]),
-    ),
-    pa("replica-read-only", &["slave-read-only"], Kind::Bool),
-    pa("repl-diskless-sync", &[], Kind::Bool),
-    pa(
-        "min-replicas-to-write",
-        &["min-slaves-to-write"],
-        Kind::Int(0, i32::MAX as i64),
-    ),
-    pa(
-        "min-replicas-max-lag",
-        &["min-slaves-max-lag"],
-        Kind::Int(0, i32::MAX as i64),
-    ),
-    pa("set-proc-title", &[], Kind::Bool),
-    pa("io-threads", &[], Kind::Int(1, 128)),
-    pa(
-        "key-load-delay",
-        &[],
-        Kind::Int(i32::MIN as i64, i32::MAX as i64),
-    ),
-];
+/// Command log types (COMMANDLOG GET <count> <type>).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogType {
+    Slow = 0,
+    LargeRequest = 1,
+    LargeReply = 2,
+}
 
 pub struct RuntimeConfig {
     maxmemory: AtomicUsize,
     maxmemory_samples: AtomicUsize,
     lfu_log_factor: AtomicU64,
     lfu_decay_time: AtomicU64,
-    slowlog_log_slower_than: AtomicI64,
-    slowlog_max_len: AtomicUsize,
+    /// Command log thresholds (-1 disables) and lengths, by `LogType`.
+    log_threshold: [AtomicI64; 3],
+    log_max_len: [AtomicUsize; 3],
     min_replicas_to_write: AtomicI64,
     min_replicas_max_lag: AtomicI64,
+    /// client-output-buffer-limit: hard, soft, soft seconds per class.
+    obuf: [[AtomicU64; 3]; 3],
+    /// maxmemory-clients: bytes, or a negative percentage of maxmemory.
+    maxmemory_clients: AtomicI64,
+    client_query_buffer_limit: AtomicUsize,
+    proto_max_bulk_len: AtomicI64,
     values: RwLock<BTreeMap<&'static str, String>>,
 }
 
 static RUNTIME: OnceLock<RuntimeConfig> = OnceLock::new();
 
-/// Initialise from the command-line configuration. Later calls are ignored.
-pub fn init(cfg: &Config) {
-    let _ = RUNTIME.set(RuntimeConfig::from_config(cfg));
+/// Initialise from the command-line configuration, then apply the generic
+/// `--name value` settings it collected. Later calls are ignored.
+pub fn init(cfg: &Config) -> Result<(), String> {
+    let rc = RuntimeConfig::from_config(cfg);
+    for (name, value) in &cfg.extra {
+        rc.set_startup(name, value)
+            .map_err(|e| format!("'{} \"{}\"'\n{}", name, value, e))?;
+    }
+    let _ = RUNTIME.set(rc);
+    Ok(())
 }
-
-/// Error reply for writes refused by min-replicas-to-write.
-pub const NOREPLICAS: &str = "NOREPLICAS Not enough good replicas to write.";
 
 /// Whether writes are currently refused for lack of good replicas.
 pub fn too_few_replicas() -> bool {
@@ -253,9 +158,6 @@ pub fn get() -> &'static RuntimeConfig {
     RUNTIME.get_or_init(|| RuntimeConfig::from_config(&Config::default()))
 }
 
-/// Fixed at startup in rCache, though Redis can change them at runtime.
-const RUNTIME_ONLY_IN_REDIS: &[&str] = &["appendonly", "tls-port"];
-
 /// Replaces the client listeners (CONFIG SET port / bind); `Err` leaves
 /// them unchanged.
 pub type ListenHook = Box<dyn Fn(&str, u16) -> Result<(), ()> + Send + Sync>;
@@ -267,16 +169,25 @@ pub fn set_listen_hook(hook: ListenHook) {
     let _ = LISTEN_HOOK.set(hook);
 }
 
-/// Returned by CONFIG GET only when asked for by exact name (Redis's
-/// HIDDEN_CONFIG), never through a pattern.
-const HIDDEN: &[&str] = &["key-load-delay"];
-
+/// The parameter called `name` (canonical name or alias, any case).
 fn param(name: &str) -> Option<&'static Param> {
-    PARAMS.iter().find(|p| {
-        p.name.eq_ignore_ascii_case(name) || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
-    })
+    let lower = name.to_ascii_lowercase();
+    if let Ok(i) = PARAMS.binary_search_by(|p| p.name.cmp(lower.as_str())) {
+        return Some(&PARAMS[i]);
+    }
+    PARAMS.iter().find(|p| p.alias == Some(lower.as_str()))
 }
 
+/// Whether CONFIG SET of `name` carries a secret (redacted in MONITOR and
+/// the command log).
+pub fn is_sensitive(name: &[u8]) -> bool {
+    std::str::from_utf8(name)
+        .ok()
+        .and_then(param)
+        .is_some_and(|p| p.flags & SENSITIVE != 0)
+}
+
+/// Valkey's `memtoull`: a byte count with an optional unit.
 fn parse_memory(s: &str) -> Option<u64> {
     let lower = s.to_ascii_lowercase();
     let (num, mult) = [
@@ -291,42 +202,286 @@ fn parse_memory(s: &str) -> Option<u64> {
     .iter()
     .find_map(|(suffix, m)| lower.strip_suffix(suffix).map(|n| (n.to_string(), *m)))
     .unwrap_or((lower.clone(), 1));
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     num.parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Valkey's `string2ll`: no sign on zero-padded or empty input, no spaces.
+fn parse_ll(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Split a MULTI_ARG value the way Valkey does (whitespace, quotes).
+fn split_args(raw: &str) -> Option<Vec<String>> {
+    crate::protocol::request::split_args(raw.as_bytes()).map(|v| {
+        v.into_iter()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect()
+    })
+}
+
+/// Parse `client-output-buffer-limit`: groups of `class hard soft seconds`.
+fn parse_obuf(raw: &str) -> Result<Vec<(ClientClass, ObufLimit)>, &'static str> {
+    let args = split_args(raw).ok_or("Wrong number of arguments in buffer limit configuration.")?;
+    if args.len() % 4 != 0 {
+        return Err("Wrong number of arguments in buffer limit configuration.");
+    }
+    let mut out = Vec::new();
+    for group in args.chunks(4) {
+        let class = match group[0].to_ascii_lowercase().as_str() {
+            "normal" => ClientClass::Normal,
+            "replica" | "slave" => ClientClass::Replica,
+            "pubsub" => ClientClass::Pubsub,
+            _ => return Err("Invalid client class specified in buffer limit configuration."),
+        };
+        let bad = "Error in hard, soft or soft_seconds setting in buffer limit configuration.";
+        let hard = parse_memory(&group[1]).ok_or(bad)?;
+        let soft = parse_memory(&group[2]).ok_or(bad)?;
+        let soft_seconds = parse_ll(&group[3]).filter(|&s| s >= 0).ok_or(bad)? as u64;
+        out.push((
+            class,
+            ObufLimit {
+                hard,
+                soft,
+                soft_seconds,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+fn render_obuf(limits: &[ObufLimit; 3]) -> String {
+    ["normal", "slave", "pubsub"]
+        .iter()
+        .zip(limits)
+        .map(|(name, l)| format!("{} {} {} {}", name, l.hard, l.soft, l.soft_seconds))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Canonical value of a special parameter, or Valkey's error text.
+fn special_value(rc: &RuntimeConfig, p: &Param, raw: &str) -> Result<String, String> {
+    match p.name {
+        "save" => {
+            if raw.trim().is_empty() {
+                return Ok(String::new());
+            }
+            let args = split_args(raw).ok_or("Invalid save parameters")?;
+            if args.len() % 2 != 0 {
+                return Err("Invalid save parameters".into());
+            }
+            let mut out = Vec::new();
+            for (i, a) in args.iter().enumerate() {
+                let v: i64 = a.parse().map_err(|_| "Invalid save parameters")?;
+                if (i % 2 == 0 && v < 1) || (i % 2 == 1 && v < 0) {
+                    return Err("Invalid save parameters".into());
+                }
+                out.push(v.to_string());
+            }
+            Ok(out.join(" "))
+        }
+        "client-output-buffer-limit" => {
+            let parsed = parse_obuf(raw)?;
+            let mut limits = rc.obuf_limits();
+            for (class, limit) in parsed {
+                limits[class as usize] = limit;
+            }
+            Ok(render_obuf(&limits))
+        }
+        "oom-score-adj-values" => {
+            let args = split_args(raw).unwrap_or_default();
+            if args.len() != 3 {
+                return Err("wrong number of arguments".into());
+            }
+            let mut out = Vec::new();
+            for a in &args {
+                match a.parse::<i64>() {
+                    Ok(v) if (-2000..=2000).contains(&v) => out.push(v.to_string()),
+                    _ => {
+                        return Err(
+                            "Invalid oom-score-adj-values, elements must be between -2000 and 2000."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Ok(out.join(" "))
+        }
+        "latency-tracking-info-percentiles" => {
+            let args = split_args(raw).unwrap_or_default();
+            let mut out = Vec::new();
+            for a in &args {
+                match a.parse::<f64>() {
+                    Ok(v) if (0.0..=100.0).contains(&v) => out.push(v.to_string()),
+                    _ => {
+                        return Err(
+                            "latency-tracking-info-percentiles parameters should sit between [0.0,100.0]"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Ok(out.join(" "))
+        }
+        "notify-keyspace-events" => match crate::notification::parse_flags(raw) {
+            Some(flags) => Ok(crate::notification::flags_to_string(flags)),
+            None => Err("Invalid event class character. Use 'Ag$lshzxeKEtmdnp'.".into()),
+        },
+        "bind" => {
+            let args = split_args(raw).unwrap_or_default();
+            if args.is_empty() {
+                return Err("Too many bind addresses specified.".into());
+            }
+            Ok(args.join(" "))
+        }
+        _ => Ok(split_args(raw).map(|a| a.join(" ")).unwrap_or_default()),
+    }
+}
+
+/// Validate `raw` for `p` and return the value CONFIG GET will report.
+fn canonical(rc: &RuntimeConfig, p: &Param, raw: &str) -> Result<String, String> {
+    let range_err =
+        |lo: i128, hi: i128| format!("argument must be between {lo} and {hi} inclusive");
+    let check = |v: i128, lo: i128, hi: i128| {
+        if v < lo || v > hi {
+            Err(range_err(lo, hi))
+        } else {
+            Ok(v.to_string())
+        }
+    };
+    match p.kind {
+        Kind::Bool => match raw.to_ascii_lowercase().as_str() {
+            "yes" => Ok("yes".into()),
+            "no" => Ok("no".into()),
+            _ => Err("argument must be 'yes' or 'no'".into()),
+        },
+        Kind::Int(lo, hi) => {
+            let v = parse_ll(raw).ok_or("argument couldn't be parsed into an integer")?;
+            check(v as i128, lo, hi)
+        }
+        Kind::Memory(lo, hi) => {
+            let v = match parse_memory(raw) {
+                Some(v) => v as i128,
+                None if lo < 0 => parse_ll(raw).ok_or("argument must be a memory value")? as i128,
+                None => return Err("argument must be a memory value".into()),
+            };
+            check(v, lo, hi)
+        }
+        Kind::MemoryOrPercent(lo, hi) => {
+            if let Some(pct) = raw.strip_suffix('%')
+                && raw.len() > 1
+                && let Some(v) = parse_ll(pct).filter(|v| *v >= 0)
+            {
+                if -(v as i128) < lo {
+                    return Err(format!(
+                        "percentage argument must be less or equal to {}",
+                        -lo
+                    ));
+                }
+                return Ok(format!("{v}%"));
+            }
+            let v = parse_memory(raw).ok_or("argument must be a memory or percent value")?;
+            check(v as i128, lo, hi)
+        }
+        Kind::Octal(lo, hi) => {
+            let v = i64::from_str_radix(raw, 8)
+                .map_err(|_| "argument couldn't be parsed as an octal number")?
+                as i128;
+            if v < lo || v > hi {
+                return Err(format!(
+                    "argument must be between {:o} and {:o} inclusive",
+                    lo, hi
+                ));
+            }
+            Ok(format!("{:o}", v))
+        }
+        Kind::Enum(opts) | Kind::EnumMulti(opts) => {
+            let words: Vec<String> = if matches!(p.kind, Kind::EnumMulti(_)) {
+                split_args(raw)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|w| w.to_ascii_lowercase())
+                    .collect()
+            } else {
+                vec![raw.to_ascii_lowercase()]
+            };
+            if words.is_empty() || words.iter().any(|w| !opts.contains(&w.as_str())) {
+                return Err(format!(
+                    "argument(s) must be one of the following: {}",
+                    opts.join(", ")
+                ));
+            }
+            if words.contains(&"save".to_string()) && words.contains(&"nosave".to_string()) {
+                return Err("shutdown options SAVE and NOSAVE can't be used simultaneously".into());
+            }
+            // Multi-value enums are reported in the enum's own order.
+            Ok(opts
+                .iter()
+                .filter(|o| words.iter().any(|w| w == *o))
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" "))
+        }
+        Kind::Str => Ok(raw.to_string()),
+        Kind::Special => special_value(rc, p, raw),
+    }
 }
 
 impl RuntimeConfig {
     fn from_config(cfg: &Config) -> Self {
-        let mut v: BTreeMap<&'static str, String> = BTreeMap::new();
+        let mut v: BTreeMap<&'static str, String> = PARAMS
+            .iter()
+            .map(|p| (p.name, p.default.to_string()))
+            .collect();
         let yn = |b: bool| if b { "yes" } else { "no" }.to_string();
-        v.insert("port", cfg.port.to_string());
-        v.insert("bind", cfg.bind.clone());
-        v.insert("databases", cfg.databases.to_string());
-        v.insert(
+        let mut put = |k: &'static str, val: String| {
+            debug_assert!(param(k).is_some(), "unknown parameter {k}");
+            v.insert(k, val);
+        };
+        put("port", cfg.port.to_string());
+        put("bind", cfg.bind.clone());
+        put("databases", cfg.databases.to_string());
+        put(
             "dir",
             std::env::current_dir()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default(),
         );
-        v.insert("dbfilename", cfg.rdb_filename.clone());
-        v.insert("appendfilename", cfg.aof_filename.clone());
-        v.insert("appendonly", yn(cfg.aof_enabled));
-        v.insert("tls-port", cfg.tls_port.unwrap_or(0).to_string());
-        v.insert("daemonize", "no".into());
-        v.insert("cluster-enabled", "no".into());
-        v.insert("maxmemory", cfg.maxmemory.to_string());
-        v.insert("maxmemory-policy", cfg.maxmemory_policy.clone());
-        v.insert("maxmemory-samples", cfg.maxmemory_samples.to_string());
-        v.insert("lfu-log-factor", cfg.lfu_log_factor.to_string());
-        v.insert("lfu-decay-time", cfg.lfu_decay_time.to_string());
-        v.insert(
-            "slowlog-log-slower-than",
+        put("dbfilename", cfg.rdb_filename.clone());
+        put("appendfilename", cfg.aof_filename.clone());
+        put("appendonly", yn(cfg.aof_enabled));
+        put("tls-port", cfg.tls_port.unwrap_or(0).to_string());
+        put(
+            "tls-cert-file",
+            cfg.tls_cert_file.clone().unwrap_or_default(),
+        );
+        put("tls-key-file", cfg.tls_key_file.clone().unwrap_or_default());
+        put("maxmemory", cfg.maxmemory.to_string());
+        put("maxmemory-policy", cfg.maxmemory_policy.clone());
+        put("maxmemory-samples", cfg.maxmemory_samples.to_string());
+        put("lfu-log-factor", cfg.lfu_log_factor.to_string());
+        put("lfu-decay-time", cfg.lfu_decay_time.to_string());
+        put(
+            "commandlog-execution-slower-than",
             cfg.slowlog_log_slower_than.to_string(),
         );
-        v.insert("slowlog-max-len", cfg.slowlog_max_len.to_string());
-        v.insert("requirepass", cfg.requirepass.clone().unwrap_or_default());
-        v.insert("aclfile", cfg.acl.aclfile.clone().unwrap_or_default());
-        v.insert("acllog-max-len", cfg.acl.log_max_len.to_string());
-        v.insert(
+        put(
+            "commandlog-slow-execution-max-len",
+            cfg.slowlog_max_len.to_string(),
+        );
+        put("requirepass", cfg.requirepass.clone().unwrap_or_default());
+        put("aclfile", cfg.acl.aclfile.clone().unwrap_or_default());
+        put("acllog-max-len", cfg.acl.log_max_len.to_string());
+        put(
             "acl-pubsub-default",
             if cfg.acl.pubsub_default_all {
                 "allchannels"
@@ -335,74 +490,49 @@ impl RuntimeConfig {
             }
             .into(),
         );
-        v.insert("appendfsync", cfg.appendfsync.clone());
-        v.insert("hz", cfg.hz.to_string());
-        v.insert("protected-mode", yn(cfg.protected_mode));
-        v.insert("notify-keyspace-events", String::new());
-        v.insert("maxclients", cfg.maxclients.to_string());
-        v.insert("timeout", "0".into());
-        for (k, d) in [
-            ("hash-max-listpack-entries", "128"),
-            ("hash-max-listpack-value", "64"),
-            ("list-max-listpack-size", "-2"),
-            ("list-compress-depth", "0"),
-            ("set-max-intset-entries", "512"),
-            ("set-max-listpack-entries", "128"),
-            ("set-max-listpack-value", "64"),
-            ("zset-max-listpack-entries", "128"),
-            ("zset-max-listpack-value", "64"),
-            ("stream-node-max-bytes", "4096"),
-            ("stream-node-max-entries", "100"),
-            ("activerehashing", "yes"),
-            ("active-expire-effort", "1"),
-            ("lazyfree-lazy-eviction", "no"),
-            ("lazyfree-lazy-expire", "no"),
-            ("lazyfree-lazy-server-del", "no"),
-            ("lazyfree-lazy-user-del", "no"),
-            ("lazyfree-lazy-user-flush", "no"),
-            ("latency-tracking", "yes"),
-            ("latency-monitor-threshold", "0"),
-            ("lua-time-limit", "5000"),
-            ("save", ""),
-            ("proto-max-bulk-len", "536870912"),
-            ("client-query-buffer-limit", "1073741824"),
-            ("repl-backlog-size", "1048576"),
-            ("replicaof", ""),
-            ("maxmemory-clients", "0"),
-            ("key-load-delay", "0"),
-            (
-                "client-output-buffer-limit",
-                "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60",
-            ),
-            ("tracking-table-max-keys", "1000000"),
-            ("close-on-oom", "no"),
-            ("activedefrag", "no"),
-            ("appendfsync-no-rewrite", "no"),
-            ("loglevel", "notice"),
-            ("enable-debug-command", "no"),
-            ("enable-protected-configs", "no"),
-            ("enable-module-command", "no"),
-            ("replica-read-only", "yes"),
-            ("repl-diskless-sync", "yes"),
-            ("min-replicas-to-write", "0"),
-            ("min-replicas-max-lag", "10"),
-            ("set-proc-title", "yes"),
-            ("io-threads", "1"),
-            ("key-load-delay", "0"),
-        ] {
-            v.insert(k, d.to_string());
-        }
-        Self {
+        put("appendfsync", cfg.appendfsync.clone());
+        put("hz", cfg.hz.to_string());
+        put("protected-mode", yn(cfg.protected_mode));
+        put("maxclients", cfg.maxclients.to_string());
+        // rCache has no automatic snapshots.
+        put("save", String::new());
+
+        let num = |name: &str| -> i64 { v.get(name).and_then(|s| s.parse().ok()).unwrap_or(0) };
+        let obuf = std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0)));
+        let rc = Self {
             maxmemory: AtomicUsize::new(cfg.maxmemory),
             maxmemory_samples: AtomicUsize::new(cfg.maxmemory_samples),
             lfu_log_factor: AtomicU64::new(cfg.lfu_log_factor),
             lfu_decay_time: AtomicU64::new(cfg.lfu_decay_time),
-            slowlog_log_slower_than: AtomicI64::new(cfg.slowlog_log_slower_than),
-            slowlog_max_len: AtomicUsize::new(cfg.slowlog_max_len),
-            min_replicas_to_write: AtomicI64::new(0),
-            min_replicas_max_lag: AtomicI64::new(10),
-            values: RwLock::new(v),
+            log_threshold: [
+                AtomicI64::new(cfg.slowlog_log_slower_than),
+                AtomicI64::new(num("commandlog-request-larger-than")),
+                AtomicI64::new(num("commandlog-reply-larger-than")),
+            ],
+            log_max_len: [
+                AtomicUsize::new(cfg.slowlog_max_len),
+                AtomicUsize::new(num("commandlog-large-request-max-len") as usize),
+                AtomicUsize::new(num("commandlog-large-reply-max-len") as usize),
+            ],
+            min_replicas_to_write: AtomicI64::new(num("min-replicas-to-write")),
+            min_replicas_max_lag: AtomicI64::new(num("min-replicas-max-lag")),
+            obuf,
+            maxmemory_clients: AtomicI64::new(0),
+            client_query_buffer_limit: AtomicUsize::new(num("client-query-buffer-limit") as usize),
+            proto_max_bulk_len: AtomicI64::new(num("proto-max-bulk-len")),
+            values: RwLock::new(BTreeMap::new()),
+        };
+        if let Some(obuf) = v.get("client-output-buffer-limit")
+            && let Ok(parsed) = parse_obuf(obuf)
+        {
+            for (class, l) in parsed {
+                rc.store_obuf(class, l);
+            }
         }
+        if let Ok(mut values) = rc.values.write() {
+            *values = v;
+        }
+        rc
     }
 
     pub fn maxmemory(&self) -> usize {
@@ -417,11 +547,57 @@ impl RuntimeConfig {
     pub fn lfu_decay_time(&self) -> u64 {
         self.lfu_decay_time.load(Ordering::Relaxed)
     }
-    pub fn slowlog_log_slower_than(&self) -> i64 {
-        self.slowlog_log_slower_than.load(Ordering::Relaxed)
+
+    /// Command log threshold (microseconds or bytes); negative disables.
+    pub fn log_threshold(&self, t: LogType) -> i64 {
+        self.log_threshold[t as usize].load(Ordering::Relaxed)
     }
-    pub fn slowlog_max_len(&self) -> usize {
-        self.slowlog_max_len.load(Ordering::Relaxed)
+    pub fn log_max_len(&self, t: LogType) -> usize {
+        self.log_max_len[t as usize].load(Ordering::Relaxed)
+    }
+
+    fn store_obuf(&self, class: ClientClass, l: ObufLimit) {
+        let slot = &self.obuf[class as usize];
+        slot[0].store(l.hard, Ordering::Relaxed);
+        slot[1].store(l.soft, Ordering::Relaxed);
+        slot[2].store(l.soft_seconds, Ordering::Relaxed);
+    }
+
+    /// The output-buffer limit of a client class.
+    pub fn obuf_limit(&self, class: ClientClass) -> ObufLimit {
+        let slot = &self.obuf[class as usize];
+        ObufLimit {
+            hard: slot[0].load(Ordering::Relaxed),
+            soft: slot[1].load(Ordering::Relaxed),
+            soft_seconds: slot[2].load(Ordering::Relaxed),
+        }
+    }
+
+    fn obuf_limits(&self) -> [ObufLimit; 3] {
+        [
+            self.obuf_limit(ClientClass::Normal),
+            self.obuf_limit(ClientClass::Replica),
+            self.obuf_limit(ClientClass::Pubsub),
+        ]
+    }
+
+    /// maxmemory-clients in bytes (a percentage is of maxmemory); 0 = off.
+    pub fn maxmemory_clients(&self) -> u64 {
+        let v = self.maxmemory_clients.load(Ordering::Relaxed);
+        if v >= 0 {
+            v as u64
+        } else {
+            (self.maxmemory() as u64).saturating_mul(v.unsigned_abs()) / 100
+        }
+    }
+
+    pub fn client_query_buffer_limit(&self) -> usize {
+        self.client_query_buffer_limit.load(Ordering::Relaxed)
+    }
+
+    /// Largest bulk argument a client may send.
+    pub fn proto_max_bulk_len(&self) -> i64 {
+        self.proto_max_bulk_len.load(Ordering::Relaxed)
     }
 
     /// Writes are refused for lack of good replicas (Redis's
@@ -443,41 +619,100 @@ impl RuntimeConfig {
         self.value(name).and_then(|v| v.parse().ok()).unwrap_or(0)
     }
 
+    /// Parameters (and aliases) matching any of the glob patterns, sorted by
+    /// name. Hidden parameters only match their exact name.
+    fn matching(&self, patterns: &[String]) -> BTreeMap<&'static str, &'static Param> {
+        let mut out = BTreeMap::new();
+        let patterns: Vec<String> = patterns.iter().map(|p| p.to_ascii_lowercase()).collect();
+        for p in PARAMS {
+            for name in std::iter::once(p.name).chain(p.alias) {
+                if patterns.iter().any(|pat| {
+                    if p.flags & HIDDEN != 0 {
+                        pat == name
+                    } else {
+                        crate::storage::db::glob_match(pat, name)
+                    }
+                }) {
+                    out.insert(name, p);
+                }
+            }
+        }
+        out
+    }
+
     /// CONFIG GET with one or more glob patterns: (name, value) pairs,
     /// including aliases whose name matches.
     pub fn get_matching(&self, patterns: &[String]) -> Vec<(String, String)> {
         let Ok(values) = self.values.read() else {
             return Vec::new();
         };
-        let mut out: BTreeMap<String, String> = BTreeMap::new();
-        for p in PARAMS {
-            let Some(val) = values.get(p.name) else {
-                continue;
-            };
-            let hidden = HIDDEN.contains(&p.name);
-            for name in std::iter::once(&p.name).chain(p.aliases.iter()) {
-                if patterns.iter().any(|pat| {
-                    let pat = pat.to_ascii_lowercase();
-                    if hidden {
-                        pat == *name
-                    } else {
-                        crate::storage::db::glob_match(&pat, name)
-                    }
-                }) {
-                    out.insert(name.to_string(), val.clone());
+        self.matching(patterns)
+            .into_iter()
+            .map(|(name, p)| {
+                (
+                    name.to_string(),
+                    values.get(p.name).cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// CONFIG INFO: name, type, flags, alias and range or values of every
+    /// parameter matching the patterns.
+    pub fn info_matching(&self, patterns: &[String]) -> Vec<ConfigInfo> {
+        self.matching(patterns)
+            .into_iter()
+            .map(|(name, p)| {
+                let is_alias = name != p.name;
+                let mut flags: Vec<&'static str> = FLAG_NAMES
+                    .iter()
+                    .filter(|(f, _)| p.flags & f != 0)
+                    .map(|(_, n)| *n)
+                    .collect();
+                if is_alias {
+                    flags.push("alias");
                 }
-            }
-        }
-        out.into_iter().collect()
+                let (kind, range, values) = match p.kind {
+                    Kind::Bool => ("bool", None, None),
+                    Kind::Int(lo, hi)
+                    | Kind::Memory(lo, hi)
+                    | Kind::MemoryOrPercent(lo, hi)
+                    | Kind::Octal(lo, hi) => ("numeric", Some((lo, hi)), None),
+                    Kind::Enum(v) | Kind::EnumMulti(v) => ("enum", None, Some(v)),
+                    Kind::Str => ("string", None, None),
+                    Kind::Special => ("special", None, None),
+                };
+                ConfigInfo {
+                    name,
+                    kind,
+                    flags,
+                    alias: if is_alias { Some(p.name) } else { p.alias },
+                    range,
+                    values,
+                }
+            })
+            .collect()
+    }
+
+    /// A `--name value` given at startup: like CONFIG SET, but immutable
+    /// and protected parameters may be set too.
+    fn set_startup(&self, name: &str, raw: &str) -> Result<(), String> {
+        let Some(p) = param(name) else {
+            // Valkey refuses unknown directives; rCache warns, so options of
+            // other tools (or newer servers) don't stop it from starting.
+            tracing::warn!("Ignoring unknown option '--{}'", name);
+            return Ok(());
+        };
+        let value = canonical(self, p, raw)?;
+        self.apply(&[(p, value, None)]);
+        Ok(())
     }
 
     /// CONFIG SET with one or more name/value pairs. All pairs are validated
-    /// before any is applied. Returns the Redis error text on failure.
+    /// before any is applied. Returns the Valkey error text on failure.
     pub fn set(&self, pairs: &[(String, String)]) -> Result<(), String> {
-        let mut validated: Vec<(&'static Param, String)> = Vec::with_capacity(pairs.len());
-        // Parsed notify-keyspace-events flags: the normalized string drops
-        // `n` when `A` is set (as in Redis), so it can't be re-parsed.
-        let mut notify_flags = None;
+        let mut validated: Vec<(&'static Param, String, Option<u32>)> =
+            Vec::with_capacity(pairs.len());
         for (name, raw) in pairs {
             let Some(p) = param(name) else {
                 return Err(format!(
@@ -491,87 +726,26 @@ impl RuntimeConfig {
                     name, why
                 )
             };
-            if validated.iter().any(|(q, _)| std::ptr::eq(*q, p)) {
+            if validated.iter().any(|(q, _, _)| std::ptr::eq(*q, p)) {
                 return Err(fail("duplicate parameter"));
             }
-            // Settings Redis can change at runtime but rCache can't yet
-            // accept their current value (a no-op), so a CONFIG GET/SET
-            // round trip works.
-            let fixed_at_startup = RUNTIME_ONLY_IN_REDIS.contains(&p.name);
-            if !p.mutable && !fixed_at_startup {
+            let fixed_at_startup = FIXED_AT_STARTUP.contains(&p.name);
+            if p.flags & IMMUTABLE != 0 && !fixed_at_startup {
                 return Err(fail("can't set immutable config"));
             }
-            let canonical = match p.kind {
-                Kind::Int(min, max) => {
-                    let v: i64 = raw
-                        .parse()
-                        .map_err(|_| fail("argument couldn't be parsed into an integer"))?;
-                    if v < min || v > max {
-                        return Err(fail(&format!(
-                            "argument must be between {} and {} inclusive",
-                            min, max
-                        )));
-                    }
-                    v.to_string()
-                }
-                Kind::Memory => parse_memory(raw)
-                    .ok_or_else(|| fail("argument must be a memory value"))?
-                    .to_string(),
-                Kind::MemoryOrPercent => match raw.strip_suffix('%') {
-                    Some(pct) => {
-                        let v: i64 = pct
-                            .parse()
-                            .map_err(|_| fail("argument must be a memory or percent value"))?;
-                        if v > 100 {
-                            return Err(fail("percentage argument must be less or equal to 100"));
-                        }
-                        if v < 0 {
-                            return Err(fail("argument must be a memory or percent value"));
-                        }
-                        format!("{v}%")
-                    }
-                    None => parse_memory(raw)
-                        .ok_or_else(|| fail("argument must be a memory or percent value"))?
-                        .to_string(),
-                },
-                Kind::Bool => match raw.to_ascii_lowercase().as_str() {
-                    "yes" => "yes".into(),
-                    "no" => "no".into(),
-                    _ => return Err(fail("argument must be 'yes' or 'no'")),
-                },
-                Kind::Enum(opts) => {
-                    let lower = raw.to_ascii_lowercase();
-                    if !opts.contains(&lower.as_str()) {
-                        return Err(fail(&format!(
-                            "argument(s) must be one of the following: {}",
-                            opts.join(", ")
-                        )));
-                    }
-                    lower
-                }
-                Kind::Str => {
-                    if p.name == "notify-keyspace-events" {
-                        // Stored normalized, as Redis reports it (KA -> AK).
-                        match crate::notification::parse_flags(raw) {
-                            Some(flags) => {
-                                notify_flags = Some(flags);
-                                crate::notification::flags_to_string(flags)
-                            }
-                            None => {
-                                return Err(fail(
-                                    "Invalid event class character. Use 'Ag$lshzxeKEtmdn'.",
-                                ));
-                            }
-                        }
-                    } else {
-                        raw.clone()
-                    }
-                }
-            };
-            if fixed_at_startup && self.value(p.name).as_deref() != Some(canonical.as_str()) {
+            if p.flags & PROTECTED != 0
+                && self.value("enable-protected-configs").as_deref() == Some("no")
+            {
+                return Err(fail("can't set protected config"));
+            }
+            let value = canonical(self, p, raw).map_err(|e| fail(&e))?;
+            if fixed_at_startup && self.value(p.name).as_deref() != Some(value.as_str()) {
                 return Err(fail("can't change this config at runtime"));
             }
-            validated.push((p, canonical));
+            let notify = (p.name == "notify-keyspace-events")
+                .then(|| crate::notification::parse_flags(raw))
+                .flatten();
+            validated.push((p, value, notify));
         }
 
         // Port / bind changes take effect by listening anew before anything
@@ -579,8 +753,8 @@ impl RuntimeConfig {
         let new_of = |name: &str| {
             validated
                 .iter()
-                .find(|(p, _)| p.name == name)
-                .map(|(_, v)| v.clone())
+                .find(|(p, _, _)| p.name == name)
+                .map(|(_, v, _)| v.clone())
         };
         let (new_port, new_bind) = (new_of("port"), new_of("bind"));
         let port_changed = new_port
@@ -605,52 +779,75 @@ impl RuntimeConfig {
                 });
             }
         }
+        self.apply(&validated);
+        Ok(())
+    }
 
-        let mut values = self
-            .values
-            .write()
-            .map_err(|_| "ERR internal error".to_string())?;
-        for (p, v) in validated {
+    /// Store validated values and push the ones rCache acts on to where
+    /// they take effect.
+    fn apply(&self, validated: &[(&'static Param, String, Option<u32>)]) {
+        let Ok(mut values) = self.values.write() else {
+            return;
+        };
+        for (p, v, notify) in validated {
+            let n = || v.parse::<i64>().unwrap_or(0);
             match p.name {
-                "maxmemory" => self
-                    .maxmemory
-                    .store(v.parse().unwrap_or(0), Ordering::Relaxed),
+                "maxmemory" => self.maxmemory.store(n() as usize, Ordering::Relaxed),
                 "maxmemory-samples" => self
                     .maxmemory_samples
-                    .store(v.parse().unwrap_or(5), Ordering::Relaxed),
-                "lfu-log-factor" => self
-                    .lfu_log_factor
-                    .store(v.parse().unwrap_or(10), Ordering::Relaxed),
-                "lfu-decay-time" => self
-                    .lfu_decay_time
-                    .store(v.parse().unwrap_or(1), Ordering::Relaxed),
-                "slowlog-log-slower-than" => self
-                    .slowlog_log_slower_than
-                    .store(v.parse().unwrap_or(10000), Ordering::Relaxed),
-                "slowlog-max-len" => self
-                    .slowlog_max_len
-                    .store(v.parse().unwrap_or(128), Ordering::Relaxed),
-                "min-replicas-to-write" => self
-                    .min_replicas_to_write
-                    .store(v.parse().unwrap_or(0), Ordering::Relaxed),
-                "min-replicas-max-lag" => self
-                    .min_replicas_max_lag
-                    .store(v.parse().unwrap_or(10), Ordering::Relaxed),
-                "notify-keyspace-events" => {
-                    crate::notification::set_flags(notify_flags.unwrap_or(0))
+                    .store(n() as usize, Ordering::Relaxed),
+                "lfu-log-factor" => self.lfu_log_factor.store(n() as u64, Ordering::Relaxed),
+                "lfu-decay-time" => self.lfu_decay_time.store(n() as u64, Ordering::Relaxed),
+                "commandlog-execution-slower-than" => {
+                    self.log_threshold[0].store(n(), Ordering::Relaxed)
                 }
+                "commandlog-request-larger-than" => {
+                    self.log_threshold[1].store(n(), Ordering::Relaxed)
+                }
+                "commandlog-reply-larger-than" => {
+                    self.log_threshold[2].store(n(), Ordering::Relaxed)
+                }
+                "commandlog-slow-execution-max-len" => {
+                    self.log_max_len[0].store(n() as usize, Ordering::Relaxed)
+                }
+                "commandlog-large-request-max-len" => {
+                    self.log_max_len[1].store(n() as usize, Ordering::Relaxed)
+                }
+                "commandlog-large-reply-max-len" => {
+                    self.log_max_len[2].store(n() as usize, Ordering::Relaxed)
+                }
+                "min-replicas-to-write" => self.min_replicas_to_write.store(n(), Ordering::Relaxed),
+                "min-replicas-max-lag" => self.min_replicas_max_lag.store(n(), Ordering::Relaxed),
+                "client-output-buffer-limit" => {
+                    if let Ok(parsed) = parse_obuf(v) {
+                        for (class, l) in parsed {
+                            self.store_obuf(class, l);
+                        }
+                    }
+                }
+                "maxmemory-clients" => {
+                    let bytes = match v.strip_suffix('%') {
+                        Some(pct) => -pct.parse::<i64>().unwrap_or(0),
+                        None => n(),
+                    };
+                    self.maxmemory_clients.store(bytes, Ordering::Relaxed);
+                }
+                "client-query-buffer-limit" => self
+                    .client_query_buffer_limit
+                    .store(n() as usize, Ordering::Relaxed),
+                "proto-max-bulk-len" => self.proto_max_bulk_len.store(n(), Ordering::Relaxed),
+                "notify-keyspace-events" => crate::notification::set_flags(notify.unwrap_or(0)),
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))
                 }
-                "acllog-max-len" => crate::command::acl::set_log_max_len(v.parse().unwrap_or(128)),
+                "acllog-max-len" => crate::command::acl::set_log_max_len(n() as usize),
                 "acl-pubsub-default" => {
                     crate::command::acl::set_pubsub_default_all(v == "allchannels")
                 }
                 _ => {}
             }
-            values.insert(p.name, v);
+            values.insert(p.name, v.clone());
         }
-        Ok(())
     }
 
     pub fn maxmemory_policy(&self) -> String {
@@ -672,6 +869,16 @@ impl RuntimeConfig {
     }
 }
 
+/// One CONFIG INFO entry.
+pub struct ConfigInfo {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub flags: Vec<&'static str>,
+    pub alias: Option<&'static str>,
+    pub range: Option<(i128, i128)>,
+    pub values: Option<&'static [&'static str]>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +892,13 @@ mod tests {
     }
 
     #[test]
+    fn table_is_sorted_for_lookup() {
+        assert!(PARAMS.windows(2).all(|w| w[0].name < w[1].name));
+        assert!(param("SLOWLOG-LOG-SLOWER-THAN").is_some());
+        assert!(param("maxclients-reserved").is_some());
+    }
+
+    #[test]
     fn set_and_get_with_aliases() {
         let c = rc();
         c.set(&[pair("hash-max-ziplist-entries", "10")]).unwrap();
@@ -692,6 +906,8 @@ mod tests {
         let got = c.get_matching(&["hash-max-*-entries".into()]);
         assert!(got.contains(&("hash-max-listpack-entries".into(), "10".into())));
         assert!(got.contains(&("hash-max-ziplist-entries".into(), "10".into())));
+        c.set(&[pair("slowlog-log-slower-than", "5")]).unwrap();
+        assert_eq!(c.log_threshold(LogType::Slow), 5);
     }
 
     #[test]
@@ -707,7 +923,12 @@ mod tests {
                 .unwrap_err()
                 .contains("immutable")
         );
-        // Startup-only here but runtime in Redis: the current value is a
+        assert!(
+            c.set(&[pair("dir", "/")])
+                .unwrap_err()
+                .contains("protected")
+        );
+        // Startup-only here but runtime in Valkey: the current value is a
         // no-op, a change is refused.
         let aof = c.value("appendonly").unwrap();
         assert!(c.set(&[pair("appendonly", &aof)]).is_ok());
@@ -723,8 +944,21 @@ mod tests {
                 .unwrap_err()
                 .contains("one of")
         );
+        assert!(
+            c.set(&[pair("maxmemory-clients", "200%")])
+                .unwrap_err()
+                .contains("less or equal to 100")
+        );
+        assert!(
+            c.set(&[pair("commandlog-reply-larger-than", "-2")])
+                .unwrap_err()
+                .contains("between -1 and")
+        );
         // Atomic: one bad pair applies nothing.
-        assert!(c.set(&[pair("maxmemory", "100"), pair("hz", "0")]).is_err());
+        assert!(
+            c.set(&[pair("maxmemory", "100"), pair("hz", "-1")])
+                .is_err()
+        );
         assert_eq!(c.maxmemory(), 0);
     }
 
@@ -733,11 +967,55 @@ mod tests {
         let c = rc();
         c.set(&[
             pair("maxmemory", "2mb"),
-            pair("slowlog-log-slower-than", "0"),
+            pair("commandlog-execution-slower-than", "0"),
+            pair("commandlog-reply-larger-than", "-1"),
         ])
         .unwrap();
         assert_eq!(c.maxmemory(), 2 * 1024 * 1024);
-        assert_eq!(c.slowlog_log_slower_than(), 0);
+        assert_eq!(c.log_threshold(LogType::Slow), 0);
+        assert_eq!(c.log_threshold(LogType::LargeReply), -1);
         assert_eq!(c.value("maxmemory").unwrap(), "2097152");
+        c.set(&[pair("maxmemory-clients", "50%")]).unwrap();
+        assert_eq!(c.maxmemory_clients(), 1024 * 1024);
+    }
+
+    #[test]
+    fn special_values() {
+        let c = rc();
+        c.set(&[pair("client-output-buffer-limit", "pubsub 1mb 512kb 10")])
+            .unwrap();
+        assert_eq!(
+            c.value("client-output-buffer-limit").unwrap(),
+            "normal 0 0 0 slave 268435456 67108864 60 pubsub 1048576 524288 10"
+        );
+        assert_eq!(c.obuf_limit(ClientClass::Pubsub).hard, 1 << 20);
+        assert!(
+            c.set(&[pair("client-output-buffer-limit", "x 1 1 1")])
+                .is_err()
+        );
+        c.set(&[pair("save", "3600 1 300 100")]).unwrap();
+        assert_eq!(c.value("save").unwrap(), "3600 1 300 100");
+        assert!(c.set(&[pair("save", "1")]).is_err());
+        c.set(&[pair("shutdown-on-sigterm", "now nosave")]).unwrap();
+        assert_eq!(c.value("shutdown-on-sigterm").unwrap(), "nosave now");
+        assert!(
+            c.set(&[pair("shutdown-on-sigterm", "save nosave")])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn config_info_entries() {
+        let c = rc();
+        let info = c.info_matching(&["slaveof".into()]);
+        assert_eq!(info.len(), 1);
+        assert_eq!(info[0].alias, Some("replicaof"));
+        assert!(info[0].flags.contains(&"alias"));
+        let info = c.info_matching(&["maxmemory".into()]);
+        assert_eq!(info[0].kind, "numeric");
+        assert_eq!(info[0].range, Some((0, u64::MAX as i128)));
+        // Hidden parameters only by exact name.
+        assert!(c.info_matching(&["key-load-*".into()]).is_empty());
+        assert_eq!(c.info_matching(&["key-load-delay".into()]).len(), 1);
     }
 }

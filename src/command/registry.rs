@@ -381,7 +381,7 @@ impl CommandRegistry {
         // === Server commands expansion ===
         self.register("CONFIG", super::server_cmds::cmd_config, -2);
         self.register("CLIENT", super::server_cmds::cmd_client, -2);
-        self.register("SLOWLOG", super::server_cmds::cmd_slowlog, -2);
+        self.register("SLOWLOG", super::commandlog::cmd_slowlog, -2);
         self.register("MEMORY", super::server_cmds::cmd_memory, -2);
         self.register("LOLWUT", super::server_cmds::cmd_lolwut, -1);
         self.register("HELLO", super::server_cmds::cmd_hello, -1);
@@ -457,7 +457,7 @@ impl CommandRegistry {
         self.register("SPUBLISH", super::stubs::cmd_spublish, 3);
         self.register("SSUBSCRIBE", super::stubs::cmd_ssubscribe_stub, -2);
         self.register("SUNSUBSCRIBE", super::stubs::cmd_sunsubscribe_stub, -1);
-        self.register("COMMANDLOG", super::stubs::cmd_commandlog, -2);
+        self.register("COMMANDLOG", super::commandlog::cmd_commandlog, -2);
         self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, -3);
         self.register("PFSELFTEST", super::stubs::cmd_pfselftest, 1);
         self.register("FAILOVER", super::stubs::cmd_failover, -1);

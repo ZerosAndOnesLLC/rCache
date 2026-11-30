@@ -205,6 +205,45 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
                 Err(e) => RespValue::error(e),
             }
         }
+        "INFO" if ctx.args.len() >= 3 => {
+            let patterns: Vec<String> = ctx.args[2..]
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).to_string())
+                .collect();
+            let bulk = |s: &str| RespValue::bulk_string(bytes::Bytes::from(s.to_string()));
+            let entries = rc
+                .info_matching(&patterns)
+                .into_iter()
+                .map(|info| {
+                    // Field/value pairs (a map for RESP3 clients).
+                    let mut m = vec![
+                        bulk("name"),
+                        bulk(info.name),
+                        bulk("type"),
+                        bulk(info.kind),
+                        bulk("flags"),
+                        RespValue::array(info.flags.iter().map(|f| bulk(f)).collect()),
+                    ];
+                    if let Some(alias) = info.alias {
+                        m.extend([bulk("alias"), bulk(alias)]);
+                    }
+                    if let Some((lo, hi)) = info.range {
+                        m.extend([
+                            bulk("range"),
+                            RespValue::array(vec![bulk(&lo.to_string()), bulk(&hi.to_string())]),
+                        ]);
+                    }
+                    if let Some(values) = info.values {
+                        m.extend([
+                            bulk("values"),
+                            RespValue::array(values.iter().map(|v| bulk(v)).collect()),
+                        ]);
+                    }
+                    RespValue::array(m)
+                })
+                .collect();
+            RespValue::array(entries)
+        }
         // Handled by the connection, which owns the statistics.
         "RESETSTAT" if ctx.args.len() == 2 => RespValue::ok(),
         // rCache has no config file to rewrite.
@@ -222,6 +261,10 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
                 "    Reset statistics reported by the INFO command.",
                 "REWRITE",
                 "    Rewrite the configuration file.",
+                "INFO <pattern> [<pattern> ...]",
+                "    Return information about configs matching the glob-like <pattern>(s).",
+                "HELP",
+                "    Print this help.",
             ]
             .iter()
             .map(|s| RespValue::simple_string(*s))
@@ -233,99 +276,6 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
         )),
     }
 }
-
-/// SLOWLOG command - returns actual slow log entries from the global slowlog.
-pub fn cmd_slowlog(ctx: &mut CommandContext) -> RespValue {
-    if ctx.args.len() < 2 {
-        return RespValue::error("ERR wrong number of arguments for 'slowlog' command");
-    }
-    let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
-    match subcmd.as_str() {
-        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
-            "SLOWLOG",
-            &[
-                "GET [<count>]",
-                "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
-                "    Entries are made of:",
-                "    id, timestamp, time in microseconds, arguments array, client IP and port,",
-                "    client name",
-                "LEN",
-                "    Return the length of the slowlog.",
-                "RESET",
-                "    Reset the slowlog.",
-            ],
-        ),
-        "GET" => {
-            // Default 10 entries; -1 means all.
-            let count = match ctx.args.get(2).map(super::parse::int) {
-                None => 10,
-                Some(Some(-1)) => usize::MAX,
-                Some(Some(n)) if n >= 0 => n as usize,
-                Some(Some(_)) => {
-                    return RespValue::error("ERR count should be greater than or equal to -1");
-                }
-                Some(None) => {
-                    return RespValue::error("ERR value is not an integer or out of range");
-                }
-            };
-            if let Ok(log) = GLOBAL_SLOWLOG.lock() {
-                let entries: Vec<RespValue> = log
-                    .iter()
-                    .rev()
-                    .take(count)
-                    .map(|entry| {
-                        let args: Vec<RespValue> = entry
-                            .args
-                            .iter()
-                            .map(|a| RespValue::bulk_string(bytes::Bytes::from(a.clone())))
-                            .collect();
-                        RespValue::array(vec![
-                            RespValue::integer(entry.id as i64),
-                            RespValue::integer(entry.timestamp as i64),
-                            RespValue::integer(entry.duration_us as i64),
-                            RespValue::array(args),
-                            RespValue::bulk_string(bytes::Bytes::from(entry.client_addr.clone())),
-                            RespValue::bulk_string(bytes::Bytes::from(entry.client_name.clone())),
-                        ])
-                    })
-                    .collect();
-                RespValue::array(entries)
-            } else {
-                RespValue::array(vec![])
-            }
-        }
-        "LEN" => {
-            let len = GLOBAL_SLOWLOG.lock().map(|log| log.len()).unwrap_or(0);
-            RespValue::integer(len as i64)
-        }
-        "RESET" => {
-            if let Ok(mut log) = GLOBAL_SLOWLOG.lock() {
-                log.clear();
-            }
-            RespValue::ok()
-        }
-        _ => RespValue::error(format!(
-            "ERR unknown subcommand or wrong number of arguments for 'slowlog|{}'",
-            subcmd.to_lowercase()
-        )),
-    }
-}
-
-/// Global slowlog accessible from command handlers.
-use std::sync::Mutex;
-
-#[derive(Debug, Clone)]
-pub struct SlowLogEntryGlobal {
-    pub id: u64,
-    pub timestamp: u64,
-    pub duration_us: u64,
-    pub args: Vec<String>,
-    pub client_addr: String,
-    pub client_name: String,
-}
-
-pub static GLOBAL_SLOWLOG: std::sync::LazyLock<Mutex<Vec<SlowLogEntryGlobal>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// MEMORY command stub.
 pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {

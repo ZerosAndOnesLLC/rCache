@@ -1,12 +1,14 @@
 mod acl_clients;
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
+mod client_filter;
 pub(crate) mod clients;
 mod connection;
 mod info;
 pub(crate) mod listener;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
+pub(crate) mod outbox;
 pub(crate) mod pubsub;
 mod resp3;
 pub(crate) mod tracking;
@@ -39,18 +41,6 @@ pub struct LatencyStats {
     pub failed: u64,
     /// Calls refused before running (INFO commandstats rejected_calls).
     pub rejected: u64,
-}
-
-/// A slow log entry.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct SlowLogEntry {
-    pub id: u64,
-    pub timestamp: u64,
-    pub duration_us: u64,
-    pub args: Vec<String>,
-    pub client_addr: String,
-    pub client_name: String,
 }
 
 /// A named namespace containing its own store.
@@ -90,10 +80,6 @@ pub struct SharedState {
     pub function_library: FunctionLibrary,
     /// Per-command latency statistics.
     pub latency_stats: Mutex<HashMap<String, LatencyStats>>,
-    /// Slow log entries.
-    pub slowlog: Mutex<Vec<SlowLogEntry>>,
-    /// Next slow log entry ID.
-    pub slowlog_next_id: AtomicU64,
     /// Named namespaces (multi-tenancy).
     pub namespaces: Mutex<HashMap<String, Store>>,
     /// Per-IP AUTH failure tracking for brute-force backoff that survives
@@ -252,8 +238,6 @@ impl Server {
             script_cache: ScriptCache::new(),
             function_library: FunctionLibrary::new(),
             latency_stats: Mutex::new(HashMap::new()),
-            slowlog: Mutex::new(Vec::new()),
-            slowlog_next_id: AtomicU64::new(0),
             namespaces: Mutex::new(HashMap::new()),
             tracking: std::sync::Mutex::new(tracking::TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),
@@ -326,6 +310,17 @@ impl Server {
                     let removed = aof_log::drain_removed(&mut store);
                     aof_log::append(&expire_state, &removed, false).await;
                 }
+            }
+        });
+
+        // Clients cron: memory accounting / eviction and soft output-buffer
+        // limits of clients whose output is stuck.
+        let cron_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                cron_state.clients.cron();
             }
         });
 

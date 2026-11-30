@@ -66,9 +66,19 @@ pub fn cmd_quit_stub(_ctx: &mut CommandContext) -> RespValue {
 // ============================================================
 
 /// MIGRATE - handled at connection level (needs network I/O). Reached only
-/// when queued inside MULTI, where blocking network I/O is not supported.
-pub fn cmd_migrate_stub(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR MIGRATE is not supported inside MULTI")
+/// from MULTI or a script, where blocking network I/O is not supported: as
+/// in Valkey, a migration of keys that don't exist replies NOKEY without
+/// connecting anywhere; moving existing keys is refused.
+pub fn cmd_migrate_stub(ctx: &mut CommandContext) -> RespValue {
+    let req = match crate::server::migrate::parse(&ctx.args) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let db = ctx.db();
+    if req.keys.iter().all(|k| !db.exists(k)) {
+        return RespValue::simple_string("NOKEY");
+    }
+    RespValue::error("ERR MIGRATE is not supported inside MULTI or scripts")
 }
 
 /// MONITOR - handled at connection level. Reached only when queued inside MULTI.
@@ -95,23 +105,6 @@ pub fn cmd_ssubscribe_stub(_ctx: &mut CommandContext) -> RespValue {
 /// SUNSUBSCRIBE - sharded unsubscribe stub
 pub fn cmd_sunsubscribe_stub(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR SUNSUBSCRIBE handled at connection level")
-}
-
-/// COMMANDLOG subcommand - stub
-pub fn cmd_commandlog(ctx: &mut CommandContext) -> RespValue {
-    if ctx.args.len() < 2 {
-        return RespValue::wrong_arity("commandlog");
-    }
-    let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
-    match subcmd.as_str() {
-        "GET" => RespValue::array(vec![]),
-        "LEN" => RespValue::integer(0),
-        "RESET" => RespValue::ok(),
-        _ => RespValue::error(format!(
-            "ERR unknown subcommand or wrong number of arguments for 'commandlog|{}'",
-            subcmd.to_lowercase()
-        )),
-    }
 }
 
 /// PFSELFTEST - stub returning OK

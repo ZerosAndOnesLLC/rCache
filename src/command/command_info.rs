@@ -442,6 +442,65 @@ fn in_set(set: &std::collections::HashSet<String>, args: &[Bytes]) -> bool {
     }
 }
 
+/// EXEC's conditions (Valkey 9.2): `IFEQ key value`, `IFNE key value`,
+/// `NX key`, `XX key`, as (condition, key position); `None` on a syntax
+/// error.
+pub fn exec_conditions(args: &[Bytes]) -> Option<Vec<(ExecCondition, usize)>> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        let (cond, n) = match args[i].to_ascii_uppercase().as_slice() {
+            b"IFEQ" => (ExecCondition::IfEq, 2),
+            b"IFNE" => (ExecCondition::IfNe, 2),
+            b"NX" => (ExecCondition::Nx, 1),
+            b"XX" => (ExecCondition::Xx, 1),
+            _ => return None,
+        };
+        if i + n >= args.len() {
+            return None;
+        }
+        out.push((cond, i + 1));
+        i += n + 1;
+    }
+    Some(out)
+}
+
+/// An EXEC condition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExecCondition {
+    IfEq,
+    IfNe,
+    Nx,
+    Xx,
+}
+
+fn exec_condition_keys(args: &[Bytes]) -> Option<Vec<(usize, Vec<String>)>> {
+    Some(
+        exec_conditions(args)?
+            .into_iter()
+            .map(|(_, pos)| (pos, flag_list(&["RO", "ACCESS"])))
+            .collect(),
+    )
+}
+
+static NO_MULTI: LazyLock<std::collections::HashSet<String>> =
+    LazyLock::new(|| flagged("NO_MULTI"));
+
+/// Whether the command in `args` can't be queued in a transaction (Valkey's
+/// NO_MULTI flag): its full name (`client|reply`) for the error.
+pub fn no_multi_name(args: &[Bytes]) -> Option<String> {
+    let name = String::from_utf8_lossy(args.first()?).to_ascii_uppercase();
+    if NO_MULTI.contains(&name) {
+        return Some(name.to_ascii_lowercase());
+    }
+    let full = format!(
+        "{}|{}",
+        name,
+        String::from_utf8_lossy(args.get(1)?).to_ascii_uppercase()
+    );
+    NO_MULTI.contains(&full).then(|| full.to_ascii_lowercase())
+}
+
 /// Whether the command in `args` is flagged READONLY.
 pub fn is_readonly(args: &[Bytes]) -> bool {
     in_set(&READONLY, args)
@@ -636,6 +695,28 @@ pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, St
             } else {
                 vec![(3, flags)]
             });
+        }
+        // execGetKeys: the keys of EXEC's conditions; none if they are
+        // malformed.
+        "EXEC" => return Ok(exec_condition_keys(args).unwrap_or_default()),
+        // evalGetKeys / functionGetKeys: no keys (rather than an error) when
+        // numkeys is out of range; the command itself reports that.
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => {
+            let num = std::str::from_utf8(&args[2])
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if num < 1 || num > args.len() as i64 - 3 {
+                return Ok(vec![]);
+            }
+            let flags: &[&str] = if full.ends_with("_RO") {
+                &["RO", "ACCESS"]
+            } else {
+                &["RW", "ACCESS", "UPDATE"]
+            };
+            return Ok((3..3 + num as usize)
+                .map(|i| (i, flag_list(flags)))
+                .collect());
         }
         _ => {}
     }

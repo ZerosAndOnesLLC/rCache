@@ -26,6 +26,8 @@ pub(crate) struct ScriptStats {
     pub errors: Vec<String>,
     /// MONITOR lines for the commands the script ran, in order.
     pub monitor_lines: Vec<String>,
+    /// Commands slow enough for the command log, with their run time (µs).
+    pub slow_calls: Vec<(Vec<bytes::Bytes>, u64)>,
 }
 
 /// Errors kept for matching the script's final reply; older ones are only
@@ -58,6 +60,12 @@ pub(crate) fn monitoring() -> bool {
 /// Add a MONITOR line for a command the script ran.
 pub(crate) fn push_monitor_line(line: String) {
     PENDING.with(|p| p.borrow_mut().stats.monitor_lines.push(line));
+}
+
+/// Keep a command the script ran for the command log (the caller logs it
+/// under its own client once the script returns).
+pub(crate) fn push_slow_call(args: Vec<bytes::Bytes>, usec: u64) {
+    PENDING.with(|p| p.borrow_mut().stats.slow_calls.push((args, usec)));
 }
 
 /// How a command called from a script ended.
