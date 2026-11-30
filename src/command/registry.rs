@@ -378,7 +378,7 @@ impl CommandRegistry {
         self.register("SSUBSCRIBE", super::stubs::cmd_ssubscribe_stub, -2);
         self.register("SUNSUBSCRIBE", super::stubs::cmd_sunsubscribe_stub, -1);
         self.register("COMMANDLOG", super::stubs::cmd_commandlog, -2);
-        self.register("PFDEBUG", super::stubs::cmd_pfdebug, -1);
+        self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, -3);
         self.register("PFSELFTEST", super::stubs::cmd_pfselftest, 1);
         self.register("FAILOVER", super::stubs::cmd_failover, -1);
         self.register("SYNC", super::stubs::cmd_sync, 1);

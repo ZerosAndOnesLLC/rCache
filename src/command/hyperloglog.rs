@@ -460,6 +460,48 @@ pub fn cmd_pfmerge(ctx: &mut CommandContext) -> RespValue {
     RespValue::ok()
 }
 
+/// PFDEBUG GETREG|ENCODING|TODENSE key (DECODE is not supported).
+pub fn cmd_pfdebug(ctx: &mut CommandContext) -> RespValue {
+    if ctx.args.len() != 3 {
+        return RespValue::wrong_arity("pfdebug");
+    }
+    let sub = ctx.args[1].to_ascii_lowercase();
+    let key = ctx.args[2].clone();
+    let mut hll = match load(ctx, &key) {
+        Ok(Some(h)) => h,
+        Ok(None) => return RespValue::error("ERR The specified key does not exist"),
+        Err(e) => return e,
+    };
+    match sub.as_slice() {
+        b"getreg" => {
+            // Like Redis, reading the registers converts the value to dense.
+            if hll.sparse {
+                hll.sparse = false;
+                store(ctx, &key, &hll);
+            }
+            RespValue::array(
+                hll.regs
+                    .iter()
+                    .map(|r| RespValue::integer(*r as i64))
+                    .collect(),
+            )
+        }
+        b"encoding" => RespValue::simple_string(if hll.sparse { "sparse" } else { "dense" }),
+        b"todense" => {
+            let converted = hll.sparse;
+            if converted {
+                hll.sparse = false;
+                store(ctx, &key, &hll);
+            }
+            RespValue::integer(converted as i64)
+        }
+        _ => RespValue::error(format!(
+            "ERR Unknown PFDEBUG subcommand '{}'",
+            String::from_utf8_lossy(&ctx.args[1])
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
