@@ -14,9 +14,8 @@ use serde_json::Value;
 
 use crate::protocol::RespValue;
 
-static TABLE: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("command_table.json")).unwrap_or_default()
-});
+static TABLE: LazyLock<HashMap<String, Value>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("command_table.json")).unwrap_or_default());
 
 fn bulk(s: &str) -> RespValue {
     RespValue::bulk_string(Bytes::from(s.to_string()))
@@ -28,14 +27,21 @@ fn status(s: &str) -> RespValue {
 
 fn strings(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 /// Definitions for the subcommands of `container` (upper case).
 fn subcommands(container: &str) -> Vec<(&'static String, &'static Value)> {
     let prefix = format!("{}|", container);
-    let mut subs: Vec<_> = TABLE.iter().filter(|(k, _)| k.starts_with(&prefix)).collect();
+    let mut subs: Vec<_> = TABLE
+        .iter()
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .collect();
     subs.sort_by(|a, b| a.0.cmp(b.0));
     subs
 }
@@ -77,7 +83,9 @@ fn reply_flags(def: &Value) -> Vec<String> {
     let specs = def.get("key_specs").and_then(Value::as_array);
     let movable = specs.is_some_and(|s| {
         s.iter().any(|spec| {
-            spec.get("begin_search").and_then(|b| b.get("index")).is_none()
+            spec.get("begin_search")
+                .and_then(|b| b.get("index"))
+                .is_none()
                 || spec.get("find_keys").and_then(|f| f.get("range")).is_none()
                 || strings(spec.get("flags")).iter().any(|f| f == "INCOMPLETE")
         })
@@ -96,7 +104,8 @@ fn legacy_range(def: &Value) -> (i64, i64, i64) {
     let (mut first, mut last, mut step) = (0i64, 0i64, 0i64);
     for spec in specs {
         let (Some(pos), Some(range)) = (
-            spec.pointer("/begin_search/index/pos").and_then(Value::as_i64),
+            spec.pointer("/begin_search/index/pos")
+                .and_then(Value::as_i64),
             spec.pointer("/find_keys/range"),
         ) else {
             continue;
@@ -120,17 +129,37 @@ fn legacy_range(def: &Value) -> (i64, i64, i64) {
 }
 
 fn key_spec_reply(spec: &Value) -> RespValue {
-    let flags: Vec<RespValue> = strings(spec.get("flags")).iter().map(|f| status(f)).collect();
+    let flags: Vec<RespValue> = strings(spec.get("flags"))
+        .iter()
+        .map(|f| status(f))
+        .collect();
     let (bs_type, bs_spec) = match spec.get("begin_search") {
         Some(b) if b.get("index").is_some() => (
             "index",
-            vec![(bulk("pos"), RespValue::integer(b.pointer("/index/pos").and_then(Value::as_i64).unwrap_or(0)))],
+            vec![(
+                bulk("pos"),
+                RespValue::integer(b.pointer("/index/pos").and_then(Value::as_i64).unwrap_or(0)),
+            )],
         ),
         Some(b) if b.get("keyword").is_some() => (
             "keyword",
             vec![
-                (bulk("keyword"), bulk(b.pointer("/keyword/keyword").and_then(Value::as_str).unwrap_or(""))),
-                (bulk("startfrom"), RespValue::integer(b.pointer("/keyword/startfrom").and_then(Value::as_i64).unwrap_or(0))),
+                (
+                    bulk("keyword"),
+                    bulk(
+                        b.pointer("/keyword/keyword")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    ),
+                ),
+                (
+                    bulk("startfrom"),
+                    RespValue::integer(
+                        b.pointer("/keyword/startfrom")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                    ),
+                ),
             ],
         ),
         _ => ("unknown", vec![]),
@@ -140,14 +169,32 @@ fn key_spec_reply(spec: &Value) -> RespValue {
             "range",
             ["lastkey", "step", "limit"]
                 .iter()
-                .map(|k| (bulk(k), RespValue::integer(f.pointer(&format!("/range/{}", k)).and_then(Value::as_i64).unwrap_or(0))))
+                .map(|k| {
+                    (
+                        bulk(k),
+                        RespValue::integer(
+                            f.pointer(&format!("/range/{}", k))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
+                        ),
+                    )
+                })
                 .collect(),
         ),
         Some(f) if f.get("keynum").is_some() => (
             "keynum",
             ["keynumidx", "firstkey", "step"]
                 .iter()
-                .map(|k| (bulk(k), RespValue::integer(f.pointer(&format!("/keynum/{}", k)).and_then(Value::as_i64).unwrap_or(0))))
+                .map(|k| {
+                    (
+                        bulk(k),
+                        RespValue::integer(
+                            f.pointer(&format!("/keynum/{}", k))
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0),
+                        ),
+                    )
+                })
                 .collect(),
         ),
         _ => ("unknown", vec![]),
@@ -159,11 +206,17 @@ fn key_spec_reply(spec: &Value) -> RespValue {
     entries.push((bulk("flags"), RespValue::RespSet(flags)));
     entries.push((
         bulk("begin_search"),
-        RespValue::Map(vec![(bulk("type"), bulk(bs_type)), (bulk("spec"), RespValue::Map(bs_spec))]),
+        RespValue::Map(vec![
+            (bulk("type"), bulk(bs_type)),
+            (bulk("spec"), RespValue::Map(bs_spec)),
+        ]),
     ));
     entries.push((
         bulk("find_keys"),
-        RespValue::Map(vec![(bulk("type"), bulk(fk_type)), (bulk("spec"), RespValue::Map(fk_spec))]),
+        RespValue::Map(vec![
+            (bulk("type"), bulk(fk_type)),
+            (bulk("spec"), RespValue::Map(fk_spec)),
+        ]),
     ));
     RespValue::Map(entries)
 }
@@ -174,7 +227,10 @@ fn info_reply(full: &str, def: &Value) -> RespValue {
     let subs: Vec<RespValue> = if full.contains('|') {
         Vec::new()
     } else {
-        subcommands(full).iter().map(|(k, v)| info_reply(k, v)).collect()
+        subcommands(full)
+            .iter()
+            .map(|(k, v)| info_reply(k, v))
+            .collect()
     };
     RespValue::array(vec![
         bulk(&full.to_lowercase()),
@@ -184,7 +240,12 @@ fn info_reply(full: &str, def: &Value) -> RespValue {
         RespValue::integer(last),
         RespValue::integer(step),
         RespValue::RespSet(acl_categories(def).iter().map(|c| status(c)).collect()),
-        RespValue::RespSet(strings(def.get("command_tips")).iter().map(|t| bulk(&t.to_lowercase())).collect()),
+        RespValue::RespSet(
+            strings(def.get("command_tips"))
+                .iter()
+                .map(|t| bulk(&t.to_lowercase()))
+                .collect(),
+        ),
         RespValue::RespSet(
             def.get("key_specs")
                 .and_then(Value::as_array)
@@ -223,14 +284,28 @@ fn arg_docs(args: &Value) -> RespValue {
         list.iter()
             .map(|a| {
                 let mut m = Vec::new();
-                for key in ["name", "type", "display_text", "key_spec_index", "token", "summary", "since", "deprecated_since", "value"] {
+                for key in [
+                    "name",
+                    "type",
+                    "display_text",
+                    "key_spec_index",
+                    "token",
+                    "summary",
+                    "since",
+                    "deprecated_since",
+                    "value",
+                ] {
                     if let Some(v) = a.get(key) {
                         let rendered = match v {
                             Value::Number(n) => RespValue::integer(n.as_i64().unwrap_or(0)),
                             Value::String(s) => bulk(s),
                             other => bulk(&other.to_string()),
                         };
-                        let key = if key == "display_text" { "display_text" } else { key };
+                        let key = if key == "display_text" {
+                            "display_text"
+                        } else {
+                            key
+                        };
                         m.push((bulk(key), rendered));
                     }
                 }
@@ -253,7 +328,14 @@ fn arg_docs(args: &Value) -> RespValue {
 
 fn docs_reply(full: &str, def: &Value) -> RespValue {
     let mut m = Vec::new();
-    for key in ["summary", "since", "group", "complexity", "deprecated_since", "replaced_by"] {
+    for key in [
+        "summary",
+        "since",
+        "group",
+        "complexity",
+        "deprecated_since",
+        "replaced_by",
+    ] {
         if let Some(v) = def.get(key).and_then(Value::as_str) {
             m.push((bulk(key), bulk(v)));
         }
@@ -262,7 +344,12 @@ fn docs_reply(full: &str, def: &Value) -> RespValue {
     if !doc_flags.is_empty() {
         m.push((
             bulk("doc_flags"),
-            RespValue::RespSet(doc_flags.iter().map(|f| status(&f.to_lowercase())).collect()),
+            RespValue::RespSet(
+                doc_flags
+                    .iter()
+                    .map(|f| status(&f.to_lowercase()))
+                    .collect(),
+            ),
         ));
     }
     if let Some(hist) = def.get("history").and_then(Value::as_array)
@@ -285,7 +372,11 @@ fn docs_reply(full: &str, def: &Value) -> RespValue {
         if !subs.is_empty() {
             m.push((
                 bulk("subcommands"),
-                RespValue::Map(subs.iter().map(|(k, v)| (bulk(&k.to_lowercase()), docs_reply(k, v))).collect()),
+                RespValue::Map(
+                    subs.iter()
+                        .map(|(k, v)| (bulk(&k.to_lowercase()), docs_reply(k, v)))
+                        .collect(),
+                ),
             ));
         }
     }
@@ -298,7 +389,11 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
     let name = String::from_utf8_lossy(&args[0]).to_uppercase();
     let (full, def) = match TABLE.get(&name) {
         Some(d) if args.len() > 1 && !subcommands(&name).is_empty() => {
-            let sub = format!("{}|{}", name, String::from_utf8_lossy(&args[1]).to_uppercase());
+            let sub = format!(
+                "{}|{}",
+                name,
+                String::from_utf8_lossy(&args[1]).to_uppercase()
+            );
             match TABLE.get(&sub) {
                 Some(sd) => (sub, sd),
                 None => (name.clone(), d),
@@ -339,11 +434,23 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
             return Ok(keys);
         }
         "MIGRATE" => {
-            let flags = vec!["RW".into(), "ACCESS".into(), "DELETE".into(), "INCOMPLETE".into()];
+            let flags = vec![
+                "RW".into(),
+                "ACCESS".into(),
+                "DELETE".into(),
+                "INCOMPLETE".into(),
+            ];
             if let Some(p) = (6..args.len()).find(|&i| upper(i) == "KEYS") {
-                return Ok(args[p + 1..].iter().map(|k| (k.clone(), flags.clone())).collect());
+                return Ok(args[p + 1..]
+                    .iter()
+                    .map(|k| (k.clone(), flags.clone()))
+                    .collect());
             }
-            return Ok(if args[3].is_empty() { vec![] } else { vec![(args[3].clone(), flags)] });
+            return Ok(if args[3].is_empty() {
+                vec![]
+            } else {
+                vec![(args[3].clone(), flags)]
+            });
         }
         _ => {}
     }
@@ -354,15 +461,24 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
     let mut out = Vec::new();
     for spec in specs {
         let flags = strings(spec.get("flags"));
-        let first = if let Some(pos) = spec.pointer("/begin_search/index/pos").and_then(Value::as_i64) {
+        let first = if let Some(pos) = spec
+            .pointer("/begin_search/index/pos")
+            .and_then(Value::as_i64)
+        {
             pos
         } else if let Some(kw) = spec.pointer("/begin_search/keyword") {
-            let word = kw.get("keyword").and_then(Value::as_str).unwrap_or("").to_uppercase();
+            let word = kw
+                .get("keyword")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_uppercase();
             let from = kw.get("startfrom").and_then(Value::as_i64).unwrap_or(1);
             let found = if from >= 0 {
                 (from..argc).find(|&i| upper(i as usize) == word)
             } else {
-                (1..=(argc + from)).rev().find(|&i| upper(i as usize) == word)
+                (1..=(argc + from))
+                    .rev()
+                    .find(|&i| upper(i as usize) == word)
             };
             match found {
                 Some(i) => i + 1,
@@ -376,7 +492,11 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
         }
         let (last, step) = if let Some(range) = spec.pointer("/find_keys/range") {
             let lastkey = range.get("lastkey").and_then(Value::as_i64).unwrap_or(0);
-            let step = range.get("step").and_then(Value::as_i64).unwrap_or(1).max(1);
+            let step = range
+                .get("step")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+                .max(1);
             let limit = range.get("limit").and_then(Value::as_i64).unwrap_or(0);
             let last = if lastkey >= 0 {
                 first + lastkey
@@ -459,7 +579,10 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
             let mut names: Vec<String> = if args.len() == 2 {
                 registered.keys().cloned().collect()
             } else {
-                args[2..].iter().map(|a| String::from_utf8_lossy(a).to_uppercase()).collect()
+                args[2..]
+                    .iter()
+                    .map(|a| String::from_utf8_lossy(a).to_uppercase())
+                    .collect()
             };
             names.sort();
             RespValue::Map(
@@ -467,7 +590,10 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
                     .iter()
                     .filter_map(|n| {
                         let arity = *registered.get(n)?;
-                        Some((bulk(&n.to_lowercase()), docs_reply(n, &definition(n, arity))))
+                        Some((
+                            bulk(&n.to_lowercase()),
+                            docs_reply(n, &definition(n, arity)),
+                        ))
                     })
                     .collect(),
             )
@@ -488,13 +614,16 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
                 return RespValue::error("ERR syntax error");
             }
             let value = String::from_utf8_lossy(&args[4]).to_string();
-            let keep: Vec<&String> = match String::from_utf8_lossy(&args[3]).to_uppercase().as_str() {
+            let keep: Vec<&String> = match String::from_utf8_lossy(&args[3]).to_uppercase().as_str()
+            {
                 "MODULE" => vec![],
                 "ACLCAT" => all
                     .iter()
                     .filter(|n| {
                         let def = definition(&n.to_uppercase(), 0);
-                        acl_categories(&def).iter().any(|c| c[1..].eq_ignore_ascii_case(&value))
+                        acl_categories(&def)
+                            .iter()
+                            .any(|c| c[1..].eq_ignore_ascii_case(&value))
                     })
                     .collect(),
                 "PATTERN" => all
@@ -528,9 +657,13 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
         "HELP" => RespValue::array(
             [
                 "COMMAND <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
-                "(no subcommand)", "COUNT", "GETKEYS <full-command>",
-                "GETKEYSANDFLAGS <full-command>", "INFO [<command-name> ...]",
-                "DOCS [<command-name> ...]", "LIST [FILTERBY (MODULE <module-name>|ACLCAT <category>|PATTERN <pattern>)]",
+                "(no subcommand)",
+                "COUNT",
+                "GETKEYS <full-command>",
+                "GETKEYSANDFLAGS <full-command>",
+                "INFO [<command-name> ...]",
+                "DOCS [<command-name> ...]",
+                "LIST [FILTERBY (MODULE <module-name>|ACLCAT <category>|PATTERN <pattern>)]",
                 "HELP",
             ]
             .iter()
@@ -568,8 +701,16 @@ mod tests {
         assert_eq!(keys(&["xgroup", "create", "key", "g", "$"]), vec!["key"]);
         assert_eq!(keys(&["eval", "return 1", "1", "key"]), vec!["key"]);
         assert!(keys(&["eval", "return 1", "0"]).is_empty());
-        assert_eq!(keys(&["sort", "abc", "store", "invalid", "store", "stillbad", "store", "def"]), vec!["abc", "def"]);
-        assert_eq!(keys(&["xread", "count", "1", "streams", "s1", "s2", "0", "0"]), vec!["s1", "s2"]);
+        assert_eq!(
+            keys(&[
+                "sort", "abc", "store", "invalid", "store", "stillbad", "store", "def"
+            ]),
+            vec!["abc", "def"]
+        );
+        assert_eq!(
+            keys(&["xread", "count", "1", "streams", "s1", "s2", "0", "0"]),
+            vec!["s1", "s2"]
+        );
         assert!(get_keys(&a(&["zinterstore", "zz", "1443677133621497600", "asdf"])).is_err());
     }
 

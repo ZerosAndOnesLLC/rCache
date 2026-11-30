@@ -147,8 +147,12 @@ fn pausable_on_write_pause(cmd: &str, args: &[Bytes]) -> bool {
         "EVAL" => !script_is_read_only(args.get(1).map(|b| &b[..]).unwrap_or_default()),
         "EVALSHA" => args
             .get(1)
-            .and_then(|sha| crate::command::scripting::cached_script(&String::from_utf8_lossy(sha)))
-            .is_none_or(|body| !script_is_read_only(body.as_bytes())),
+            .and_then(|sha| {
+                crate::scripting_engine::eval::cached_script_read_only(&String::from_utf8_lossy(
+                    sha,
+                ))
+            })
+            .is_none_or(|read_only| !read_only),
         "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => false,
         _ => crate::persistence::propagate::is_write_command(cmd),
     }
@@ -740,6 +744,13 @@ impl Connection {
         // Feed MONITOR clients (only commands that passed auth and ACL checks).
         self.feed_monitors(&cmd_name, &args);
 
+        // A script running past busy-reply-threshold: only ALLOW_BUSY
+        // commands are served; everything else gets BUSY.
+        if let Some(reply) = self.busy_reply(&cmd_name, &args) {
+            self.tx_error |= self.in_multi;
+            return reply;
+        }
+
         // CLIENT PAUSE: like Redis, every command (ALL) or every write
         // (WRITE) is held back until the pause ends — after argument checks,
         // so malformed commands still get their error immediately.
@@ -1020,8 +1031,21 @@ impl Connection {
             Vec::new()
         };
 
-        // Execute command with store lock
-        let mut store = self.state.store.lock().await;
+        let args_for_busy: Vec<Bytes> = args.iter().take(2).cloned().collect();
+        // Execute command with store lock. A long-running script holds the
+        // lock; once it passes busy-reply-threshold, reply BUSY instead of
+        // waiting (as Redis does).
+        let state = Arc::clone(&self.state);
+        let mut store = loop {
+            tokio::select! {
+                guard = state.store.lock() => break guard,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    if let Some(reply) = self.busy_reply(&cmd_name, &args_for_busy) {
+                        return reply;
+                    }
+                }
+            }
+        };
 
         // Check memory eviction before write commands
         if is_write {
@@ -1506,6 +1530,33 @@ impl Connection {
             tcp_port: self.state.config.port,
         };
         self.text_reply(super::info::build(&self.state, store, &sections, &extra))
+    }
+
+    /// While a script has run past busy-reply-threshold, Redis serves only
+    /// commands flagged ALLOW_BUSY. Returns the reply for this command in that
+    /// state, or `None` to process it normally.
+    fn busy_reply(&self, cmd_name: &str, args: &[Bytes]) -> Option<RespValue> {
+        use crate::scripting_engine::{functions, run};
+        let threshold_ms = crate::runtime_config::get().int("lua-time-limit").max(0) as u64;
+        let is_eval = run::busy_script(std::time::Duration::from_millis(threshold_ms))?;
+        let sub = args
+            .get(1)
+            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
+        match (cmd_name, sub.as_deref()) {
+            ("SCRIPT", Some("KILL")) => Some(run::kill(true)),
+            ("FUNCTION", Some("KILL")) => Some(run::kill(false)),
+            ("FUNCTION", Some("STATS")) => Some(functions::busy_stats()),
+            (
+                "AUTH" | "HELLO" | "MULTI" | "DISCARD" | "WATCH" | "UNWATCH" | "QUIT" | "RESET"
+                | "REPLCONF" | "SHUTDOWN",
+                _,
+            ) => None,
+            _ => Some(RespValue::error(if is_eval {
+                "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
+            } else {
+                "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
+            })),
+        }
     }
 
     /// Plain text reply: verbatim string in RESP3, bulk string in RESP2.

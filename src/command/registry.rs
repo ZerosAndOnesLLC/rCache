@@ -100,6 +100,12 @@ impl CommandRegistry {
         &self.arities
     }
 
+    /// Arity of a registered command (`name` in upper case): positive =
+    /// exact argument count, negative = minimum.
+    pub fn arity(&self, name: &str) -> Option<i32> {
+        self.commands.get(name).map(|e| e.arity)
+    }
+
     fn register_all(&mut self) {
         // === String commands ===
         self.register("SET", super::strings::cmd_set, -3);

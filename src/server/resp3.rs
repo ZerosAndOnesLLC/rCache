@@ -159,9 +159,11 @@ pub fn to_resp2(v: RespValue) -> RespValue {
         RespValue::Array(items) => RespValue::Array(items.into_iter().map(to_resp2).collect()),
         RespValue::Double(d) => RespValue::bulk_string(Bytes::from(format_double(d))),
         RespValue::Boolean(b) => RespValue::integer(i64::from(b)),
-        RespValue::VerbatimString(b) => {
-            RespValue::BulkString(if b.len() >= 4 && b[3] == b':' { b.slice(4..) } else { b })
-        }
+        RespValue::VerbatimString(b) => RespValue::BulkString(if b.len() >= 4 && b[3] == b':' {
+            b.slice(4..)
+        } else {
+            b
+        }),
         RespValue::BigNumber(s) => RespValue::bulk_string(Bytes::from(s)),
         RespValue::BlobError(b) => RespValue::error(String::from_utf8_lossy(&b).to_string()),
         RespValue::Resp3Null => RespValue::Null,

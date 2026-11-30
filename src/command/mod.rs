@@ -1,8 +1,8 @@
 pub(crate) mod acl;
-pub(crate) mod command_info;
 mod advanced;
 mod bitmap;
 mod cluster;
+pub(crate) mod command_info;
 mod geo;
 mod hash;
 mod hyperloglog;
