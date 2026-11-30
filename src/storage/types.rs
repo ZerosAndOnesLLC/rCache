@@ -78,13 +78,7 @@ impl RedisObject {
                     "skiplist"
                 }
             }
-            RedisObject::Stream(s) => {
-                if s.entries.len() <= 128 {
-                    "listpack"
-                } else {
-                    "stream"
-                }
-            }
+            RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
         }
     }
@@ -383,11 +377,37 @@ impl fmt::Display for StreamId {
     }
 }
 
+/// A stream. Entries live in `entries` (live entries only); `nodes` mirrors
+/// Redis's radix tree of listpack nodes so that node-granular behaviour
+/// (approximate trimming, `XINFO` node counts) matches Redis.
 #[derive(Debug, Clone)]
 pub struct StreamData {
     pub entries: BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
     pub last_id: StreamId,
-    pub groups: HashMap<Bytes, ConsumerGroup>,
+    pub groups: BTreeMap<Bytes, ConsumerGroup>,
+    /// Number of entries ever added to the stream.
+    pub entries_added: u64,
+    /// Largest ID ever deleted with XDEL (tombstone).
+    pub max_deleted_entry_id: StreamId,
+    /// First live entry ID as recorded by Redis (0-0 when empty).
+    pub first_id: StreamId,
+    /// Listpack nodes keyed by their master entry ID.
+    pub nodes: BTreeMap<StreamId, StreamNode>,
+}
+
+/// Bookkeeping for one listpack node of a stream.
+#[derive(Debug, Clone)]
+pub struct StreamNode {
+    /// Fields of the master entry (the first entry added to the node).
+    pub master_fields: Vec<Bytes>,
+    /// Live entries in the node.
+    pub live: u64,
+    /// Entries flagged as deleted but still physically in the node.
+    pub deleted: u64,
+    /// Encoded size of all entries appended to the node (listpack bytes).
+    pub entries_bytes: usize,
+    /// ID of the last entry appended to the node (live or deleted).
+    pub last_id: StreamId,
 }
 
 impl StreamData {
@@ -395,7 +415,11 @@ impl StreamData {
         Self {
             entries: BTreeMap::new(),
             last_id: StreamId::zero(),
-            groups: HashMap::new(),
+            groups: BTreeMap::new(),
+            entries_added: 0,
+            max_deleted_entry_id: StreamId::zero(),
+            first_id: StreamId::zero(),
+            nodes: BTreeMap::new(),
         }
     }
 
@@ -416,19 +440,29 @@ impl StreamData {
     }
 }
 
+/// `SCG_INVALID_ENTRIES_READ`: the group's read counter is unknown.
+pub const INVALID_ENTRIES_READ: i64 = -1;
+
 #[derive(Debug, Clone)]
 pub struct ConsumerGroup {
     pub last_delivered: StreamId,
+    /// Logical read counter (`entries_read`), or [`INVALID_ENTRIES_READ`].
+    pub entries_read: i64,
     pub pel: BTreeMap<StreamId, PendingEntry>,
-    pub consumers: HashMap<Bytes, ConsumerData>,
+    pub consumers: BTreeMap<Bytes, ConsumerData>,
 }
 
 impl ConsumerGroup {
     pub fn new(last_delivered: StreamId) -> Self {
+        Self::with_entries_read(last_delivered, INVALID_ENTRIES_READ)
+    }
+
+    pub fn with_entries_read(last_delivered: StreamId, entries_read: i64) -> Self {
         Self {
             last_delivered,
+            entries_read,
             pel: BTreeMap::new(),
-            consumers: HashMap::new(),
+            consumers: BTreeMap::new(),
         }
     }
 }
@@ -442,6 +476,19 @@ pub struct PendingEntry {
 
 #[derive(Debug, Clone)]
 pub struct ConsumerData {
-    pub pel: HashSet<StreamId>,
+    pub pel: BTreeSet<StreamId>,
+    /// Last time the consumer attempted an interaction (ms).
     pub seen_time: u64,
+    /// Last successful interaction (ms), or -1 if never.
+    pub active_time: i64,
+}
+
+impl ConsumerData {
+    pub fn new(now: u64) -> Self {
+        Self {
+            pel: BTreeSet::new(),
+            seen_time: now,
+            active_time: -1,
+        }
+    }
 }

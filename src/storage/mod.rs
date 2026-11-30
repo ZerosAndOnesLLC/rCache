@@ -2,6 +2,7 @@ pub mod clock;
 pub mod db;
 mod expiry;
 mod store;
+pub mod stream;
 pub mod types;
 
 pub use db::Database;
