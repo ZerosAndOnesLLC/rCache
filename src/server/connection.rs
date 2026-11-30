@@ -819,11 +819,19 @@ impl Connection {
             return self.handle_pubsub_cmd(&args).await;
         }
 
+        let subscribed =
+            !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty();
+
+        // RESP2 clients in subscribed mode get PING as a pub/sub-style reply.
+        if subscribed && cmd_name == "PING" && self.resp_version < 3 && args.len() <= 2 {
+            return RespValue::array(vec![
+                RespValue::bulk_string(Bytes::from_static(b"pong")),
+                RespValue::bulk_string(args.get(1).cloned().unwrap_or_default()),
+            ]);
+        }
+
         // In pub/sub mode, only SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PING/RESET/QUIT are allowed
-        if (!self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty())
-            && cmd_name != "PING"
-            && cmd_name != "RESET"
-        {
+        if subscribed && cmd_name != "PING" && cmd_name != "RESET" {
             return RespValue::error(format!(
                 "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                 cmd_name.to_lowercase()
