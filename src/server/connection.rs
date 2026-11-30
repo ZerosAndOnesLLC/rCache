@@ -2569,6 +2569,14 @@ impl Connection {
                 self.handle_client(&args).await
             } else if name == "INFO" {
                 self.info_with_store(&store, &args).await
+            } else if name == "SUBSCRIBE" {
+                self.handle_subscribe(&args).await
+            } else if name == "UNSUBSCRIBE" {
+                self.handle_unsubscribe(&args).await
+            } else if name == "PSUBSCRIBE" {
+                self.handle_psubscribe(&args).await
+            } else if name == "PUNSUBSCRIBE" {
+                self.handle_punsubscribe(&args).await
             } else {
                 let mut ctx = CommandContext {
                     store: &mut store,
