@@ -503,6 +503,14 @@ impl Connection {
                     .last_exec_us
                     .unwrap_or_else(|| start.elapsed().as_micros() as u64);
                 let response = self.convert_to_resp3(response);
+                let response = if matches!(
+                    cmd_name.as_str(),
+                    "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE"
+                ) {
+                    self.pubsub_frame(response)
+                } else {
+                    response
+                };
                 self.sync_handle();
 
                 // Record latency stats. Skip on auth-related rejections so an
@@ -606,8 +614,20 @@ impl Connection {
         }
     }
 
+    /// RESP3 sends (un)subscribe confirmations as push messages.
+    fn pubsub_frame(&self, v: RespValue) -> RespValue {
+        match v {
+            RespValue::Array(items) if self.resp_version >= 3 => RespValue::Push(items),
+            other => other,
+        }
+    }
+
     /// CLIENT REPLY: decide whether this reply is sent.
     fn apply_reply_mode(&mut self, response: RespValue) -> Option<RespValue> {
+        // Push messages are not replies: CLIENT REPLY OFF doesn't silence them.
+        if matches!(response, RespValue::Push(_)) {
+            return Some(response);
+        }
         if self.suppress_reply {
             // CLIENT REPLY OFF / SKIP: no reply for the command itself.
             return None;
@@ -2175,7 +2195,7 @@ impl Connection {
         } else {
             // Write all but the last directly, return the last
             for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
+                let data = self.pubsub_frame(resp.clone()).serialize();
                 let _ = self.stream.write_all(&data).await;
             }
             responses.into_iter().last().unwrap()
@@ -2216,7 +2236,7 @@ impl Connection {
             responses.into_iter().next().unwrap()
         } else {
             for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
+                let data = self.pubsub_frame(resp.clone()).serialize();
                 let _ = self.stream.write_all(&data).await;
             }
             responses.into_iter().last().unwrap()
@@ -2250,7 +2270,7 @@ impl Connection {
             responses.into_iter().next().unwrap()
         } else {
             for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
+                let data = self.pubsub_frame(resp.clone()).serialize();
                 let _ = self.stream.write_all(&data).await;
             }
             responses.into_iter().last().unwrap()
@@ -2291,7 +2311,7 @@ impl Connection {
             responses.into_iter().next().unwrap()
         } else {
             for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
+                let data = self.pubsub_frame(resp.clone()).serialize();
                 let _ = self.stream.write_all(&data).await;
             }
             responses.into_iter().last().unwrap()
