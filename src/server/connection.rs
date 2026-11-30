@@ -1207,6 +1207,11 @@ impl Connection {
             return self.handle_client(&args).await;
         }
 
+        // Returns only if the server does not shut down.
+        if cmd_name == "SHUTDOWN" {
+            return super::shutdown::shutdown(&self.state, &args).await;
+        }
+
         if cmd_name == "INFO" {
             return self.handle_info(&args).await;
         }

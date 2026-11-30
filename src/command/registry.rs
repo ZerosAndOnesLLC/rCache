@@ -341,7 +341,7 @@ impl CommandRegistry {
         self.register("REPLICAOF", super::replication::cmd_replicaof, 3);
         self.register("SLAVEOF", super::replication::cmd_replicaof, 3); // alias
         self.register("REPLCONF", super::replication::cmd_replconf, -1);
-        self.register("PSYNC", super::replication::cmd_psync, -3);
+        self.register("PSYNC", super::replication::cmd_psync, 3);
         self.register("WAIT", super::replication::cmd_wait, 3);
 
         // === Stream commands ===
@@ -407,11 +407,11 @@ impl CommandRegistry {
         self.register("LOLWUT", super::server_cmds::cmd_lolwut, -1);
         self.register("HELLO", super::server_cmds::cmd_hello, -1);
         self.register("RESET", super::server_cmds::cmd_reset, 1);
-        self.register("DEBUG", super::server_cmds::cmd_debug, -2);
+        self.register("DEBUG", super::server_cmds::cmd_debug, -1);
 
         // === Persistence commands ===
         self.register("SAVE", super::persistence_cmds::cmd_save, 1);
-        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, -1);
+        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, 1);
         self.register("LASTSAVE", super::persistence_cmds::cmd_lastsave, 1);
         self.register("BGREWRITEAOF", super::persistence_cmds::cmd_bgrewriteaof, 1);
 
@@ -435,7 +435,7 @@ impl CommandRegistry {
         self.register("PUNSUBSCRIBE", super::stubs::cmd_punsubscribe_stub, -1);
         self.register("PUBLISH", super::stubs::cmd_publish, 3);
         self.register("PUBSUB", super::stubs::cmd_pubsub_stub, -2);
-        self.register("QUIT", super::stubs::cmd_quit_stub, -1);
+        self.register("QUIT", super::stubs::cmd_quit_stub, 1);
 
         // === Deprecated aliases (Group 2) ===
         self.register("HMSET", super::hash::cmd_hmset, -4);

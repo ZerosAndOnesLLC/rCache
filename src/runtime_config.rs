@@ -76,6 +76,15 @@ pub(crate) struct Param {
 /// current value is accepted (a no-op) so a CONFIG GET/SET round trip works.
 const FIXED_AT_STARTUP: &[&str] = &["appendonly", "tls-port", "unixsocket", "cluster-enabled"];
 
+/// `save` was set to "" (by CONFIG SET or at startup): SHUTDOWN does not
+/// save unless told to. rCache's own default (no automatic snapshots) still
+/// saves on SHUTDOWN, as it always has.
+static SAVING_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn saving_disabled() -> bool {
+    SAVING_DISABLED.load(Ordering::Relaxed)
+}
+
 /// Error reply for writes refused by min-replicas-to-write.
 pub const NOREPLICAS: &str = "NOREPLICAS Not enough good replicas to write.";
 
@@ -863,6 +872,7 @@ impl RuntimeConfig {
                     .store(n() as usize, Ordering::Relaxed),
                 "proto-max-bulk-len" => self.proto_max_bulk_len.store(n(), Ordering::Relaxed),
                 "latency-tracking" => self.latency_tracking.store(v == "yes", Ordering::Relaxed),
+                "save" => SAVING_DISABLED.store(v.is_empty(), Ordering::Relaxed),
                 "notify-keyspace-events" => crate::notification::set_flags(notify.unwrap_or(0)),
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))

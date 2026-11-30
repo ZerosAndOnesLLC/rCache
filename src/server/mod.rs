@@ -14,6 +14,7 @@ pub(crate) mod monitor;
 pub(crate) mod outbox;
 pub(crate) mod pubsub;
 mod resp3;
+mod shutdown;
 pub(crate) mod tracking;
 
 use bytes::Bytes;
@@ -365,6 +366,10 @@ impl Server {
                 eventloop::cron(tick);
             }
         });
+
+        // SIGTERM / SIGINT shut down gracefully (shutdown-on-sigterm/-sigint).
+        #[cfg(unix)]
+        tokio::spawn(shutdown::handle_signals(Arc::clone(&state)));
 
         // Clients cron: memory accounting / eviction and soft output-buffer
         // limits of clients whose output is stuck.
