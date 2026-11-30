@@ -462,30 +462,10 @@ pub fn cmd_command(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-/// SHUTDOWN [NOSAVE|SAVE] - saves RDB and exits.
-pub fn cmd_shutdown(ctx: &mut CommandContext) -> RespValue {
-    let nosave =
-        ctx.args.len() >= 2 && String::from_utf8_lossy(&ctx.args[1]).to_uppercase() == "NOSAVE";
-
-    if !nosave {
-        // Save RDB before exit if there is data
-        let total_keys: usize = (0..ctx.store.db_count())
-            .map(|i| ctx.store.db(i).len())
-            .sum();
-        if total_keys > 0 {
-            let path = std::path::Path::new("dump.rdb");
-            match crate::persistence::rdb::save(ctx.store, path) {
-                Ok(()) => {
-                    tracing::info!("RDB saved on SHUTDOWN ({} keys)", total_keys);
-                }
-                Err(e) => {
-                    tracing::error!("Failed to save RDB on SHUTDOWN: {}", e);
-                }
-            }
-        }
-    }
-
-    // Signal shutdown by returning OK; in a full impl we'd use process::exit
-    // but that would prevent proper cleanup
-    RespValue::ok()
+/// SHUTDOWN - registry entry (for COMMAND); see `server::shutdown`.
+pub fn cmd_shutdown(_ctx: &mut CommandContext) -> RespValue {
+    // SHUTDOWN is carried out by the client connection (it saves, syncs the
+    // AOF and exits; see server::shutdown). Anything else reaching the
+    // registry handler gets an error rather than a silent OK.
+    RespValue::error("ERR SHUTDOWN can only be called by a client connection")
 }

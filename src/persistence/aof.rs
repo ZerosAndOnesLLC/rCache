@@ -261,7 +261,9 @@ impl AofWriter {
             return Err(e);
         }
 
-        std::fs::rename(&temp_path, &self.path)?;
+        std::fs::rename(&temp_path, &self.path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp_path);
+        })?;
 
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);

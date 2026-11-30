@@ -137,7 +137,11 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
         Ok(())
     })();
     match result {
-        Ok(()) => std::fs::rename(&temp_path, path),
+        // A failed rename (e.g. a directory in the way) must not leave the
+        // temporary file behind.
+        Ok(()) => std::fs::rename(&temp_path, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp_path);
+        }),
         Err(e) => {
             let _ = std::fs::remove_file(&temp_path);
             Err(e)
