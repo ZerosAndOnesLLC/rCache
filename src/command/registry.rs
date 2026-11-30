@@ -341,12 +341,12 @@ impl CommandRegistry {
         self.register("RPOPLPUSH", super::list::cmd_rpoplpush, 3);
         self.register("BRPOPLPUSH", super::list::cmd_brpoplpush, 4);
         self.register("HSTRLEN", super::hash::cmd_hstrlen, 3);
-        self.register("GEORADIUS", super::stubs::cmd_georadius, -6);
-        self.register("GEORADIUSBYMEMBER", super::stubs::cmd_georadiusbymember, -5);
-        self.register("GEORADIUS_RO", super::stubs::cmd_georadius, -6);
+        self.register("GEORADIUS", super::geo::cmd_georadius, -6);
+        self.register("GEORADIUSBYMEMBER", super::geo::cmd_georadiusbymember, -5);
+        self.register("GEORADIUS_RO", super::geo::cmd_georadius_ro, -6);
         self.register(
             "GEORADIUSBYMEMBER_RO",
-            super::stubs::cmd_georadiusbymember,
+            super::geo::cmd_georadiusbymember_ro,
             -5,
         );
 
