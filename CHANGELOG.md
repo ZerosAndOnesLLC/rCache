@@ -3,6 +3,17 @@
 ## Unreleased
 
 ### Features
+- **Valkey 9 data-type commands** — per-field hash expiration (`HSETEX`,
+  `HGETEX`, `HGETDEL`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`,
+  `HPERSIST`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`) with active
+  expiry of fields, `hexpired` notifications, `expired_fields` and
+  `keys_with_volatile_items` in INFO, and TTLs kept by RENAME/MOVE/COPY,
+  `DUMP`/`RESTORE` (Valkey's `RDB_TYPE_HASH_2`, interchangeable with Valkey),
+  RDB and AOF. Also `MSETEX`, `INCREX`, `DELEX`, `DELIFEQ`, `SET ... IFEQ/IFNE`,
+  `SISMEMBER ... XX`, `MOVE ... REPLACE`, the `ZRANGE` family's `XX`,
+  `XDELEX`, `XACKDEL`, `XREAD ... +`, `GEOSEARCH`/`GEOSEARCHSTORE ... BYPOLYGON`,
+  `BITCOUNT key start`, `HSCAN ... NOVALUES`, `ZSCAN ... NOSCORES`,
+  `rdb-version-check`, and `import-mode` with `CLIENT IMPORT-SOURCE`.
 - **Keyspace notifications** — `CONFIG SET notify-keyspace-events` now publishes
   `__keyspace@<db>__:<key>` / `__keyevent@<db>__:<event>` messages with the
   event names, classes and order of Redis 7.2, including `new`, `expired`,
@@ -51,6 +62,14 @@
   16 KB per request, as in Redis.
 
 ### Fixes
+- Valkey 9 behaviour for data types: an expiry already in the past (`SET`,
+  `GETEX`, `EXPIRE` family) deletes the key as an expiration (`expired`
+  event, `expired_keys`); sorted sets report `btree` instead of `skiplist`
+  and stay `btree` once converted; lex ranges over mixed scores, score bounds
+  (no empty bound, hex floats), `BITPOS` argument checks, `INCRBYFLOAT` NaN
+  and overflow errors, `SWAPDB`/`MOVE`/`RESTORE` errors, SCAN option errors,
+  compact collections returned whole by `SSCAN`/`HSCAN`/`ZSCAN`, and
+  `MEMORY USAGE` counting the key.
 - Script errors raised by `return redis.call(...)` now end with
   ` script: <sha>, on @user_script:<line>.` like Redis, and EVAL errors name
   the script by its bare SHA1 (was `f_<sha>`).

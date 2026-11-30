@@ -29,16 +29,16 @@ The full list of recognised commands is generated from the source on the
 
 | Feature | rCache | Notes |
 |---|---|---|
-| Strings | Yes | All `SET` options, `GETEX`, `LCS` |
+| Strings | Yes | All `SET` options (incl. `IFEQ`/`IFNE`), `GETEX`, `LCS`, `MSETEX`, `INCREX`, `DELEX`, `DELIFEQ` |
 | Lists | Yes | |
-| Sets | Yes | |
+| Sets | Yes | `SISMEMBER ... XX` |
 | Hashes | Yes | |
-| Sorted sets | Yes | |
-| Streams and consumer groups | Yes | Pending entries are not persisted |
+| Sorted sets | Yes | `ZRANGE` family `XX` |
+| Streams and consumer groups | Yes | `XDELEX`, `XACKDEL`, `XREAD ... +`; pending entries are not persisted |
 | Bitmaps and `BITFIELD` | Yes | |
 | HyperLogLog | Yes | Dense encoding only |
-| Geospatial | Yes | |
-| Per-field hash expiration (`HEXPIRE`) | Accepted | |
+| Geospatial | Yes | `GEOSEARCH ... BYPOLYGON` |
+| Per-field hash expiration | Yes | `HSETEX`, `HGETEX`, `HGETDEL`, `HEXPIRE` family, `HPERSIST`, `HTTL` family; active expiry, AOF/RDB/`DUMP` |
 | Compact encodings (listpack, intset) | No | `OBJECT ENCODING` reports Redis names |
 
 ## Blocking commands
