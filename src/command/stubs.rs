@@ -47,8 +47,10 @@ pub fn cmd_punsubscribe_stub(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR PUNSUBSCRIBE handled at connection level")
 }
 
-pub fn cmd_publish_stub(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR PUBLISH handled at connection level")
+/// PUBLISH channel message
+pub fn cmd_publish(ctx: &mut CommandContext) -> RespValue {
+    let (channel, message) = (ctx.args[1].clone(), ctx.args[2].clone());
+    RespValue::integer(ctx.store.publish(&channel, &message))
 }
 
 pub fn cmd_pubsub_stub(_ctx: &mut CommandContext) -> RespValue {

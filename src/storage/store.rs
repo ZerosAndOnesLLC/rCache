@@ -14,7 +14,13 @@ pub struct Store {
     lfu_eviction_pool: Vec<(Bytes, u8, usize)>,
     /// Modification count at the last save (see `dirty`).
     saved_modifications: u64,
+    /// Delivers PUBLISH from command handlers (scripts, EXEC); set by the
+    /// server. Returns the number of receivers.
+    publisher: Option<Publisher>,
 }
+
+/// Publishes a message on a channel, returning the number of receivers.
+pub type Publisher = std::sync::Arc<dyn Fn(&Bytes, &Bytes) -> i64 + Send + Sync>;
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,7 +39,18 @@ impl Store {
             last_save: 0,
             lfu_eviction_pool: Vec::with_capacity(EVICTION_POOL_SIZE),
             saved_modifications: 0,
+            publisher: None,
         }
+    }
+
+    /// Route PUBLISH run by command handlers to the server's subscribers.
+    pub fn set_publisher(&mut self, publisher: Publisher) {
+        self.publisher = Some(publisher);
+    }
+
+    /// PUBLISH: deliver to subscribers, returning how many received it.
+    pub fn publish(&self, channel: &Bytes, message: &Bytes) -> i64 {
+        self.publisher.as_ref().map_or(0, |p| p(channel, message))
     }
 
     pub fn db(&self, index: usize) -> &Database {

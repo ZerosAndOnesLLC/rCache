@@ -178,7 +178,7 @@ pub fn publish(pubsub: &mut PubSubManager, events: &[Event]) {
 pub async fn flush(state: &SharedState, store: &mut Store) {
     let events = store.take_events();
     if !events.is_empty() {
-        let mut pubsub = state.pubsub.lock().await;
+        let mut pubsub = state.pubsub();
         publish(&mut pubsub, &events);
     }
 }

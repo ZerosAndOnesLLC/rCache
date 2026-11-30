@@ -447,9 +447,7 @@ impl Connection {
         if self.monitoring {
             self.state.monitors.remove(self.client_id);
         }
-        let mut pubsub = self.state.pubsub.lock().await;
-        pubsub.remove_client(self.client_id);
-        drop(pubsub);
+        self.state.pubsub().remove_client(self.client_id);
         if self.tracking_enabled {
             let mut tracking = self.state.tracking.lock().await;
             tracking.remove_client(self.client_id);
@@ -915,9 +913,6 @@ impl Connection {
         if cmd_name == "PUNSUBSCRIBE" {
             return self.handle_punsubscribe(&args).await;
         }
-        if cmd_name == "PUBLISH" {
-            return self.handle_publish(&args).await;
-        }
         if cmd_name == "PUBSUB" {
             return self.handle_pubsub_cmd(&args).await;
         }
@@ -933,8 +928,9 @@ impl Connection {
             ]);
         }
 
-        // In pub/sub mode, only SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PING/RESET/QUIT are allowed
-        if subscribed && cmd_name != "PING" && cmd_name != "RESET" {
+        // RESP2 clients in pub/sub mode may only (un)subscribe, PING, QUIT and
+        // RESET; RESP3 clients can run any command (pushes are distinguishable).
+        if subscribed && self.resp_version < 3 && cmd_name != "PING" && cmd_name != "RESET" {
             return RespValue::error(format!(
                 "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                 cmd_name.to_lowercase()
@@ -1082,7 +1078,7 @@ impl Connection {
                 let channels: Vec<Bytes> = self.subscribed_channels.iter().cloned().collect();
                 let patterns: Vec<Bytes> = self.subscribed_patterns.iter().cloned().collect();
                 if !channels.is_empty() || !patterns.is_empty() {
-                    let mut pubsub = self.state.pubsub.lock().await;
+                    let mut pubsub = self.state.pubsub();
                     for ch in &channels {
                         pubsub.unsubscribe(self.client_id, ch);
                     }
@@ -1638,7 +1634,7 @@ impl Connection {
             .map(|a| String::from_utf8_lossy(a).to_string())
             .collect();
         let (pubsub_channels, pubsub_patterns) = {
-            let pubsub = self.state.pubsub.lock().await;
+            let pubsub = self.state.pubsub();
             (pubsub.channels.len(), pubsub.patterns.len())
         };
         let extra = super::info::Extra {
@@ -2261,7 +2257,7 @@ impl Connection {
 
         for channel in channels {
             self.subscribed_channels.insert(channel.clone());
-            let mut pubsub = self.state.pubsub.lock().await;
+            let mut pubsub = self.state.pubsub();
             let tx = self.pubsub_tx.clone().unwrap();
             pubsub.subscribe(self.client_id, channel.clone(), tx);
             let sub_count = pubsub.client_channel_count(self.client_id)
@@ -2300,7 +2296,7 @@ impl Connection {
 
         for channel in channels {
             self.subscribed_channels.remove(&channel);
-            let mut pubsub = self.state.pubsub.lock().await;
+            let mut pubsub = self.state.pubsub();
             pubsub.unsubscribe(self.client_id, &channel);
             let sub_count = pubsub.client_channel_count(self.client_id)
                 + pubsub.client_pattern_count(self.client_id);
@@ -2339,7 +2335,7 @@ impl Connection {
 
         for pattern in patterns {
             self.subscribed_patterns.insert(pattern.clone());
-            let mut pubsub = self.state.pubsub.lock().await;
+            let mut pubsub = self.state.pubsub();
             let tx = self.pubsub_tx.clone().unwrap();
             pubsub.psubscribe(self.client_id, pattern.clone(), tx);
             let sub_count = pubsub.client_channel_count(self.client_id)
@@ -2375,7 +2371,7 @@ impl Connection {
 
         for pattern in patterns {
             self.subscribed_patterns.remove(&pattern);
-            let mut pubsub = self.state.pubsub.lock().await;
+            let mut pubsub = self.state.pubsub();
             pubsub.punsubscribe(self.client_id, &pattern);
             let sub_count = pubsub.client_channel_count(self.client_id)
                 + pubsub.client_pattern_count(self.client_id);
@@ -2405,17 +2401,6 @@ impl Connection {
         }
     }
 
-    async fn handle_publish(&self, args: &[Bytes]) -> RespValue {
-        if args.len() != 3 {
-            return RespValue::wrong_arity("publish");
-        }
-        let channel = args[1].clone();
-        let message = args[2].clone();
-        let mut pubsub = self.state.pubsub.lock().await;
-        let count = pubsub.publish(&channel, &message);
-        RespValue::integer(count)
-    }
-
     async fn handle_pubsub_cmd(&self, args: &[Bytes]) -> RespValue {
         if args.len() < 2 {
             return RespValue::wrong_arity("pubsub");
@@ -2440,7 +2425,7 @@ impl Connection {
                 ],
             );
         }
-        let pubsub = self.state.pubsub.lock().await;
+        let pubsub = self.state.pubsub();
 
         match subcmd.as_str() {
             "CHANNELS" => {

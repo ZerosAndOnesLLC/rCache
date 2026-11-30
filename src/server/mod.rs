@@ -200,7 +200,9 @@ pub struct SharedState {
     pub config: Config,
     pub registry: CommandRegistry,
     pub start_time: Instant,
-    pub pubsub: Mutex<PubSubManager>,
+    /// Synchronous: also used by command handlers (PUBLISH from scripts).
+    /// Never held across an await.
+    pub pubsub: Arc<std::sync::Mutex<PubSubManager>>,
     pub next_client_id: AtomicU64,
     pub aof_writer: Mutex<Option<AofWriter>>,
     /// True when an AOF writer is open (fixed at startup).
@@ -253,6 +255,11 @@ pub struct SharedState {
 }
 
 impl SharedState {
+    /// Lock the pub/sub registry (briefly; never across an await).
+    pub fn pubsub(&self) -> std::sync::MutexGuard<'_, PubSubManager> {
+        self.pubsub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// CLIENT PAUSE: keep the most restrictive mode and the later deadline of
     /// an existing pause, as Redis does.
     pub fn pause(&self, until: Instant, all: bool) {
@@ -410,13 +417,21 @@ impl Server {
         let aof_active = aof_writer.is_some();
         let mut store = self.store;
         store.set_log_removals(aof_active);
+        let pubsub = Arc::new(std::sync::Mutex::new(PubSubManager::new()));
+        let for_handlers = Arc::clone(&pubsub);
+        store.set_publisher(Arc::new(move |channel: &Bytes, message: &Bytes| {
+            for_handlers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publish(channel, message)
+        }));
 
         let state = Arc::new(SharedState {
             store: Mutex::new(store),
             config: self.config.clone(),
             registry: CommandRegistry::new(),
             start_time: Instant::now(),
-            pubsub: Mutex::new(PubSubManager::new()),
+            pubsub,
             next_client_id: AtomicU64::new(1),
             aof_active,
             aof_writer: Mutex::new(aof_writer),

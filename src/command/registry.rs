@@ -372,7 +372,7 @@ impl CommandRegistry {
         self.register("UNSUBSCRIBE", super::stubs::cmd_unsubscribe_stub, -1);
         self.register("PSUBSCRIBE", super::stubs::cmd_psubscribe_stub, -2);
         self.register("PUNSUBSCRIBE", super::stubs::cmd_punsubscribe_stub, -1);
-        self.register("PUBLISH", super::stubs::cmd_publish_stub, 3);
+        self.register("PUBLISH", super::stubs::cmd_publish, 3);
         self.register("PUBSUB", super::stubs::cmd_pubsub_stub, -2);
         self.register("QUIT", super::stubs::cmd_quit_stub, 1);
 
