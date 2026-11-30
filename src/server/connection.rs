@@ -513,10 +513,12 @@ impl Connection {
                     .last_exec_us
                     .unwrap_or_else(|| start.elapsed().as_micros() as u64);
                 let response = self.convert_to_resp3(response);
-                let response = if matches!(
+                // (Un)subscribe confirmations are push messages, even in RESP2.
+                let pubsub_push = matches!(
                     cmd_name.as_str(),
                     "SUBSCRIBE" | "PSUBSCRIBE" | "UNSUBSCRIBE" | "PUNSUBSCRIBE"
-                ) {
+                ) && matches!(response, RespValue::Array(_));
+                let response = if pubsub_push {
                     self.pubsub_frame(response)
                 } else {
                     response
@@ -588,7 +590,7 @@ impl Connection {
                 self.state
                     .commands_processed
                     .fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(self.apply_reply_mode(response)));
+                return Ok(Some(self.apply_reply_mode(response, pubsub_push)));
             }
         }
     }
@@ -662,24 +664,24 @@ impl Connection {
         }
     }
 
-    /// CLIENT REPLY: decide whether this reply is sent.
-    fn apply_reply_mode(&mut self, response: RespValue) -> Option<RespValue> {
-        // Push messages are not replies: CLIENT REPLY OFF doesn't silence them.
-        if matches!(response, RespValue::Push(_)) {
-            return Some(response);
-        }
+    /// CLIENT REPLY: decide whether this reply is sent. Push messages
+    /// (including (un)subscribe confirmations in RESP2, as in Redis 7.2) are
+    /// not replies: CLIENT REPLY OFF / SKIP doesn't silence them.
+    fn apply_reply_mode(&mut self, response: RespValue, pubsub_push: bool) -> Option<RespValue> {
+        let push = pubsub_push || matches!(response, RespValue::Push(_));
         if self.suppress_reply {
             // CLIENT REPLY OFF / SKIP: no reply for the command itself.
-            return None;
+            return push.then_some(response);
         }
-        match self.reply_mode {
-            ReplyMode::On => Some(response),
-            ReplyMode::Off => None,
+        let send = match self.reply_mode {
+            ReplyMode::On => true,
+            ReplyMode::Off => false,
             ReplyMode::Skip => {
                 self.reply_mode = ReplyMode::On;
-                None
+                false
             }
-        }
+        };
+        (send || push).then_some(response)
     }
 
     /// Add a slowlog entry if `duration_us` reaches the threshold. Arguments
