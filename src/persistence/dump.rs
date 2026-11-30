@@ -78,21 +78,21 @@ mod tests {
     #[test]
     fn roundtrip_collections() {
         let list: VecDeque<Bytes> = ["a", "b", "c"].iter().map(|s| Bytes::from(*s)).collect();
-        match roundtrip(RedisObject::List(list.clone())) {
-            RedisObject::List(l) => assert_eq!(l, list),
+        match roundtrip(RedisObject::List(list.clone().into())) {
+            RedisObject::List(l) => assert_eq!(l.into_items(), list),
             _ => panic!("wrong type"),
         }
 
         let set: HashSet<Bytes> = ["x", "y"].iter().map(|s| Bytes::from(*s)).collect();
-        match roundtrip(RedisObject::Set(set.clone())) {
-            RedisObject::Set(s) => assert_eq!(s, set),
+        match roundtrip(RedisObject::Set(set.clone().into())) {
+            RedisObject::Set(s) => assert_eq!(s.into_items(), set),
             _ => panic!("wrong type"),
         }
 
         let mut hash = HashMap::new();
         hash.insert(Bytes::from("f"), Bytes::from("v"));
-        match roundtrip(RedisObject::Hash(hash.clone())) {
-            RedisObject::Hash(h) => assert_eq!(h, hash),
+        match roundtrip(RedisObject::Hash(hash.clone().into())) {
+            RedisObject::Hash(h) => assert_eq!(h.into_items(), hash),
             _ => panic!("wrong type"),
         }
     }

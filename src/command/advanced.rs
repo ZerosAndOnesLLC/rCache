@@ -152,13 +152,20 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
         }
         i += 1;
     }
+    if len_only && idx_mode {
+        return RespValue::error(
+            "ERR If you want both the length and indexes, please just use IDX.",
+        );
+    }
 
     // Get the two string values
     let s1 = {
         let db = ctx.db();
         match db.get(&key1) {
             Some(RedisObject::String(b)) => b.clone(),
-            Some(_) => return RespValue::wrong_type(),
+            Some(_) => {
+                return RespValue::error("ERR The specified keys must contain string values");
+            }
             None => Bytes::new(),
         }
     };
@@ -167,7 +174,9 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
         let db = ctx.db();
         match db.get(&key2) {
             Some(RedisObject::String(b)) => b.clone(),
-            Some(_) => return RespValue::wrong_type(),
+            Some(_) => {
+                return RespValue::error("ERR The specified keys must contain string values");
+            }
             None => Bytes::new(),
         }
     };
@@ -199,7 +208,6 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
     if idx_mode {
         // Backtrack to find all match ranges
         let matches = lcs_matches(a, b, &dp, min_match_len);
-        let total_len = matches.iter().map(|m| m.len).sum::<usize>() as i64;
 
         let mut match_array = Vec::new();
         for mat in &matches {
@@ -223,7 +231,7 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
             RespValue::bulk_string(Bytes::from("matches")),
             RespValue::array(match_array),
             RespValue::bulk_string(Bytes::from("len")),
-            RespValue::integer(total_len),
+            RespValue::integer(lcs_len),
         ]);
     }
 
@@ -279,7 +287,8 @@ fn lcs_matches(a: &[u8], b: &[u8], dp: &[Vec<u32>], min_match_len: usize) -> Vec
     }
     positions.reverse();
 
-    // Group consecutive positions into match ranges
+    // Group consecutive positions into match ranges (reported last to first,
+    // in the order Redis' backtracking finds them).
     let mut matches = Vec::new();
     if positions.is_empty() {
         return matches;
@@ -311,6 +320,7 @@ fn lcs_matches(a: &[u8], b: &[u8], dp: &[Vec<u32>], min_match_len: usize) -> Vec
         }
     }
 
+    matches.reverse();
     matches
 }
 

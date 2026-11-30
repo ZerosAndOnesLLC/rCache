@@ -1,6 +1,6 @@
 use super::registry::CommandContext;
 use crate::protocol::RespValue;
-use crate::storage::RedisObject;
+use crate::storage::{RedisObject, SetValue};
 use bytes::Bytes;
 use std::collections::HashSet;
 
@@ -12,7 +12,7 @@ const MAX_RAND_COUNT: u64 = 1_000_000;
 fn get_set<'a>(
     ctx: &'a mut CommandContext,
     key: &Bytes,
-) -> Result<Option<&'a HashSet<Bytes>>, RespValue> {
+) -> Result<Option<&'a SetValue>, RespValue> {
     match ctx.db().get(key) {
         Some(RedisObject::Set(s)) => Ok(Some(s)),
         Some(_) => Err(RespValue::wrong_type()),
@@ -23,7 +23,7 @@ fn get_set<'a>(
 fn get_set_mut<'a>(
     ctx: &'a mut CommandContext,
     key: &Bytes,
-) -> Result<Option<&'a mut HashSet<Bytes>>, RespValue> {
+) -> Result<Option<&'a mut SetValue>, RespValue> {
     match ctx.db().get_mut(key) {
         Some(RedisObject::Set(s)) => Ok(Some(s)),
         Some(_) => Err(RespValue::wrong_type()),
@@ -31,13 +31,10 @@ fn get_set_mut<'a>(
     }
 }
 
-fn ensure_set<'a>(
-    ctx: &'a mut CommandContext,
-    key: &Bytes,
-) -> Result<&'a mut HashSet<Bytes>, RespValue> {
+fn ensure_set<'a>(ctx: &'a mut CommandContext, key: &Bytes) -> Result<&'a mut SetValue, RespValue> {
     match ctx
         .db()
-        .get_or_insert_with(key, || RedisObject::Set(HashSet::new()))
+        .get_or_insert_with(key, || RedisObject::Set(SetValue::new()))
     {
         RedisObject::Set(s) => Ok(s),
         _ => Err(RespValue::wrong_type()),
@@ -60,6 +57,7 @@ pub fn cmd_sadd(ctx: &mut CommandContext) -> RespValue {
         Ok(s) => s,
         Err(e) => return e,
     };
+    set.size_hint(&members[0], members.len());
     let mut added = 0i64;
     for m in members {
         if set.insert(m) {
@@ -265,7 +263,7 @@ pub fn cmd_spop(ctx: &mut CommandContext) -> RespValue {
 // Helper to collect a set from the db or return an empty set if key doesn't exist.
 fn collect_set(ctx: &mut CommandContext, key: &Bytes) -> Result<HashSet<Bytes>, RespValue> {
     match ctx.db().get(key) {
-        Some(RedisObject::Set(s)) => Ok(s.clone()),
+        Some(RedisObject::Set(s)) => Ok((**s).clone()),
         Some(_) => Err(RespValue::wrong_type()),
         None => Ok(HashSet::new()),
     }
@@ -303,7 +301,7 @@ pub fn cmd_sdiffstore(ctx: &mut CommandContext) -> RespValue {
         result = result.difference(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::Set(result));
+    ctx.db().store_result(dest, RedisObject::Set(result.into()));
     RespValue::integer(len)
 }
 
@@ -339,7 +337,7 @@ pub fn cmd_sinterstore(ctx: &mut CommandContext) -> RespValue {
         result = result.intersection(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::Set(result));
+    ctx.db().store_result(dest, RedisObject::Set(result.into()));
     RespValue::integer(len)
 }
 
@@ -411,7 +409,7 @@ pub fn cmd_sunionstore(ctx: &mut CommandContext) -> RespValue {
         result = result.union(&other).cloned().collect();
     }
     let len = result.len() as i64;
-    ctx.db().store_result(dest, RedisObject::Set(result));
+    ctx.db().store_result(dest, RedisObject::Set(result.into()));
     RespValue::integer(len)
 }
 
@@ -420,25 +418,37 @@ pub fn cmd_smove(ctx: &mut CommandContext) -> RespValue {
     let dst = ctx.args[2].clone();
     let member = ctx.args[3].clone();
 
-    // Remove from source
-    let removed = match get_set_mut(ctx, &src) {
-        Ok(Some(set)) => set.remove(&member),
-        Ok(None) => return RespValue::integer(0),
-        Err(e) => return e,
+    // Type-check both keys before touching either (Redis replies WRONGTYPE
+    // for a bad destination even when the move would be a no-op).
+    let db = ctx.db();
+    let in_src = match db.get(&src) {
+        Some(RedisObject::Set(s)) => s.contains(&member),
+        Some(_) => return RespValue::wrong_type(),
+        None => return RespValue::integer(0),
     };
-
-    if !removed {
-        return RespValue::integer(0);
+    let in_dst = match db.get(&dst) {
+        Some(RedisObject::Set(s)) => s.contains(&member),
+        Some(_) => return RespValue::wrong_type(),
+        None => false,
+    };
+    if src == dst || !in_src {
+        return RespValue::integer(in_src as i64);
     }
 
+    if let Some(RedisObject::Set(s)) = db.get_mut(&src) {
+        s.remove(&member);
+    }
     cleanup_empty_set(ctx, &src);
 
-    // Add to destination
-    let dest_set = match ensure_set(ctx, &dst) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-    dest_set.insert(member);
-
+    // Only touch the destination when the member is actually added, so a
+    // WATCH on it is not invalidated by a no-op.
+    if !in_dst {
+        match ensure_set(ctx, &dst) {
+            Ok(s) => {
+                s.insert(member);
+            }
+            Err(e) => return e,
+        }
+    }
     RespValue::integer(1)
 }

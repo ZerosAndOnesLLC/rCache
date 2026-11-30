@@ -1,6 +1,5 @@
 use super::registry::CommandContext;
 use crate::protocol::RespValue;
-use crate::storage::RedisObject;
 use crate::storage::clock;
 use bytes::Bytes;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -244,8 +243,9 @@ pub fn cmd_object(ctx: &mut CommandContext) -> RespValue {
             }
             let key = ctx.args[2].clone();
             let db = ctx.db();
+            let raw = db.is_raw_string(&key);
             match db.get(&key) {
-                Some(obj) => RespValue::bulk_string(Bytes::from(obj.encoding_name())),
+                Some(obj) => RespValue::bulk_string(Bytes::from(obj.encoding_name(raw))),
                 None => RespValue::Null,
             }
         }
@@ -294,26 +294,60 @@ pub fn cmd_copy(ctx: &mut CommandContext) -> RespValue {
     let from = ctx.args[1].clone();
     let to = ctx.args[2].clone();
     let mut replace = false;
+    let src_db = ctx.db_index;
+    let mut dst_db = src_db;
 
     let mut i = 3;
     while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "REPLACE" => replace = true,
-            "DB" => {
-                // Cross-DB copy not implemented yet, just skip
-                i += 1;
+        let opt = &ctx.args[i];
+        if opt.eq_ignore_ascii_case(b"REPLACE") {
+            replace = true;
+        } else if opt.eq_ignore_ascii_case(b"DB") && i + 1 < ctx.args.len() {
+            let id = match super::parse::int(&ctx.args[i + 1]) {
+                Some(v) if i32::try_from(v).is_ok() => v,
+                _ => return RespValue::error("ERR value is not an integer or out of range"),
+            };
+            if id < 0 || id as usize >= ctx.store.db_count() {
+                return RespValue::error("ERR DB index is out of range");
             }
-            _ => return RespValue::error("ERR syntax error"),
+            dst_db = id as usize;
+            i += 1;
+        } else {
+            return RespValue::error("ERR syntax error");
         }
         i += 1;
     }
 
-    if ctx.db().copy_key(&from, to, replace) {
-        RespValue::integer(1)
-    } else {
-        RespValue::integer(0)
+    if src_db == dst_db && from == to {
+        return RespValue::error("ERR source and destination objects are the same");
     }
+
+    if src_db == dst_db {
+        return RespValue::integer(ctx.db().copy_key(&from, to, replace) as i64);
+    }
+
+    let src = ctx.store.db_mut(src_db);
+    let Some(value) = src.get(&from).cloned() else {
+        return RespValue::integer(0);
+    };
+    let expire = src.get_expire(&from);
+    let raw = src.is_raw_string(&from);
+
+    let dst = ctx.store.db_mut(dst_db);
+    if dst.exists(&to) {
+        if !replace {
+            return RespValue::integer(0);
+        }
+        dst.remove(&to);
+    }
+    dst.set(to.clone(), value);
+    if let Some(when) = expire {
+        dst.set_expire(&to, when);
+    }
+    if raw {
+        dst.mark_raw_string(&to);
+    }
+    RespValue::integer(1)
 }
 
 pub fn cmd_touch(ctx: &mut CommandContext) -> RespValue {
@@ -325,111 +359,6 @@ pub fn cmd_touch(ctx: &mut CommandContext) -> RespValue {
         }
     }
     RespValue::integer(count)
-}
-
-pub fn cmd_sort(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let db = ctx.db();
-
-    let items: Vec<Bytes> = match db.get(&key) {
-        Some(RedisObject::List(list)) => list.iter().cloned().collect(),
-        Some(RedisObject::Set(set)) => set.iter().cloned().collect(),
-        Some(RedisObject::SortedSet(zset)) => zset
-            .range_by_index(0, -1)
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect(),
-        Some(RedisObject::Stream(_)) | Some(RedisObject::Json(_)) => {
-            return RespValue::wrong_type();
-        }
-        Some(_) => return RespValue::wrong_type(),
-        // Missing key sorts as empty; options (incl. STORE) still apply.
-        None => Vec::new(),
-    };
-
-    let mut alpha = false;
-    let mut desc = false;
-    let mut limit_offset: Option<usize> = None;
-    let mut limit_count: Option<usize> = None;
-    let mut store_dest: Option<Bytes> = None;
-
-    let mut i = 2;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match opt.as_str() {
-            "ALPHA" => alpha = true,
-            "ASC" => desc = false,
-            "DESC" => desc = true,
-            "LIMIT" => {
-                if i + 2 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                limit_offset = Some(
-                    String::from_utf8_lossy(&ctx.args[i + 1])
-                        .parse()
-                        .unwrap_or(0),
-                );
-                limit_count = Some(
-                    String::from_utf8_lossy(&ctx.args[i + 2])
-                        .parse()
-                        .unwrap_or(0),
-                );
-                i += 2;
-            }
-            "STORE" => {
-                if i + 1 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                store_dest = Some(ctx.args[i + 1].clone());
-                i += 1;
-            }
-            "BY" | "GET" => {
-                // Skip patterns (basic implementation)
-                i += 1;
-            }
-            _ => return RespValue::error("ERR syntax error"),
-        }
-        i += 1;
-    }
-
-    let mut sorted = items;
-    if alpha {
-        sorted.sort_by(|a, b| {
-            let sa = String::from_utf8_lossy(a);
-            let sb = String::from_utf8_lossy(b);
-            sa.cmp(&sb)
-        });
-    } else {
-        // Validate all values are numeric first (Redis behavior)
-        for item in &sorted {
-            if String::from_utf8_lossy(item).parse::<f64>().is_err() {
-                return RespValue::error("ERR One or more scores can't be converted into double");
-            }
-        }
-        sorted.sort_by(|a, b| {
-            let fa: f64 = String::from_utf8_lossy(a).parse().unwrap_or(0.0);
-            let fb: f64 = String::from_utf8_lossy(b).parse().unwrap_or(0.0);
-            fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
-
-    if desc {
-        sorted.reverse();
-    }
-
-    if let (Some(offset), Some(count)) = (limit_offset, limit_count) {
-        sorted = sorted.into_iter().skip(offset).take(count).collect();
-    }
-
-    if let Some(dest) = store_dest {
-        let list: std::collections::VecDeque<Bytes> = sorted.into_iter().collect();
-        let len = list.len() as i64;
-        ctx.db().store_result(dest, RedisObject::List(list));
-        RespValue::integer(len)
-    } else {
-        let items: Vec<RespValue> = sorted.into_iter().map(RespValue::bulk_string).collect();
-        RespValue::array(items)
-    }
 }
 
 /// MOVE key db - move a key to another database

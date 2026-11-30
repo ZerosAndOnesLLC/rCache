@@ -1,14 +1,15 @@
+use super::encoding::{self, HashValue, ListValue, SetValue};
 use bytes::Bytes;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 /// Internal Redis data types.
 #[derive(Debug, Clone)]
 pub enum RedisObject {
     String(Bytes),
-    List(VecDeque<Bytes>),
-    Set(HashSet<Bytes>),
-    Hash(HashMap<Bytes, Bytes>),
+    List(ListValue),
+    Set(SetValue),
+    Hash(HashValue),
     SortedSet(SortedSetData),
     Stream(StreamData),
     Json(serde_json::Value),
@@ -27,57 +28,15 @@ impl RedisObject {
         }
     }
 
-    pub fn encoding_name(&self) -> &'static str {
+    /// The encoding `OBJECT ENCODING` reports. `raw_string` marks a string
+    /// last written by a command that leaves it unencoded in Redis.
+    pub fn encoding_name(&self, raw_string: bool) -> &'static str {
         match self {
-            RedisObject::String(b) => {
-                if std::str::from_utf8(b)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .is_some()
-                {
-                    "int"
-                } else if b.len() <= 44 {
-                    "embstr"
-                } else {
-                    "raw"
-                }
-            }
-            RedisObject::List(l) => {
-                if l.len() <= 128 {
-                    "listpack"
-                } else {
-                    "quicklist"
-                }
-            }
-            RedisObject::Set(s) => {
-                let all_ints = s.iter().all(|v| {
-                    std::str::from_utf8(v)
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .is_some()
-                });
-                if all_ints && s.len() <= 512 {
-                    "intset"
-                } else if s.len() <= 128 {
-                    "listpack"
-                } else {
-                    "hashtable"
-                }
-            }
-            RedisObject::Hash(h) => {
-                if h.len() <= 128 {
-                    "listpack"
-                } else {
-                    "hashtable"
-                }
-            }
-            RedisObject::SortedSet(z) => {
-                if z.members.len() <= 128 {
-                    "listpack"
-                } else {
-                    "skiplist"
-                }
-            }
+            RedisObject::String(b) => encoding::string_encoding(b, raw_string),
+            RedisObject::List(l) => l.encoding(),
+            RedisObject::Set(s) => s.encoding(),
+            RedisObject::Hash(h) => h.encoding(),
+            RedisObject::SortedSet(z) => encoding::zset_encoding(z.hw_len, z.hw_elem),
             RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
         }
@@ -147,6 +106,10 @@ fn estimate_json_size(v: &serde_json::Value) -> usize {
 pub struct SortedSetData {
     pub members: HashMap<Bytes, f64>,
     pub scores: BTreeSet<ScoreKey>,
+    /// Largest cardinality ever reached (or announced by a size hint).
+    pub hw_len: u32,
+    /// Longest member ever added.
+    pub hw_elem: u32,
 }
 
 /// A key for the score-ordered BTreeSet: (score, member) for unique ordering.
@@ -184,7 +147,27 @@ impl SortedSetData {
         Self {
             members: HashMap::new(),
             scores: BTreeSet::new(),
+            hw_len: 0,
+            hw_elem: 0,
         }
+    }
+
+    /// ZADD's size hint: the number of elements and longest member in the
+    /// command, applied before they are added.
+    pub fn size_hint(&mut self, count: usize, max_member_len: usize) {
+        self.hw_len = self.hw_len.max(u32::try_from(count).unwrap_or(u32::MAX));
+        self.hw_elem = self
+            .hw_elem
+            .max(u32::try_from(max_member_len).unwrap_or(u32::MAX));
+    }
+
+    /// Forget the history: the encoding is decided by the content alone, as
+    /// for a freshly built destination (ZUNIONSTORE, ZRANGESTORE, ...).
+    pub fn reset_encoding(&mut self) {
+        self.hw_len = 0;
+        self.hw_elem = 0;
+        let max_member = self.members.keys().map(|m| m.len()).max().unwrap_or(0);
+        self.size_hint(self.members.len(), max_member);
     }
 
     /// Add or update a member. Returns true if the member was newly inserted.
@@ -197,7 +180,13 @@ impl SortedSetData {
             self.scores.insert(ScoreKey { score, member });
             false
         } else {
+            self.hw_elem = self
+                .hw_elem
+                .max(u32::try_from(member.len()).unwrap_or(u32::MAX));
             self.scores.insert(ScoreKey { score, member });
+            self.hw_len = self
+                .hw_len
+                .max(u32::try_from(self.members.len()).unwrap_or(u32::MAX));
             true
         }
     }
@@ -248,17 +237,17 @@ impl SortedSetData {
         let start = if start < 0 {
             (len + start).max(0)
         } else {
-            start.min(len)
-        } as usize;
+            start
+        };
         let stop = if stop < 0 {
-            (len + stop).max(0)
+            len + stop
         } else {
             stop.min(len - 1)
-        } as usize;
-
-        if start > stop {
+        };
+        if start > stop || start >= len {
             return vec![];
         }
+        let (start, stop) = (start as usize, stop as usize);
 
         self.scores
             .iter()

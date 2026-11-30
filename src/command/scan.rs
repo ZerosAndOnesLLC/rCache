@@ -3,7 +3,6 @@ use crate::protocol::RespValue;
 use crate::storage::RedisObject;
 use crate::storage::db::glob_match;
 use bytes::Bytes;
-use std::collections::HashMap;
 
 pub fn cmd_scan(ctx: &mut CommandContext) -> RespValue {
     let cursor = match super::parse::usize_(&ctx.args[1]) {
@@ -86,14 +85,18 @@ pub fn cmd_sscan(ctx: &mut CommandContext) -> RespValue {
     let db = ctx.db();
     match db.get(&key) {
         Some(RedisObject::Set(set)) => {
-            let all: Vec<Bytes> = set.iter().cloned().collect();
-            let (new_cursor, items) = scan_collection(&all, cursor, count, pattern.as_deref());
+            let (new_cursor, items) = scan_collection(
+                set.iter().map(|m| (m, ())),
+                cursor,
+                count,
+                pattern.as_deref(),
+            );
             RespValue::array(vec![
                 RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
                 RespValue::array(
                     items
                         .into_iter()
-                        .map(|b| RespValue::bulk_string(b.clone()))
+                        .map(|(b, _)| RespValue::bulk_string(b.clone()))
                         .collect(),
                 ),
             ])
@@ -140,17 +143,12 @@ pub fn cmd_hscan(ctx: &mut CommandContext) -> RespValue {
     let db = ctx.db();
     match db.get(&key) {
         Some(RedisObject::Hash(hash)) => {
-            let all_keys: Vec<Bytes> = hash.keys().cloned().collect();
-            let hash_data: HashMap<Bytes, Bytes> =
-                hash.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-            let (new_cursor, matched_keys) =
-                scan_collection(&all_keys, cursor, count, pattern.as_deref());
+            let (new_cursor, matched) =
+                scan_collection(hash.iter(), cursor, count, pattern.as_deref());
             let mut items = Vec::new();
-            for k in matched_keys {
+            for (k, v) in matched {
                 items.push(RespValue::bulk_string(k.clone()));
-                if let Some(v) = hash_data.get(k) {
-                    items.push(RespValue::bulk_string(v.clone()));
-                }
+                items.push(RespValue::bulk_string(v.clone()));
             }
             RespValue::array(vec![
                 RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
@@ -199,17 +197,14 @@ pub fn cmd_zscan(ctx: &mut CommandContext) -> RespValue {
     let db = ctx.db();
     match db.get(&key) {
         Some(RedisObject::SortedSet(zset)) => {
-            let all: Vec<(Bytes, f64)> = zset.range_by_index(0, -1);
-            let all_members: Vec<Bytes> = all.iter().map(|(m, _)| m.clone()).collect();
-            let scores: HashMap<Bytes, f64> = all.iter().map(|(m, s)| (m.clone(), *s)).collect();
             let (new_cursor, matched) =
-                scan_collection(&all_members, cursor, count, pattern.as_deref());
+                scan_collection(zset.members.iter(), cursor, count, pattern.as_deref());
             let mut items = Vec::new();
-            for m in matched {
-                if let Some(s) = scores.get(m) {
-                    items.push(RespValue::bulk_string(m.clone()));
-                    items.push(RespValue::bulk_string(Bytes::from(format!("{}", s))));
-                }
+            for (m, s) in matched {
+                items.push(RespValue::bulk_string(m.clone()));
+                items.push(RespValue::bulk_string(Bytes::from(
+                    super::parse::format_double(*s),
+                )));
             }
             RespValue::array(vec![
                 RespValue::bulk_string(Bytes::from(new_cursor.to_string())),
@@ -224,37 +219,53 @@ pub fn cmd_zscan(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-fn scan_collection<'a>(
-    items: &'a [Bytes],
+/// Position of a member in the cursor space: a fixed hash, so the cursor
+/// stays valid while the collection changes between calls.
+fn cursor_hash(b: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    // 63 bits, so "last + 1" never overflows.
+    h.finish() >> 1
+}
+
+/// Scan a collection by hash order: return up to `count` elements whose hash
+/// is at least `cursor` (plus any that share the last hash), and the cursor
+/// to continue from (0 when done). Like Redis' SSCAN/HSCAN/ZSCAN, every
+/// element present for the whole iteration is returned at least once even
+/// if others are added or removed in between. MATCH filters after selection.
+fn scan_collection<'a, T>(
+    items: impl Iterator<Item = (&'a Bytes, T)>,
     cursor: usize,
     count: usize,
     pattern: Option<&str>,
-) -> (usize, Vec<&'a Bytes>) {
-    let total = items.len();
-    if total == 0 {
-        return (0, vec![]);
+) -> (u64, Vec<(&'a Bytes, T)>) {
+    let cursor = cursor as u64;
+    let mut cands: Vec<(u64, &'a Bytes, T)> = items
+        .filter_map(|(m, v)| {
+            let h = cursor_hash(m);
+            (h >= cursor).then_some((h, m, v))
+        })
+        .collect();
+    cands.sort_unstable_by_key(|c| c.0);
+    let count = count.max(1);
+    let mut take = cands.len().min(count);
+    while take > 0 && take < cands.len() && cands[take].0 == cands[take - 1].0 {
+        take += 1;
     }
-
-    let mut result = Vec::new();
-    let start = cursor;
-    let mut i = start;
-    let mut scanned = 0;
-
-    while scanned < count.max(10) && i < total {
-        let item = &items[i];
-        i += 1;
-        scanned += 1;
-
-        if let Some(pat) = pattern {
-            let s = String::from_utf8_lossy(item);
-            if !glob_match(pat, &s) {
-                continue;
-            }
-        }
-
-        result.push(item);
-    }
-
-    let new_cursor = if i >= total { 0 } else { i };
-    (new_cursor, result)
+    let next = if take < cands.len() {
+        cands[take - 1].0 + 1
+    } else {
+        0
+    };
+    cands.truncate(take);
+    let out = cands
+        .into_iter()
+        .filter(|(_, m, _)| match pattern {
+            Some(p) => glob_match(p, &String::from_utf8_lossy(m)),
+            None => true,
+        })
+        .map(|(_, m, v)| (m, v))
+        .collect();
+    (next, out)
 }

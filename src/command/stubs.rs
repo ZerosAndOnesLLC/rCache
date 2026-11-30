@@ -111,11 +111,6 @@ pub fn cmd_commandlog(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-/// PFDEBUG - stub returning OK
-pub fn cmd_pfdebug(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::ok()
-}
-
 /// PFSELFTEST - stub returning OK
 pub fn cmd_pfselftest(_ctx: &mut CommandContext) -> RespValue {
     RespValue::ok()

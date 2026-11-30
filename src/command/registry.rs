@@ -237,8 +237,8 @@ impl CommandRegistry {
             super::sorted_set::cmd_zrevrangebyscore,
             -4,
         );
-        self.register("ZRANK", super::sorted_set::cmd_zrank, 3);
-        self.register("ZREVRANK", super::sorted_set::cmd_zrevrank, 3);
+        self.register("ZRANK", super::sorted_set::cmd_zrank, -3);
+        self.register("ZREVRANK", super::sorted_set::cmd_zrevrank, -3);
         self.register("ZPOPMIN", super::sorted_set::cmd_zpopmin, -2);
         self.register("ZPOPMAX", super::sorted_set::cmd_zpopmax, -2);
         self.register("ZRANDMEMBER", super::sorted_set::cmd_zrandmember, -2);
@@ -248,8 +248,8 @@ impl CommandRegistry {
         self.register("ZLEXCOUNT", super::sorted_set::cmd_zlexcount, 4);
 
         // === Sort ===
-        self.register("SORT", super::keys::cmd_sort, -2);
-        self.register("SORT_RO", super::keys::cmd_sort, -2);
+        self.register("SORT", super::sort::cmd_sort, -2);
+        self.register("SORT_RO", super::sort::cmd_sort_ro, -2);
 
         // === ACL commands ===
         self.register("ACL", super::acl::cmd_acl, -2);
@@ -363,7 +363,7 @@ impl CommandRegistry {
         self.register("QUIT", super::stubs::cmd_quit_stub, 1);
 
         // === Deprecated aliases (Group 2) ===
-        self.register("HMSET", super::hash::cmd_hset, -4);
+        self.register("HMSET", super::hash::cmd_hmset, -4);
         self.register("RPOPLPUSH", super::list::cmd_rpoplpush, 3);
         self.register("BRPOPLPUSH", super::list::cmd_brpoplpush, 4);
         self.register("HSTRLEN", super::hash::cmd_hstrlen, 3);
@@ -404,7 +404,7 @@ impl CommandRegistry {
         self.register("SSUBSCRIBE", super::stubs::cmd_ssubscribe_stub, -2);
         self.register("SUNSUBSCRIBE", super::stubs::cmd_sunsubscribe_stub, -1);
         self.register("COMMANDLOG", super::stubs::cmd_commandlog, -2);
-        self.register("PFDEBUG", super::stubs::cmd_pfdebug, -1);
+        self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, -3);
         self.register("PFSELFTEST", super::stubs::cmd_pfselftest, 1);
         self.register("FAILOVER", super::stubs::cmd_failover, -1);
         self.register("SYNC", super::stubs::cmd_sync, 1);
