@@ -2,6 +2,14 @@
 name = "rcache"
 version = "0.11.9"
 edition = "2024"
+description = "Redis-compatible in-memory data store written in Rust (RESP2/RESP3, persistence, blocking commands, Lua, ACL, TLS)"
+license = "MIT"
+authors = ["Zeros And Ones LLC <support@zerosandones.us>"]
+repository = "https://github.com/ZerosAndOnesLLC/rCache"
+homepage = "https://zerosandonesllc.github.io/rCache/"
+readme = "README.md"
+keywords = ["redis", "valkey", "cache", "database", "key-value"]
+categories = ["database-implementations", "caching", "network-programming"]
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "fs"] }

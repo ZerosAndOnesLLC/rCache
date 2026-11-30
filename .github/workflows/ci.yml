@@ -1,8 +1,12 @@
 name: CI
 
+# Checks only: no release builds or artifacts. Runs for every pull request
+# (including stacked PRs that target another branch).
 on:
   pull_request:
-    branches: [main]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,7 +34,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: cargo test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+
+  site:
+    name: website builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build site
+        run: python3 site/build.py --out _site

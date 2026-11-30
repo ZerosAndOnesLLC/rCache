@@ -137,6 +137,10 @@ impl Config {
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
+                "--version" | "-v" => {
+                    println!("rcache {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
                 "--bind" => {
                     i += 1;
                     if i < args.len() {

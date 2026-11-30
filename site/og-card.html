@@ -1,0 +1,42 @@
+<!doctype html>
+<!-- Source for og.png (1200x630). Not deployed; re-render after edits. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wght@400&family=Schibsted+Grotesk:wght@500;800&display=swap">
+<style>
+  html, body { margin: 0; }
+  body {
+    width: 1200px; height: 630px; overflow: hidden;
+    background: #eef1f4; color: #14213d;
+    font-family: "Schibsted Grotesk", sans-serif;
+    display: grid; grid-template-columns: 1fr 400px; gap: 48px;
+    align-items: center; padding: 0 72px; box-sizing: border-box;
+  }
+  .mark { display: flex; align-items: center; gap: 16px; font-weight: 800; font-size: 40px; letter-spacing: -0.02em; margin-bottom: 36px; }
+  .mark svg { width: 56px; height: 56px; }
+  h1 { font-size: 60px; line-height: 1.05; letter-spacing: -0.035em; margin: 0 0 28px; font-weight: 800; }
+  p { font-size: 26px; line-height: 1.4; color: #4a5568; margin: 0; font-weight: 500; }
+  .session { background: #1b2838; color: #d7e3ee; border-radius: 18px; padding: 30px 32px; font-family: "Martian Mono", monospace; font-size: 17px; line-height: 1.75; box-shadow: 0 40px 70px -35px rgba(20,33,61,.6); }
+  .dim { color: #8aa0b6; } .out { color: #6fd3bd; }
+  hr { border: 0; border-top: 1px dashed rgba(215,227,238,.22); margin: 18px 0; }
+</style>
+</head>
+<body>
+  <div>
+    <div class="mark">
+      <svg viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#14213d"/><rect x="7" y="8" width="18" height="4" rx="2" fill="#d7e3ee"/><rect x="7" y="14" width="18" height="4" rx="2" fill="#6fd3bd"/><rect x="7" y="20" width="11" height="4" rx="2" fill="#d7e3ee"/></svg>
+      rCache
+    </div>
+    <h1><span style="white-space:nowrap">Redis-compatible</span> <span style="white-space:nowrap">in-memory</span> data store, written in&nbsp;Rust</h1>
+    <p>RESP2 and RESP3. Persistence, blocking commands, Lua, ACLs, TLS. MIT licensed.</p>
+  </div>
+  <div class="session">
+    <div><span class="dim">&gt;</span> BLPOP jobs 0</div>
+    <div class="out">1) "jobs"<br>2) "build-42"</div>
+    <hr>
+    <div><span class="dim">&gt;</span> RPUSH jobs build-42</div>
+    <div class="out">(integer) 1</div>
+  </div>
+</body>
+</html>

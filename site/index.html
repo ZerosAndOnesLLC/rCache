@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rCache: Redis-compatible in-memory data store written in Rust</title>
+<meta name="description" content="rCache is an open-source, MIT-licensed, Redis-compatible in-memory data store written in Rust. It speaks RESP2 and RESP3, so Redis and Valkey clients work unchanged, and supports persistence, blocking commands, Lua, ACLs and TLS.">
+<link rel="canonical" href="{{BASE_URL}}">
+<meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
+<meta name="author" content="Zeros And Ones LLC">
+<meta name="theme-color" content="#14213d">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="rCache">
+<meta property="og:title" content="rCache: Redis-compatible in-memory data store written in Rust">
+<meta property="og:description" content="Open-source, MIT-licensed Redis/Valkey-compatible server in Rust. RESP2 and RESP3, RDB and AOF persistence, blocking commands, Lua, ACLs, TLS.">
+<meta property="og:url" content="{{BASE_URL}}">
+<meta property="og:image" content="{{BASE_URL}}og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="rCache: a Redis-compatible in-memory data store written in Rust">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="rCache: Redis-compatible in-memory data store written in Rust">
+<meta name="twitter:description" content="Open-source Redis/Valkey-compatible server in Rust. RESP2 and RESP3, persistence, blocking commands, Lua, ACLs, TLS.">
+<meta name="twitter:image" content="{{BASE_URL}}og.png">
+
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" title="rCache documentation for language models" href="llms.txt">
+<link rel="alternate" type="application/json" title="rCache command list" href="commands.json">
+<link rel="sitemap" type="application/xml" href="sitemap.xml">
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wght@400&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap">
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.classList.add("js")</script>
+
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Organization",
+      "@id": "{{BASE_URL}}#org",
+      "name": "Zeros And Ones LLC",
+      "email": "support@zerosandones.us",
+      "url": "https://github.com/ZerosAndOnesLLC"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "{{BASE_URL}}#code",
+      "name": "rCache",
+      "description": "Open-source, Redis-compatible in-memory data store written in Rust. Implements the Redis wire protocol (RESP2 and RESP3), core data types, blocking commands, transactions, Lua scripting, ACLs, TLS and RDB/AOF persistence.",
+      "codeRepository": "{{REPO_URL}}",
+      "programmingLanguage": {"@type": "ComputerLanguage", "name": "Rust"},
+      "license": "https://opensource.org/licenses/MIT",
+      "version": "{{VERSION}}",
+      "author": {"@id": "{{BASE_URL}}#org"},
+      "keywords": "Redis, Valkey, Rust, in-memory database, key-value store, cache, RESP3"
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "{{BASE_URL}}#app",
+      "name": "rCache",
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "In-memory database",
+      "operatingSystem": "Linux, macOS",
+      "softwareVersion": "{{VERSION}}",
+      "license": "https://opensource.org/licenses/MIT",
+      "url": "{{BASE_URL}}",
+      "downloadUrl": "{{REPO_URL}}/releases",
+      "isAccessibleForFree": true,
+      "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
+      "author": {"@id": "{{BASE_URL}}#org"},
+      "sameAs": ["{{REPO_URL}}"]
+    },
+    {
+      "@type": "WebSite",
+      "@id": "{{BASE_URL}}#site",
+      "name": "rCache",
+      "url": "{{BASE_URL}}",
+      "publisher": {"@id": "{{BASE_URL}}#org"}
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "{{BASE_URL}}#faq",
+      "mainEntity": [
+        {"@type": "Question", "name": "What is rCache?",
+         "acceptedAnswer": {"@type": "Answer", "text": "rCache is an open-source, MIT-licensed in-memory data store written in Rust that implements the Redis wire protocol (RESP2 and RESP3). Redis and Valkey clients, libraries and redis-cli connect to it unchanged."}},
+        {"@type": "Question", "name": "Is rCache a drop-in replacement for Redis?",
+         "acceptedAnswer": {"@type": "Answer", "text": "For applications that use a single server and the supported commands, yes: it speaks the same protocol and returns Redis-compatible replies and errors. It does not yet implement replication or cluster mode, and its RDB and DUMP formats are not interchangeable with Redis. Check the command reference before migrating."}},
+        {"@type": "Question", "name": "Which Redis clients work with rCache?",
+         "acceptedAnswer": {"@type": "Answer", "text": "Any client that speaks RESP2 or RESP3, such as redis-cli, redis-py, ioredis, node-redis, Jedis, Lettuce, go-redis and redis-rs. rCache's own test suite uses redis-rs, including RESP3 mode."}},
+        {"@type": "Question", "name": "Does rCache persist data to disk?",
+         "acceptedAnswer": {"@type": "Answer", "text": "Yes. It supports RDB snapshots (SAVE, BGSAVE) and an append-only file with always, everysec or no fsync policies. AOF replay restores the dataset, including transactions and expiry times (stream consumer-group pending lists are not persisted yet), and BGREWRITEAOF compacts the file."}},
+        {"@type": "Question", "name": "How does rCache compare with Valkey?",
+         "acceptedAnswer": {"@type": "Answer", "text": "Valkey is a BSD-licensed fork of Redis written in C, with replication and cluster mode. rCache is an independent implementation in Rust under the MIT license that adds a built-in JSON type, Bloom filters, Count-Min Sketch, Top-K, rate limiting and an HTTP API, but does not yet support replication or clustering."}},
+        {"@type": "Question", "name": "Is rCache production ready?",
+         "acceptedAnswer": {"@type": "Answer", "text": "rCache is pre-1.0 (version {{VERSION}}). It has persistence, ACLs and TLS and is tested against a real Redis client, but without replication it suits caches, queues and single-node workloads that can tolerate a single server. Evaluate it against your workload first."}},
+        {"@type": "Question", "name": "What license is rCache released under?",
+         "acceptedAnswer": {"@type": "Answer", "text": "The MIT License. Copyright Zeros And Ones LLC."}}
+      ]
+    }
+  ]
+}
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="wordmark" href="./" aria-label="rCache home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect class="tile" x="1" y="1" width="30" height="30" rx="7"/><rect x="7" y="8" width="18" height="4" rx="2" fill="#d7e3ee"/><rect x="7" y="14" width="18" height="4" rx="2" fill="#6fd3bd"/><rect x="7" y="20" width="11" height="4" rx="2" fill="#d7e3ee"/></svg>
+      rCache
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="commands.html">Commands</a>
+      <a href="#compatibility">Compatibility</a>
+      <a href="#faq">FAQ</a>
+      <a href="{{REPO_URL}}">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main" class="wrap">
+  <div class="hero">
+    <div>
+      <h1>A <span class="nowrap">Redis-compatible</span> <span class="nowrap">in-memory</span> data store, written in&nbsp;Rust</h1>
+      <p class="lede"><strong>rCache speaks the Redis protocol</strong>, so the Redis and Valkey clients you already use connect to it unchanged. Open source under the MIT license.</p>
+      <div class="actions">
+        <a class="button primary" href="{{REPO_URL}}/releases">Download a release</a>
+        <a class="button secondary" href="{{REPO_URL}}">View the source</a>
+      </div>
+      <pre class="install"><code>cargo build --release &amp;&amp; ./target/release/rcache</code></pre>
+      <p class="hero-meta">Version {{VERSION}}. {{SUPPORTED_COUNT}} of {{COMMAND_COUNT}} recognised commands fully supported.</p>
+    </div>
+
+    <figure class="session play" aria-label="Two redis-cli sessions against rCache: client A blocks on BLPOP until client B pushes a job">
+      <div class="pane">
+        <span class="pane-title">Client A waits for work</span>
+<pre><span class="prompt">127.0.0.1:6379&gt;</span> <span class="cmd">BLPOP jobs 0</span>
+<span class="swap"><span class="wait">waiting for a push</span><span class="step-a-out"><span class="out">1) "jobs"
+2) "build-42"</span>
+<span class="prompt">(2.01s)</span></span></span></pre>
+      </div>
+      <div class="pane">
+        <span class="pane-title">Client B adds a job</span>
+<pre class="step-b"><span class="prompt">127.0.0.1:6379&gt;</span> <span class="cmd">RPUSH jobs build-42</span>
+<span class="out">(integer) 1</span></pre>
+      </div>
+    </figure>
+  </div>
+
+  <section aria-labelledby="what">
+    <div class="section-head">
+      <h2 id="what">What rCache is</h2>
+      <p>rCache is an independent implementation of the Redis server in Rust. It accepts the same commands over the same wire protocol (RESP2, and RESP3 after <code>HELLO 3</code>) and returns Redis-compatible replies and error messages. Applications, frameworks and tools built for Redis 7.2 or Valkey 8 can point at it without code changes, as long as they use the supported commands.</p>
+      <p>Commands run one at a time against shared state while connections are handled asynchronously on Tokio, the same execution model as Redis.</p>
+    </div>
+  </section>
+
+  <section aria-labelledby="compatibility" id="compatibility-section">
+    <div class="section-head">
+      <h2 id="compatibility">What works today</h2>
+      <p class="muted">The <a href="commands.html">command reference</a> lists every recognised command with its status. The <a href="{{REPO_URL}}/blob/main/FEATURES.md">compatibility matrix</a> has the details.</p>
+    </div>
+    <table class="capabilities">
+      <tbody>
+        <tr><th scope="row">Protocol</th><td><strong>RESP2 and RESP3</strong>, pipelining, <code>HELLO</code>, Redis 7 reply shapes in RESP3 (maps, sets, doubles)</td></tr>
+        <tr><th scope="row">Data types</th><td><strong>Strings, lists, sets, hashes, sorted sets, streams</strong> with consumer groups, bitmaps, HyperLogLog, geospatial indexes</td></tr>
+        <tr><th scope="row">Blocking commands</th><td><code>BLPOP</code>, <code>BRPOP</code>, <code>BLMOVE</code>, <code>BLMPOP</code>, <code>BZPOPMIN</code>, <code>BZPOPMAX</code>, <code>BZMPOP</code>, <code>XREAD BLOCK</code>, <code>XREADGROUP BLOCK</code>, <code>CLIENT UNBLOCK</code></td></tr>
+        <tr><th scope="row">Transactions</th><td><code>MULTI</code>, <code>EXEC</code>, <code>DISCARD</code>, <code>WATCH</code></td></tr>
+        <tr><th scope="row">Scripting</th><td><code>EVAL</code> and <code>EVALSHA</code> in a sandboxed Lua 5.4, <code>FUNCTION LOAD</code> and <code>FCALL</code></td></tr>
+        <tr><th scope="row">Persistence</th><td>RDB snapshots and an append-only file with <code>always</code>, <code>everysec</code> and <code>no</code> fsync; <code>BGREWRITEAOF</code>, <code>WAITAOF</code></td></tr>
+        <tr><th scope="row">Security</th><td>ACL users with command, key and channel rules; <code>requirepass</code>; protected mode; TLS through rustls</td></tr>
+        <tr><th scope="row">Operations</th><td><code>MONITOR</code>, <code>SLOWLOG</code>, <code>INFO</code>, eviction with all eight <code>maxmemory</code> policies, <code>DUMP</code>, <code>RESTORE</code>, <code>MIGRATE</code></td></tr>
+        <tr><th scope="row">Built in, beyond Redis</th><td>JSON documents (<code>JSON.*</code>), Bloom filters, Count-Min Sketch, Top-K, rate limiting (<code>RATELIMIT.*</code>), an HTTP API and Prometheus metrics</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section aria-labelledby="start">
+    <div class="section-head">
+      <h2 id="start">Run it in three steps</h2>
+    </div>
+    <ol class="steps">
+      <li>
+        <div>
+          <h3>Build or download</h3>
+          <p>Build from source with a recent stable Rust toolchain, or download a binary for Linux or macOS from the <a href="{{REPO_URL}}/releases">releases page</a>.</p>
+<pre><code>git clone {{REPO_URL}}.git
+cd rCache &amp;&amp; cargo build --release</code></pre>
+        </div>
+      </li>
+      <li>
+        <div>
+          <h3>Start the server</h3>
+          <p>Flags use the Redis configuration names. This starts it with a password and an append-only file.</p>
+<pre><code>./target/release/rcache --port 6379 --requirepass secret --appendonly yes</code></pre>
+        </div>
+      </li>
+      <li>
+        <div>
+          <h3>Connect with any Redis client</h3>
+<pre><code>redis-cli -a secret SET greeting hello
+redis-cli -a secret GET greeting</code></pre>
+        </div>
+      </li>
+    </ol>
+  </section>
+
+  <section aria-labelledby="durability">
+    <div class="two-col">
+      <div>
+        <h2 id="durability">Durable when you need it</h2>
+        <p>Turn on the append-only file and every write is logged before the next one runs, in execution order across all connections. On restart rCache replays it through the same command handlers that served the writes, so the restored data matches what clients saw. Stream consumer-group pending lists are the one exception for now.</p>
+        <ul class="plain-list">
+          <li>Expiry times are logged as absolute timestamps, so a restart never extends a TTL.</li>
+          <li>Transactions replay all-or-nothing; a half-written transaction at the end of the file is dropped.</li>
+          <li><code>WAITAOF</code> blocks until your writes are on disk.</li>
+        </ul>
+      </div>
+      <div>
+        <h2 id="differences">Differences from Redis</h2>
+        <ul class="plain-list">
+          <li>No replication or cluster mode yet. The commands are accepted so clients can connect, but have no effect.</li>
+          <li>RDB files and <code>DUMP</code> payloads use rCache's own encoding. They move between rCache servers, not to or from Redis.</li>
+          <li>Lua scripts run on Lua 5.4 instead of 5.1.</li>
+          <li>Modules are not supported; JSON and probabilistic types are built in instead.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="roadmap">
+    <div class="section-head">
+      <h2 id="roadmap">On the roadmap</h2>
+      <p>Not available yet. Follow progress in the <a href="{{REPO_URL}}">repository</a>.</p>
+    </div>
+    <ul class="plain-list">
+      <li>Replication (<code>REPLICAOF</code>, <code>PSYNC</code>) and cluster mode</li>
+      <li>Keyspace notifications</li>
+      <li>Per-field hash expiration (<code>HEXPIRE</code>)</li>
+      <li>Transparent value compression and namespace isolation</li>
+      <li>Time series and vector similarity search</li>
+      <li>Published benchmarks with a reproducible method</li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="faq" class="faq">
+    <div class="section-head">
+      <h2 id="faq">Questions</h2>
+    </div>
+    <details>
+      <summary>What is rCache?</summary>
+      <div><p>An open-source, MIT-licensed in-memory data store written in Rust that implements the Redis wire protocol (RESP2 and RESP3). Redis and Valkey clients, libraries and <code>redis-cli</code> connect to it unchanged.</p></div>
+    </details>
+    <details>
+      <summary>Is rCache a drop-in replacement for Redis?</summary>
+      <div><p>For applications that use a single server and the supported commands, yes: it speaks the same protocol and returns Redis-compatible replies and errors. It does not yet implement replication or cluster mode, and its RDB and <code>DUMP</code> formats are not interchangeable with Redis. Check the <a href="commands.html">command reference</a> before migrating.</p></div>
+    </details>
+    <details>
+      <summary>Which Redis clients work with rCache?</summary>
+      <div><p>Any client that speaks RESP2 or RESP3, such as <code>redis-cli</code>, redis-py, ioredis, node-redis, Jedis, Lettuce, go-redis and redis-rs. rCache's own test suite uses redis-rs, including RESP3 mode.</p></div>
+    </details>
+    <details>
+      <summary>Does rCache persist data to disk?</summary>
+      <div><p>Yes. It supports RDB snapshots (<code>SAVE</code>, <code>BGSAVE</code>) and an append-only file with <code>always</code>, <code>everysec</code> or <code>no</code> fsync policies. AOF replay restores the dataset, including transactions and expiry times (stream consumer-group pending lists are not persisted yet), and <code>BGREWRITEAOF</code> compacts the file.</p></div>
+    </details>
+    <details>
+      <summary>How does rCache compare with Valkey?</summary>
+      <div><p>Valkey is a BSD-licensed fork of Redis written in C, with replication and cluster mode. rCache is an independent implementation in Rust under the MIT license that adds a built-in JSON type, Bloom filters, Count-Min Sketch, Top-K, rate limiting and an HTTP API, but does not yet support replication or clustering.</p></div>
+    </details>
+    <details>
+      <summary>Is rCache production ready?</summary>
+      <div><p>rCache is pre-1.0 (version {{VERSION}}). It has persistence, ACLs and TLS and is tested against a real Redis client, but without replication it suits caches, queues and single-node workloads that can tolerate a single server. Evaluate it against your workload first.</p></div>
+    </details>
+    <details>
+      <summary>What license is rCache released under?</summary>
+      <div><p>The MIT License. Copyright Zeros And Ones LLC.</p></div>
+    </details>
+  </section>
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>rCache {{VERSION}}, MIT License, by Zeros And Ones LLC. Page built {{BUILD_DATE}}.</p>
+    <nav aria-label="Footer">
+      <a href="commands.html">Commands</a>
+      <a href="{{REPO_URL}}/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="{{REPO_URL}}/blob/main/SECURITY.md">Security</a>
+      <a href="llms.txt">llms.txt</a>
+      <a href="{{REPO_URL}}">GitHub</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

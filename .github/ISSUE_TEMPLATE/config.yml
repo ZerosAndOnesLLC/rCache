@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/ZerosAndOnesLLC/rCache/blob/main/SECURITY.md
+    about: Report vulnerabilities privately by email, not as an issue.
+  - name: Documentation and command reference
+    url: https://zerosandonesllc.github.io/rCache/
+    about: Supported commands, configuration and compatibility notes.
