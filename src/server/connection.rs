@@ -2335,6 +2335,24 @@ impl Connection {
         }
 
         let subcmd = String::from_utf8_lossy(&args[1]).to_uppercase();
+        if subcmd == "HELP" && args.len() == 2 {
+            return crate::command::parse::help_reply(
+                "PUBSUB",
+                &[
+                    "CHANNELS [<pattern>]",
+                    "    Return the currently active channels matching a <pattern> (default: '*').",
+                    "NUMPAT",
+                    "    Return number of subscriptions to patterns.",
+                    "NUMSUB [<channel> ...]",
+                    "    Return the number of subscribers for the specified channels, excluding",
+                    "    pattern subscriptions(default: no channels).",
+                    "SHARDCHANNELS [<pattern>]",
+                    "    Return the currently active shard level channels matching a <pattern> (default: '*').",
+                    "SHARDNUMSUB [<shardchannel> ...]",
+                    "    Return the number of subscribers for the specified shard level channel(s)",
+                ],
+            );
+        }
         let pubsub = self.state.pubsub.lock().await;
 
         match subcmd.as_str() {

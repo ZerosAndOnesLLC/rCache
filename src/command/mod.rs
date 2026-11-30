@@ -9,7 +9,7 @@ mod hyperloglog;
 mod json;
 mod keys;
 mod list;
-mod parse;
+pub(crate) mod parse;
 mod persistence_cmds;
 mod probabilistic;
 mod pubsub;
