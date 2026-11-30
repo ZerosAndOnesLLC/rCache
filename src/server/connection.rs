@@ -1076,6 +1076,7 @@ impl Connection {
         };
 
         let exec_db = self.db_index;
+        crate::command::acl::set_current_user(&self.auth_username);
         let exec_start = std::time::Instant::now();
         let result = self.state.registry.execute(&mut ctx);
         self.last_exec_us = Some(exec_start.elapsed().as_micros() as u64);
@@ -2384,6 +2385,8 @@ impl Connection {
             self.watch_keys.clear();
             return RespValue::error("EXECABORT Transaction discarded because of previous errors.");
         }
+
+        crate::command::acl::set_current_user(&self.auth_username);
 
         // A transaction containing writes waits for CLIENT PAUSE WRITE.
         let pausable = self

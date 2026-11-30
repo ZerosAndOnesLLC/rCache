@@ -735,6 +735,62 @@ pub fn http_authenticate(token: &str) -> Option<String> {
         .map(|(name, _)| name.clone())
 }
 
+/// The user running the current command. Commands execute one at a time
+/// under the store lock, and the connection sets this before running one, so
+/// code without connection context (scripts) can apply that user's ACL.
+static CURRENT_USER: std::sync::LazyLock<Mutex<String>> =
+    std::sync::LazyLock::new(|| Mutex::new("default".to_string()));
+
+pub fn set_current_user(username: &str) {
+    if let Ok(mut u) = CURRENT_USER.lock()
+        && *u != username
+    {
+        username.clone_into(&mut u);
+    }
+}
+
+pub fn current_user() -> String {
+    CURRENT_USER
+        .lock()
+        .map(|u| u.clone())
+        .unwrap_or_else(|_| "default".to_string())
+}
+
+/// ACL check for a command run on behalf of `user` (used inside scripts).
+/// `Err` is Redis's message (without the `ERR` prefix).
+pub fn check_command(user: &str, cmd: &str, args: &[Bytes]) -> Result<(), String> {
+    if !is_command_allowed(user, &cmd.to_ascii_lowercase()) {
+        return Err(format!(
+            "User {} has no permissions to run the '{}' command",
+            user,
+            cmd.to_ascii_lowercase()
+        ));
+    }
+    if !user_has_all_keys(user) {
+        for key in command_keys(cmd, args) {
+            let k = String::from_utf8_lossy(key);
+            if !is_key_allowed(user, &k) {
+                return Err(format!(
+                    "User {} has no permissions to access the '{}' key",
+                    user, k
+                ));
+            }
+        }
+    }
+    if !user_has_all_channels(user) {
+        for ch in command_channels(cmd, args) {
+            let c = String::from_utf8_lossy(ch);
+            if !is_channel_allowed(user, &c) {
+                return Err(format!(
+                    "User {} has no permissions to access the '{}' channel",
+                    user, c
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether an ACL user with this name exists (CLIENT KILL USER).
 pub fn user_exists(username: &str) -> bool {
     ACL_USERS

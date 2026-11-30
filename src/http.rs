@@ -486,6 +486,7 @@ async fn handle_command(
 
     let aof_args = state.aof_active.then(|| args.clone());
     let mut store = state.store.lock().await;
+    crate::command::acl::set_current_user(user);
     let mut ctx = CommandContext {
         store: &mut store,
         db_index: 0,

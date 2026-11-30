@@ -255,6 +255,11 @@ fn call_command(
     if denied_in_scripts(&name, &args) {
         return Err("This Redis command is not allowed from script".into());
     }
+    if let Err(msg) =
+        crate::command::acl::check_command(&crate::command::acl::current_user(), &name, &args)
+    {
+        return Err(format!("ACL failure in script: {}", msg));
+    }
     if state.readonly && writes_or_replicates(&name) {
         return Err("Write commands are not allowed from read-only scripts.".into());
     }
@@ -502,18 +507,8 @@ fn dispatch(
             if !arity_ok(arity, argv.len()) {
                 return fail(lua, "Wrong number of args for redis.acl_check_cmd()");
             }
-            // Command handlers do not know the calling user; permissions are
-            // evaluated for the default user.
-            let user = "default";
-            let lower = name.to_ascii_lowercase();
-            let mut allowed = crate::command::acl::is_command_allowed(user, &lower);
-            if allowed && !crate::command::acl::user_has_all_keys(user) {
-                allowed = crate::command::acl::command_keys(&name, &argv)
-                    .into_iter()
-                    .all(|k| {
-                        crate::command::acl::is_key_allowed(user, &String::from_utf8_lossy(k))
-                    });
-            }
+            let user = crate::command::acl::current_user();
+            let allowed = crate::command::acl::check_command(&user, &name, &argv).is_ok();
             success([Value::Boolean(allowed)])
         }
         _ => fail(lua, "Unknown redis lib operation"),
