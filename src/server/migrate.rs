@@ -130,19 +130,6 @@ pub fn parse(args: &[Bytes]) -> Result<MigrateRequest, RespValue> {
     Ok(req)
 }
 
-/// Keys named by a `MIGRATE` command, for ACL key-pattern checks.
-pub fn command_keys(args: &[Bytes]) -> Vec<&Bytes> {
-    let keys_pos = args
-        .iter()
-        .skip(6)
-        .position(|a| a.eq_ignore_ascii_case(b"KEYS"))
-        .map(|p| p + 6);
-    match keys_pos {
-        Some(p) => args.iter().skip(p + 1).collect(),
-        None => args.get(3).filter(|k| !k.is_empty()).into_iter().collect(),
-    }
-}
-
 fn encode_command(buf: &mut BytesMut, parts: Vec<Bytes>) {
     RespValue::array(parts.into_iter().map(RespValue::bulk_string).collect()).write_to(buf);
 }
@@ -299,13 +286,5 @@ mod tests {
         assert!(parse(&args(&["MIGRATE", "h", "1", "k", "0", "0", "KEYS", "a"])).is_err());
         assert!(parse(&args(&["MIGRATE", "h", "1", "", "0", "0"])).is_err());
         assert!(parse(&args(&["MIGRATE", "h", "1", "k", "0", "0", "BOGUS"])).is_err());
-    }
-
-    #[test]
-    fn acl_keys() {
-        let a = args(&["MIGRATE", "h", "1", "k", "0", "0"]);
-        assert_eq!(command_keys(&a), vec![&Bytes::from("k")]);
-        let a = args(&["MIGRATE", "h", "1", "", "0", "0", "COPY", "KEYS", "x", "y"]);
-        assert_eq!(command_keys(&a), vec![&Bytes::from("x"), &Bytes::from("y")]);
     }
 }

@@ -1,3 +1,4 @@
+mod acl_clients;
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
 pub(crate) mod clients;
@@ -308,6 +309,7 @@ impl SharedState {
         self.total_error_replies.store(0, Ordering::Relaxed);
         self.commands_processed.store(0, Ordering::Relaxed);
         self.connections_total.store(0, Ordering::Relaxed);
+        crate::command::acl::reset_counts();
         self.store.lock().await.reset_stats();
     }
 
@@ -352,10 +354,6 @@ impl Server {
         } else {
             None
         };
-
-        // Apply requirepass to the shared ACL registry (the single source of
-        // truth read by both the RESP and HTTP enforcement paths).
-        crate::command::acl::init_default_password(self.config.requirepass.as_deref());
 
         // Expired/evicted keys are propagated to the AOF as DELs.
         let aof_active = aof_writer.is_some();
@@ -407,6 +405,11 @@ impl Server {
             },
             auth_failures: Mutex::new(HashMap::new()),
         });
+
+        // ACL changes (DELUSER, LOAD, revoked channels) disconnect clients.
+        let control: std::sync::Weak<dyn crate::command::acl::ClientControl> =
+            Arc::downgrade(&state) as _;
+        crate::command::acl::register_client_control(control);
 
         // Start HTTP/REST API server if configured
         if let Some(http_port) = self.config.http_port {

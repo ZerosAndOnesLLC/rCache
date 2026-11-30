@@ -539,7 +539,7 @@ fn dispatch(
                 return fail(lua, "Wrong number of args for redis.acl_check_cmd()");
             }
             let user = crate::command::acl::current_user();
-            let allowed = crate::command::acl::check_command(&user, &name, &argv).is_ok();
+            let allowed = crate::command::acl::allowed(&user, &name, &argv);
             success([Value::Boolean(allowed)])
         }
         _ => fail(lua, "Unknown redis lib operation"),

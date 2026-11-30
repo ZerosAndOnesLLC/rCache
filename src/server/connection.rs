@@ -86,6 +86,8 @@ pub struct Connection {
     db_index: usize,
     authenticated: bool,
     auth_username: String,
+    /// The ACL definition of `auth_username`, refreshed when users change.
+    acl_user: crate::command::acl::UserHandle,
     buffer: BytesMut,
     // RESP protocol version (2 or 3)
     resp_version: u8,
@@ -276,7 +278,9 @@ impl Connection {
         peer_addr: Option<std::net::SocketAddr>,
         local: LocalEnd,
     ) -> Self {
-        let authenticated = crate::runtime_config::get().requirepass().is_none();
+        // Like Redis, a new client is authenticated as the default user when
+        // that user is enabled and needs no password.
+        let authenticated = crate::command::acl::default_user_open();
         let (tracking_tx, tracking_rx) = mpsc::unbounded_channel();
         let handle = Arc::new(
             super::clients::ClientHandle::new(
@@ -296,6 +300,7 @@ impl Connection {
             db_index: 0,
             authenticated,
             auth_username: "default".to_string(),
+            acl_user: crate::command::acl::UserHandle::new("default"),
             buffer: BytesMut::with_capacity(QUERY_BUF_BASE),
             resp_version: 2,
             subscribed_channels: HashSet::new(),
@@ -359,7 +364,7 @@ impl Connection {
                         }
                         while let Some(reply) = self.try_process_command().await? {
                             self.write_reply(reply).await?;
-                            if self.close_after_reply {
+                            if self.close_after_reply || self.handle.is_killed() {
                                 self.cleanup_pubsub().await;
                                 return Ok(());
                             }
@@ -388,7 +393,7 @@ impl Connection {
                 // Normal mode: process commands from buffer first
                 while let Some(reply) = self.try_process_command().await? {
                     self.write_reply(reply).await?;
-                    if self.close_after_reply {
+                    if self.close_after_reply || self.handle.is_killed() {
                         self.cleanup_pubsub().await;
                         return Ok(());
                     }
@@ -861,52 +866,16 @@ impl Connection {
             return self.handle_auth(&args).await;
         }
 
-        // Check authentication
-        if !self.authenticated {
-            // Allow HELLO before auth
-            if cmd_name != "HELLO" {
-                return RespValue::error("NOAUTH Authentication required.");
-            }
+        // Check authentication: only AUTH, HELLO, QUIT and RESET (Redis's
+        // no-auth commands) run before it.
+        if !self.authenticated && !matches!(cmd_name.as_str(), "HELLO" | "RESET") {
+            return RespValue::error("NOAUTH Authentication required.");
         }
 
-        // ACL check: verify user is allowed to execute this command. This reads
-        // the shared ACL registry that `ACL SETUSER` mutates, so runtime rule
-        // changes are enforced.
-        {
-            use crate::command::acl;
-            if !acl::is_command_allowed(&self.auth_username, &cmd_name) {
-                return self.reject(
-                    &cmd_name,
-                    format!(
-                        "NOPERM this user has no permissions to run the '{}' command",
-                        cmd_name.to_lowercase()
-                    ),
-                );
-            }
-            // Check key patterns against every key argument of this command.
-            if !acl::user_has_all_keys(&self.auth_username) {
-                for key in acl::command_keys(&cmd_name, &args) {
-                    let key_str = String::from_utf8_lossy(key);
-                    if !acl::is_key_allowed(&self.auth_username, &key_str) {
-                        return RespValue::error(
-                            "NOPERM this user has no permissions to access one of the keys used as arguments"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-            // Check channel patterns for pub/sub commands.
-            if !acl::user_has_all_channels(&self.auth_username) {
-                for channel in acl::command_channels(&cmd_name, &args) {
-                    let chan_str = String::from_utf8_lossy(channel);
-                    if !acl::is_channel_allowed(&self.auth_username, &chan_str) {
-                        return RespValue::error(
-                            "NOPERM this user has no permissions to access one of the channels used as arguments"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
+        // ACL check: the user's current rules (ACL SETUSER changes apply to
+        // connected clients immediately).
+        if let Err(msg) = self.acl_check(&cmd_name, &args) {
+            return self.reject(&cmd_name, msg);
         }
 
         // Feed MONITOR clients (only commands that passed auth and ACL checks).
@@ -968,15 +937,6 @@ impl Connection {
                     return RespValue::simple_string("QUEUED");
                 }
             }
-        }
-
-        // ACL WHOAMI reflects the actual authenticated user (the command handler
-        // has no connection state, so it is answered here).
-        if cmd_name == "ACL"
-            && args.len() >= 2
-            && String::from_utf8_lossy(&args[1]).eq_ignore_ascii_case("WHOAMI")
-        {
-            return RespValue::bulk_string(Bytes::from(self.auth_username.clone()));
         }
 
         if cmd_name == "CLIENT" {
@@ -1126,36 +1086,51 @@ impl Connection {
                 self.resp_version
             };
 
-            // Process AUTH and SETNAME if present
+            // Parse every option first; the last AUTH and SETNAME win, and
+            // the name is only set once authenticated.
+            let mut auth: Option<(Bytes, Bytes)> = None;
+            let mut setname: Option<String> = None;
             let mut i = 2;
             while i < args.len() {
+                let more = args.len() - 1 - i;
                 let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
                 match opt.as_str() {
-                    "AUTH" => {
-                        if i + 2 >= args.len() {
-                            return RespValue::error("ERR syntax error");
-                        }
-                        let auth_result = self.handle_auth_hello(&args[i + 1], &args[i + 2]).await;
-                        if let Some(err) = auth_result {
-                            return err;
-                        }
+                    "AUTH" if more >= 2 => {
+                        auth = Some((args[i + 1].clone(), args[i + 2].clone()));
                         i += 3;
                     }
-                    "SETNAME" => {
-                        if i + 1 >= args.len() {
-                            return RespValue::error("ERR syntax error");
-                        }
+                    "SETNAME" if more >= 1 => {
                         let name = String::from_utf8_lossy(&args[i + 1]).to_string();
                         if !valid_client_name(&name) {
                             return RespValue::error(INVALID_CLIENT_NAME);
                         }
-                        super::clients::ClientHandle::set_text(&self.handle.name, &name);
+                        setname = Some(name);
                         i += 2;
                     }
                     _ => {
-                        i += 1;
+                        return RespValue::error(format!(
+                            "ERR Syntax error in HELLO option '{}'",
+                            String::from_utf8_lossy(&args[i])
+                        ));
                     }
                 }
+            }
+            if let Some((user, pass)) = auth {
+                let name = String::from_utf8_lossy(&user).into_owned();
+                match crate::command::acl::authenticate(&name, &pass) {
+                    crate::command::acl::AuthOutcome::Ok => self.auth_success(name),
+                    crate::command::acl::AuthOutcome::Denied => {
+                        return self.auth_failed(&user, &args[0]).await;
+                    }
+                }
+            }
+            if !self.authenticated {
+                return RespValue::error(
+                    "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time",
+                );
+            }
+            if let Some(name) = setname {
+                super::clients::ClientHandle::set_text(&self.handle.name, &name);
             }
 
             self.resp_version = proto;
@@ -1166,6 +1141,11 @@ impl Connection {
 
         // Handle RESET
         if cmd_name == "RESET" {
+            // Back to the default user, authenticated only if it needs no
+            // password (Redis's clientSetDefaultAuth).
+            self.authenticated = crate::command::acl::default_user_open();
+            self.acl_user.set("default");
+            self.auth_username = "default".to_string();
             self.in_multi = false;
             self.tx_queue.clear();
             self.tx_error = false;
@@ -1262,7 +1242,7 @@ impl Connection {
         };
 
         let exec_db = self.db_index;
-        crate::command::acl::set_current_user(&self.auth_username);
+        crate::command::acl::set_current(&self.auth_username, Some(&self.handle));
         let exec_start = std::time::Instant::now();
         let is_script = is_script_command(&cmd_name);
         if is_script {
@@ -1435,6 +1415,12 @@ impl Connection {
 
         let mut first_attempt = true;
         let reply = loop {
+            // A client woken up runs the command again, so its permissions
+            // are checked again (they may have changed while it was blocked).
+            if !first_attempt && let Err(msg) = self.acl_check(&cmd_name, &args) {
+                self.state.blocking.pass_on(self.client_id, db, &spec.keys);
+                break self.reject(&cmd_name, msg);
+            }
             let result = self.run_command(cmd_name.clone(), args.clone()).await;
             // On a wake-up, a key that changed to another type does not
             // release the client (Redis serves only keys of the right type);
@@ -2385,6 +2371,8 @@ impl Connection {
 
     fn auth_success(&mut self, username: String) {
         self.authenticated = true;
+        self.acl_user.set(&username);
+        super::clients::ClientHandle::set_text(&self.handle.user, &username);
         self.auth_username = username;
         // Clear this IP's accumulated failures on a successful auth.
         if let Some(ip) = self.peer_ip
@@ -2394,71 +2382,97 @@ impl Connection {
         }
     }
 
+    /// ACL check of a command about to run (or be queued). Refusals are
+    /// logged; `Err` is the NOPERM reply.
+    fn acl_check(&mut self, cmd_name: &str, args: &[Bytes]) -> Result<(), String> {
+        use crate::command::acl;
+        // Fast path (e.g. the default user): one atomic load and a flag.
+        if self.acl_user.get().is_some_and(|u| u.unrestricted()) {
+            return Ok(());
+        }
+        let user = self.acl_user.get().cloned();
+        // Unknown commands and wrong arity are reported as such (Redis
+        // checks them before the ACL).
+        if self.state.registry.validate(args).is_err() {
+            return Ok(());
+        }
+        let result = match &user {
+            Some(u) => acl::check(u, cmd_name, args),
+            None => Err(acl::Refusal::command(cmd_name)),
+        };
+        result.map_err(|r| {
+            let ctx = if self.in_multi {
+                acl::Context::Multi
+            } else {
+                acl::Context::Toplevel
+            };
+            r.log(&self.auth_username, ctx, self.handle.info_line());
+            format!("NOPERM {}", r.message(&self.auth_username, false))
+        })
+    }
+
+    /// EXEC-time ACL check of a queued command. `Err` is the reason text.
+    fn acl_check_exec(&mut self, cmd_name: &str, args: &[Bytes]) -> Result<(), &'static str> {
+        use crate::command::acl;
+        let user = self.acl_user.get().cloned();
+        let result = match &user {
+            Some(u) => acl::check(u, cmd_name, args),
+            None => Err(acl::Refusal::command(cmd_name)),
+        };
+        result.map_err(|r| {
+            r.log(
+                &self.auth_username,
+                acl::Context::Multi,
+                self.handle.info_line(),
+            );
+            r.exec_reason()
+        })
+    }
+
+    /// A failed AUTH / HELLO AUTH: log it (ACL LOG, INFO) and slow down
+    /// brute-force attempts.
+    async fn auth_failed(&mut self, username: &[u8], command: &[u8]) -> RespValue {
+        let ctx = if self.in_multi {
+            crate::command::acl::Context::Multi
+        } else {
+            crate::command::acl::Context::Toplevel
+        };
+        crate::command::acl::log_auth_failure(
+            &String::from_utf8_lossy(username),
+            command,
+            ctx,
+            self.handle.info_line(),
+        );
+        self.auth_backoff().await;
+        RespValue::error("WRONGPASS invalid username-password pair or user is disabled.")
+    }
+
     async fn handle_auth(&mut self, args: &[Bytes]) -> RespValue {
         if args.len() < 2 {
             return RespValue::wrong_arity("auth");
         }
-
-        let (username, password) = if args.len() >= 3 {
-            (
-                String::from_utf8_lossy(&args[1]).to_string(),
-                String::from_utf8_lossy(&args[2]).to_string(),
-            )
+        if args.len() > 3 {
+            return RespValue::error("ERR syntax error");
+        }
+        let (username, password) = if args.len() == 3 {
+            (args[1].clone(), &args[2])
         } else {
-            (
-                "default".to_string(),
-                String::from_utf8_lossy(&args[1]).to_string(),
-            )
-        };
-
-        if username == "default" {
-            if let Some(ref req_pass) = crate::runtime_config::get().requirepass() {
-                if crate::command::acl::verify_secret(&password, req_pass) {
-                    self.auth_success(username);
-                    return RespValue::ok();
-                }
-            } else {
+            // The one-argument form authenticates the default user, and is
+            // an error when that user has no password.
+            if crate::command::acl::default_user_nopass() {
                 return RespValue::error(
-                    "ERR Client sent AUTH, but no password is set. Did you mean ACL SETUSER with >password?",
+                    "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?",
                 );
             }
-        }
-
-        match crate::command::acl::check_password(&username, &password) {
+            (Bytes::from_static(b"default"), &args[1])
+        };
+        let name = String::from_utf8_lossy(&username).into_owned();
+        match crate::command::acl::authenticate(&name, password) {
             crate::command::acl::AuthOutcome::Ok => {
-                self.auth_success(username);
+                self.auth_success(name);
                 RespValue::ok()
             }
-            _ => {
-                self.auth_backoff().await;
-                RespValue::error("WRONGPASS invalid username-password pair or user is disabled.")
-            }
-        }
-    }
-
-    async fn handle_auth_hello(&mut self, username: &Bytes, password: &Bytes) -> Option<RespValue> {
-        let username = String::from_utf8_lossy(username).to_string();
-        let password = String::from_utf8_lossy(password).to_string();
-
-        if username == "default"
-            && let Some(ref req_pass) = crate::runtime_config::get().requirepass()
-            && crate::command::acl::verify_secret(&password, req_pass)
-        {
-            self.auth_success(username);
-            return None;
-        }
-
-        match crate::command::acl::check_password(&username, &password) {
-            crate::command::acl::AuthOutcome::Ok => {
-                self.auth_success(username);
-                None
-            }
-            _ => {
-                self.auth_backoff().await;
-                Some(RespValue::error(
-                    "WRONGPASS invalid username-password pair or user is disabled.",
-                ))
-            }
+            crate::command::acl::AuthOutcome::Denied => self.auth_failed(&username, &args[0]).await,
         }
     }
 
@@ -2731,7 +2745,7 @@ impl Connection {
             return RespValue::error("EXECABORT Transaction discarded because of previous errors.");
         }
 
-        crate::command::acl::set_current_user(&self.auth_username);
+        crate::command::acl::set_current(&self.auth_username, Some(&self.handle));
 
         // A transaction containing writes waits for CLIENT PAUSE WRITE.
         let pausable = self
@@ -2781,7 +2795,12 @@ impl Connection {
             let exec_db = self.db_index;
             let slow_args = args.clone();
             let started = std::time::Instant::now();
-            let result = if name == "CLIENT" {
+            let result = if let Err(reason) = self.acl_check_exec(&name, &args) {
+                RespValue::error(format!(
+                    "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: {}",
+                    reason
+                ))
+            } else if name == "CLIENT" {
                 self.handle_client(&args).await
             } else if name == "INFO" {
                 self.info_with_store(&store, &args).await

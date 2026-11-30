@@ -80,6 +80,11 @@ fn sort_generic(ctx: &mut CommandContext, readonly: bool) -> RespValue {
     let mut gets: Vec<Bytes> = Vec::new();
 
     let args = ctx.args.clone();
+    // BY / GET patterns read arbitrary keys: the user needs read access to
+    // every key (computed once, when first needed).
+    let mut full_read: Option<bool> = None;
+    let mut may_read_all =
+        || *full_read.get_or_insert_with(|| crate::command::acl::current_unrestricted_read(&args));
     let mut j = 2;
     while j < args.len() {
         let left = args.len() - j - 1;
@@ -105,9 +110,19 @@ fn sort_generic(ctx: &mut CommandContext, readonly: bool) -> RespValue {
         } else if a.eq_ignore_ascii_case(b"BY") && left >= 1 {
             let p = args[j + 1].clone();
             dontsort = !p.contains(&b'*');
+            if !dontsort && !may_read_all() {
+                return RespValue::error(
+                    "ERR BY option of SORT denied due to insufficient ACL permissions.",
+                );
+            }
             sortby = Some(p);
             j += 1;
         } else if a.eq_ignore_ascii_case(b"GET") && left >= 1 {
+            if !may_read_all() {
+                return RespValue::error(
+                    "ERR GET option of SORT denied due to insufficient ACL permissions.",
+                );
+            }
             gets.push(args[j + 1].clone());
             j += 1;
         } else {

@@ -203,6 +203,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
             "stats" => {
                 let (hits, misses, expired, evicted) = store.key_stats();
                 let tracking = state.tracking().totals();
+                let acl_denied = crate::command::acl::denied_counts();
                 let _ = write!(
                     out,
                     "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
@@ -216,7 +217,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      tracking_total_keys:{}\r\ntracking_total_items:{}\r\ntracking_total_prefixes:{}\r\n\
                      unexpected_error_replies:0\r\ntotal_error_replies:{}\r\ndump_payload_sanitizations:0\r\n\
                      total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
-                     client_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\n",
+                     client_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\n\
+                     acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\n\
+                     acl_access_denied_channel:{}\r\n",
                     state.connections_total.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     extra.pubsub_channels,
@@ -227,6 +230,10 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.total_error_replies.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
+                    acl_denied.0,
+                    acl_denied.1,
+                    acl_denied.2,
+                    acl_denied.3,
                 );
             }
             "replication" => out.push_str(

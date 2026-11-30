@@ -75,6 +75,7 @@ static PARAMS: &[Param] = &[
     p("tls-port", Kind::Int(0, 65535), false),
     p("daemonize", Kind::Bool, false),
     p("cluster-enabled", Kind::Bool, false),
+    p("aclfile", Kind::Str, false),
     // Empty: rCache is always a master.
     Param {
         name: "replicaof",
@@ -91,6 +92,12 @@ static PARAMS: &[Param] = &[
     p("slowlog-log-slower-than", Kind::Int(-1, i64::MAX), true),
     p("slowlog-max-len", Kind::Int(0, i64::MAX), true),
     p("requirepass", Kind::Str, true),
+    p("acllog-max-len", Kind::Int(0, i32::MAX as i64), true),
+    p(
+        "acl-pubsub-default",
+        Kind::Enum(&["allchannels", "resetchannels"]),
+        true,
+    ),
     p(
         "appendfsync",
         Kind::Enum(&["always", "everysec", "no"]),
@@ -306,6 +313,17 @@ impl RuntimeConfig {
         );
         v.insert("slowlog-max-len", cfg.slowlog_max_len.to_string());
         v.insert("requirepass", cfg.requirepass.clone().unwrap_or_default());
+        v.insert("aclfile", cfg.acl.aclfile.clone().unwrap_or_default());
+        v.insert("acllog-max-len", cfg.acl.log_max_len.to_string());
+        v.insert(
+            "acl-pubsub-default",
+            if cfg.acl.pubsub_default_all {
+                "allchannels"
+            } else {
+                "resetchannels"
+            }
+            .into(),
+        );
         v.insert("appendfsync", cfg.appendfsync.clone());
         v.insert("hz", cfg.hz.to_string());
         v.insert("protected-mode", yn(cfg.protected_mode));
@@ -580,6 +598,10 @@ impl RuntimeConfig {
                 }
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))
+                }
+                "acllog-max-len" => crate::command::acl::set_log_max_len(v.parse().unwrap_or(128)),
+                "acl-pubsub-default" => {
+                    crate::command::acl::set_pubsub_default_all(v == "allchannels")
                 }
                 _ => {}
             }

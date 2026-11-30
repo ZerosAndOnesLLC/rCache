@@ -37,6 +37,9 @@ pub struct Config {
     /// Protected mode: when enabled and no authentication is configured, only
     /// loopback clients are accepted. Mirrors Redis's protected-mode default.
     pub protected_mode: bool,
+    /// ACL settings: `aclfile`, `acl-pubsub-default`, `acllog-max-len` and
+    /// `user` directives.
+    pub acl: crate::command::acl::AclConfig,
 }
 
 impl std::fmt::Debug for Config {
@@ -68,6 +71,10 @@ impl std::fmt::Debug for Config {
             .field("slowlog_log_slower_than", &self.slowlog_log_slower_than)
             .field("slowlog_max_len", &self.slowlog_max_len)
             .field("protected_mode", &self.protected_mode)
+            .field("aclfile", &self.acl.aclfile)
+            .field("acl_pubsub_default_all", &self.acl.pubsub_default_all)
+            .field("acllog_max_len", &self.acl.log_max_len)
+            .field("users", &self.acl.users.len())
             .finish()
     }
 }
@@ -99,6 +106,10 @@ impl Default for Config {
             slowlog_log_slower_than: 10000,
             slowlog_max_len: 128,
             protected_mode: true,
+            acl: crate::command::acl::AclConfig {
+                log_max_len: 128,
+                ..Default::default()
+            },
         }
     }
 }
@@ -283,6 +294,60 @@ impl Config {
                     i += 1;
                     if i < args.len() {
                         config.slowlog_log_slower_than = args[i].parse().unwrap_or(10000);
+                    }
+                }
+                "--aclfile" => {
+                    i += 1;
+                    if i < args.len() {
+                        config.acl.aclfile = Some(args[i].clone());
+                    }
+                }
+                "--acl-pubsub-default" => {
+                    i += 1;
+                    if i < args.len() {
+                        match args[i].to_ascii_lowercase().as_str() {
+                            "allchannels" => config.acl.pubsub_default_all = true,
+                            "resetchannels" => config.acl.pubsub_default_all = false,
+                            other => {
+                                eprintln!(
+                                    "Invalid configuration: acl-pubsub-default must be allchannels or resetchannels, not '{}'",
+                                    other
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                }
+                "--acllog-max-len" => {
+                    i += 1;
+                    if i < args.len() {
+                        config.acl.log_max_len = args[i].parse().unwrap_or(128);
+                    }
+                }
+                "--user" => {
+                    // One user definition: `name rule rule ...` (a redis.conf
+                    // `user` line without the keyword).
+                    i += 1;
+                    if i < args.len() {
+                        let def = crate::command::acl::split_config_args(args[i].as_bytes())
+                            .unwrap_or_default();
+                        let checked = if def.is_empty() {
+                            Err("Error in user declaration: missing username".to_string())
+                        } else {
+                            crate::command::acl::validate_config_user(
+                                &def,
+                                &config.acl.users,
+                                config.acl.pubsub_default_all,
+                            )
+                        };
+                        if let Err(e) = checked {
+                            eprintln!(
+                                "\n*** FATAL CONFIG ERROR ***\n>>> 'user {}'\n{}",
+                                args[i], e
+                            );
+                            std::process::exit(1);
+                        }
+                        config.acl.users.push(def);
                     }
                 }
                 "--slowlog-max-len" => {

@@ -17,6 +17,12 @@ use crate::protocol::RespValue;
 static TABLE: LazyLock<HashMap<String, Value>> =
     LazyLock::new(|| serde_json::from_str(include_str!("command_table.json")).unwrap_or_default());
 
+/// Redis's command definitions, keyed by upper-case name (`CONTAINER|SUB`
+/// for subcommands).
+pub fn table() -> &'static HashMap<String, Value> {
+    &TABLE
+}
+
 fn bulk(s: &str) -> RespValue {
     RespValue::bulk_string(Bytes::from(s.to_string()))
 }

@@ -228,12 +228,13 @@ impl ClientRegistry {
         }
     }
 
-    /// Snapshot of all clients, ordered by id.
+    /// Snapshot of all clients, ordered by id. Killed clients are already
+    /// gone as far as CLIENT LIST is concerned (Redis frees them at once).
     pub fn all(&self) -> Vec<Arc<ClientHandle>> {
         let mut v: Vec<Arc<ClientHandle>> = self
             .clients
             .lock()
-            .map(|c| c.values().cloned().collect())
+            .map(|c| c.values().filter(|h| !h.is_killed()).cloned().collect())
             .unwrap_or_default();
         v.sort_by_key(|h| h.id);
         v
