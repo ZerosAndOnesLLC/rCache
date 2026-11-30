@@ -263,7 +263,7 @@ pub fn cmd_spop(ctx: &mut CommandContext) -> RespValue {
 // Helper to collect a set from the db or return an empty set if key doesn't exist.
 fn collect_set(ctx: &mut CommandContext, key: &Bytes) -> Result<HashSet<Bytes>, RespValue> {
     match ctx.db().get(key) {
-        Some(RedisObject::Set(s)) => Ok((**s).clone()),
+        Some(RedisObject::Set(s)) => Ok(s.iter().cloned().collect()),
         Some(_) => Err(RespValue::wrong_type()),
         None => Ok(HashSet::new()),
     }

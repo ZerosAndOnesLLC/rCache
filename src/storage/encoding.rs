@@ -26,8 +26,9 @@
 //! key's lifetime.
 
 use bytes::Bytes;
+use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 
 /// Size limits selected by negative `list-max-listpack-size` values.
 const LIST_SIZE_LEVELS: [u64; 5] = [4096, 8192, 16384, 32768, 65536];
@@ -302,13 +303,26 @@ impl ListValue {
 // Set
 // ---------------------------------------------------------------------------
 
+/// Default thresholds: a collection within all of them is compact (listpack
+/// or intset) under the default configuration, so removals can keep the
+/// element order without consulting the configuration.
+const DEFAULT_LP_ENTRIES: u32 = 128;
+const DEFAULT_LP_VALUE: u32 = 64;
+const DEFAULT_INTSET_ENTRIES: u32 = 512;
+/// Above this size removals never preserve order (O(1) swap-remove): only
+/// the compact encodings, bounded by configuration, have an order.
+const ORDERED_REMOVE_MAX: usize = 1024;
+
 /// A Redis set: intset while every member is an integer, then listpack, then
-/// hashtable.
+/// hashtable. Members iterate like Redis: sorted numerically while an intset,
+/// in insertion order while a listpack.
 #[derive(Debug, Clone, Default)]
 pub struct SetValue {
-    items: HashSet<Bytes>,
+    items: IndexSet<Bytes>,
     /// A non-integer member was ever added (the set left the intset phase).
     nonint: bool,
+    /// Members are kept in numeric order (intset phase, bounded size).
+    int_sorted: bool,
     /// Largest cardinality while still all-integer.
     hw_len_int: u32,
     /// Largest cardinality since leaving the intset phase.
@@ -318,21 +332,15 @@ pub struct SetValue {
 }
 
 impl Deref for SetValue {
-    type Target = HashSet<Bytes>;
-    fn deref(&self) -> &HashSet<Bytes> {
+    type Target = IndexSet<Bytes>;
+    fn deref(&self) -> &IndexSet<Bytes> {
         &self.items
-    }
-}
-
-impl DerefMut for SetValue {
-    fn deref_mut(&mut self) -> &mut HashSet<Bytes> {
-        &mut self.items
     }
 }
 
 impl<'a> IntoIterator for &'a SetValue {
     type Item = &'a Bytes;
-    type IntoIter = std::collections::hash_set::Iter<'a, Bytes>;
+    type IntoIter = indexmap::set::Iter<'a, Bytes>;
     fn into_iter(self) -> Self::IntoIter {
         self.items.iter()
     }
@@ -344,15 +352,22 @@ impl PartialEq for SetValue {
     }
 }
 
-impl From<HashSet<Bytes>> for SetValue {
-    /// Build a set from content alone (RDB load, RESTORE, *STORE results).
-    fn from(items: HashSet<Bytes>) -> Self {
+impl FromIterator<Bytes> for SetValue {
+    /// Build a set from content alone (RDB load, RESTORE, *STORE results),
+    /// keeping the given order (sorted if it is an intset).
+    fn from_iter<I: IntoIterator<Item = Bytes>>(iter: I) -> Self {
+        let mut items: IndexSet<Bytes> = iter.into_iter().collect();
         let nonint = items.iter().any(|m| redis_int(m).is_none());
+        let int_sorted = !nonint && items.len() <= DEFAULT_INTSET_ENTRIES as usize;
+        if int_sorted {
+            items.sort_by_cached_key(|m| redis_int(m).unwrap_or(0));
+        }
         let len = clamp_u32(items.len());
         let hw_elem = clamp_u32(items.iter().map(|m| m.len()).max().unwrap_or(0));
         SetValue {
             items,
             nonint,
+            int_sorted,
             hw_len_int: if nonint { 0 } else { len },
             hw_len_any: if nonint { len } else { 0 },
             hw_elem,
@@ -360,13 +375,22 @@ impl From<HashSet<Bytes>> for SetValue {
     }
 }
 
+impl From<HashSet<Bytes>> for SetValue {
+    fn from(items: HashSet<Bytes>) -> Self {
+        items.into_iter().collect()
+    }
+}
+
 impl SetValue {
     pub fn new() -> Self {
-        Self::default()
+        SetValue {
+            int_sorted: true,
+            ..Self::default()
+        }
     }
 
     pub fn into_items(self) -> HashSet<Bytes> {
-        self.items
+        self.items.into_iter().collect()
     }
 
     fn record_len(&mut self, len: usize) {
@@ -384,23 +408,65 @@ impl SetValue {
     pub fn size_hint(&mut self, first: &[u8], hint: usize) {
         if self.items.is_empty() && redis_int(first).is_none() {
             self.nonint = true;
+            self.int_sorted = false;
         }
         self.record_len(hint);
     }
 
     /// Add a member, returning true if it was not present.
     pub fn insert(&mut self, member: Bytes) -> bool {
-        let len = member.len();
-        let is_int = redis_int(&member).is_some();
-        if !self.items.insert(member) {
+        if self.items.contains(&member) {
             return false;
         }
-        if !is_int {
+        let len = member.len();
+        let int = redis_int(&member);
+        if int.is_none() {
             self.nonint = true;
+            self.int_sorted = false;
+        }
+        if self.int_sorted && self.items.len() >= DEFAULT_INTSET_ENTRIES as usize {
+            self.int_sorted = false;
+        }
+        match int {
+            Some(v) if self.int_sorted => {
+                let pos = self
+                    .items
+                    .binary_search_by_key(&v, |m| redis_int(m).unwrap_or(0))
+                    .unwrap_or_else(|p| p);
+                self.items.shift_insert(pos, member);
+            }
+            _ => {
+                self.items.insert(member);
+            }
         }
         self.hw_elem = self.hw_elem.max(clamp_u32(len));
         self.record_len(self.items.len());
         true
+    }
+
+    /// Whether the set may still be compact (and so ordered).
+    fn may_be_ordered(&self) -> bool {
+        if self.items.len() > ORDERED_REMOVE_MAX {
+            return false;
+        }
+        if self.int_sorted
+            || (self.hw_len_int <= DEFAULT_INTSET_ENTRIES
+                && self.hw_len_any <= DEFAULT_LP_ENTRIES
+                && self.hw_elem <= DEFAULT_LP_VALUE)
+        {
+            return true;
+        }
+        self.encoding() != "hashtable"
+    }
+
+    /// Remove a member, returning true if it was present. Compact sets keep
+    /// their order; large ones use an O(1) swap-remove.
+    pub fn remove(&mut self, member: &[u8]) -> bool {
+        if self.may_be_ordered() {
+            self.items.shift_remove(member)
+        } else {
+            self.items.swap_remove(member)
+        }
     }
 
     pub fn encoding(&self) -> &'static str {
@@ -430,29 +496,24 @@ impl SetValue {
 // ---------------------------------------------------------------------------
 
 /// A Redis hash: listpack until it ever exceeds the entry or value limits.
+/// Fields iterate in insertion order while compact, like a listpack.
 #[derive(Debug, Clone, Default)]
 pub struct HashValue {
-    items: HashMap<Bytes, Bytes>,
+    items: IndexMap<Bytes, Bytes>,
     hw_len: u32,
     hw_elem: u32,
 }
 
 impl Deref for HashValue {
-    type Target = HashMap<Bytes, Bytes>;
-    fn deref(&self) -> &HashMap<Bytes, Bytes> {
+    type Target = IndexMap<Bytes, Bytes>;
+    fn deref(&self) -> &IndexMap<Bytes, Bytes> {
         &self.items
-    }
-}
-
-impl DerefMut for HashValue {
-    fn deref_mut(&mut self) -> &mut HashMap<Bytes, Bytes> {
-        &mut self.items
     }
 }
 
 impl<'a> IntoIterator for &'a HashValue {
     type Item = (&'a Bytes, &'a Bytes);
-    type IntoIter = std::collections::hash_map::Iter<'a, Bytes, Bytes>;
+    type IntoIter = indexmap::map::Iter<'a, Bytes, Bytes>;
     fn into_iter(self) -> Self::IntoIter {
         self.items.iter()
     }
@@ -464,9 +525,10 @@ impl PartialEq for HashValue {
     }
 }
 
-impl From<HashMap<Bytes, Bytes>> for HashValue {
-    /// Build a hash from content alone (RDB load, RESTORE).
-    fn from(items: HashMap<Bytes, Bytes>) -> Self {
+impl FromIterator<(Bytes, Bytes)> for HashValue {
+    /// Build a hash from content alone (RDB load, RESTORE), keeping order.
+    fn from_iter<I: IntoIterator<Item = (Bytes, Bytes)>>(iter: I) -> Self {
+        let items: IndexMap<Bytes, Bytes> = iter.into_iter().collect();
         let hw_elem = items
             .iter()
             .map(|(k, v)| k.len().max(v.len()))
@@ -480,13 +542,19 @@ impl From<HashMap<Bytes, Bytes>> for HashValue {
     }
 }
 
+impl From<HashMap<Bytes, Bytes>> for HashValue {
+    fn from(items: HashMap<Bytes, Bytes>) -> Self {
+        items.into_iter().collect()
+    }
+}
+
 impl HashValue {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn into_items(self) -> HashMap<Bytes, Bytes> {
-        self.items
+        self.items.into_iter().collect()
     }
 
     /// Record element lengths Redis checks before a write (all fields and
@@ -495,12 +563,31 @@ impl HashValue {
         self.hw_elem = self.hw_elem.max(clamp_u32(len));
     }
 
-    /// Insert or overwrite a field, returning the previous value.
+    /// Insert or overwrite a field (keeping its position), returning the
+    /// previous value.
     pub fn insert(&mut self, field: Bytes, value: Bytes) -> Option<Bytes> {
         self.note_elem_len(field.len().max(value.len()));
         let old = self.items.insert(field, value);
         self.hw_len = self.hw_len.max(clamp_u32(self.items.len()));
         old
+    }
+
+    fn may_be_ordered(&self) -> bool {
+        if self.items.len() > ORDERED_REMOVE_MAX {
+            return false;
+        }
+        (self.hw_len <= DEFAULT_LP_ENTRIES && self.hw_elem <= DEFAULT_LP_VALUE)
+            || self.encoding() == "listpack"
+    }
+
+    /// Remove a field, returning its value. Compact hashes keep their order;
+    /// large ones use an O(1) swap-remove.
+    pub fn remove(&mut self, field: &[u8]) -> Option<Bytes> {
+        if self.may_be_ordered() {
+            self.items.shift_remove(field)
+        } else {
+            self.items.swap_remove(field)
+        }
     }
 
     pub fn encoding(&self) -> &'static str {
@@ -624,5 +711,36 @@ mod tests {
         s.remove(&Bytes::from_static(b"a"));
         assert!(s.nonint);
         assert_eq!(s.hw_len_any, 3);
+    }
+
+    fn strs<'a>(it: impl Iterator<Item = &'a Bytes>) -> Vec<String> {
+        it.map(|b| String::from_utf8_lossy(b).to_string()).collect()
+    }
+
+    #[test]
+    fn set_iteration_order_matches_redis() {
+        let mut s = SetValue::new();
+        for m in ["10", "-3", "7", "100"] {
+            s.insert(Bytes::from(m));
+        }
+        // intset: numeric order
+        assert_eq!(strs(s.iter()), ["-3", "7", "10", "100"]);
+        // listpack after conversion: intset order, then insertion order
+        s.insert(Bytes::from("b"));
+        s.insert(Bytes::from("a"));
+        s.remove(b"7");
+        assert_eq!(strs(s.iter()), ["-3", "10", "100", "b", "a"]);
+    }
+
+    #[test]
+    fn hash_iteration_order_matches_redis() {
+        let mut h = HashValue::new();
+        for f in ["z", "a", "m"] {
+            h.insert(Bytes::from(f), Bytes::from("v"));
+        }
+        h.insert(Bytes::from("a"), Bytes::from("w"));
+        h.remove(b"z");
+        h.insert(Bytes::from("z"), Bytes::from("v"));
+        assert_eq!(strs(h.keys()), ["a", "m", "z"]);
     }
 }
