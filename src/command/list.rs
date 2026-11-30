@@ -60,7 +60,7 @@ fn peek_list(ctx: &mut CommandContext, key: &Bytes) -> Result<bool, RespValue> {
 /// convert back to the compact encoding.
 fn after_removal(ctx: &mut CommandContext, key: &Bytes) {
     let db = ctx.db();
-    let empty = match db.get_mut(key) {
+    let empty = match db.peek_mut(key) {
         Some(RedisObject::List(list)) => {
             list.shrink_check();
             list.is_empty()
@@ -88,13 +88,16 @@ fn push_generic(ctx: &mut CommandContext, end: End, only_existing: bool) -> Resp
         }
     };
     list.grow_check(&values);
+    let n = values.len() as u64;
     for v in values {
         match end {
             End::Left => list.push_front(v),
             End::Right => list.push_back(v),
         }
     }
-    RespValue::integer(list.len() as i64)
+    let len = list.len() as i64;
+    ctx.db().record_changes(n);
+    RespValue::integer(len)
 }
 
 pub fn cmd_lpush(ctx: &mut CommandContext) -> RespValue {
@@ -127,6 +130,9 @@ fn pop_n(ctx: &mut CommandContext, key: &Bytes, end: End, count: usize) -> Vec<B
                 None => break,
             }
         }
+    }
+    if !out.is_empty() {
+        ctx.db().record_changes(out.len() as u64);
     }
     after_removal(ctx, key);
     out
@@ -531,6 +537,8 @@ fn move_generic(ctx: &mut CommandContext, from: End, to: End) -> RespValue {
             End::Right => list.push_back(value.clone()),
         }
     }
+    // Redis counts a move as one change.
+    ctx.db().discount_change();
     after_removal(ctx, &src);
     RespValue::bulk_string(value)
 }

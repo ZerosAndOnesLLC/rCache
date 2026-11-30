@@ -670,6 +670,7 @@ fn zadd_generic(ctx: &mut CommandContext, force_incr: bool) -> RespValue {
             }
         }
     }
+    ctx.db().record_changes((added + updated) as u64);
     if added == 0 {
         cleanup_empty_zset(ctx, &key);
     }
@@ -704,6 +705,7 @@ pub fn cmd_zrem(ctx: &mut CommandContext) -> RespValue {
             }
         }
     }
+    ctx.db().record_changes(removed as u64);
     cleanup_empty_zset(ctx, &key);
     RespValue::integer(removed)
 }

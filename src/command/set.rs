@@ -64,6 +64,7 @@ pub fn cmd_sadd(ctx: &mut CommandContext) -> RespValue {
             added += 1;
         }
     }
+    ctx.db().record_changes(added as u64);
     RespValue::integer(added)
 }
 
@@ -78,6 +79,7 @@ pub fn cmd_srem(ctx: &mut CommandContext) -> RespValue {
                     removed += 1;
                 }
             }
+            ctx.db().record_changes(removed as u64);
             cleanup_empty_set(ctx, &key);
             RespValue::integer(removed)
         }
