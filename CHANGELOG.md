@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 0.12.0 (2026-11-30)
+
+First release published with prebuilt binaries. Highlights: real blocking
+commands, RESP3 reply shapes, an AOF that reproduces the dataset on restart,
+and `DUMP`/`RESTORE`/`MIGRATE`/`MONITOR`/`WAITAOF`.
+
+### Behaviour changes
+Clients may notice these; each brings rCache closer to Redis 7.2.
+- Blocking commands (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`,
+  `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `XREAD BLOCK`, `XREADGROUP BLOCK`) now wait
+  for data or their timeout. Previously they returned immediately.
+- Clients using RESP3 (`HELLO 3`) receive maps, sets and doubles where Redis 7
+  does, and `_` for nulls at any depth.
+- `ZMPOP` / `BZMPOP` reply with `[member, score]` pairs in every protocol.
+- `*STORE` commands with an empty result delete the destination key.
+- `BGREWRITEAOF` rewrites the configured AOF file and returns an error when AOF
+  is disabled.
+
 ### Features
 - **DUMP / RESTORE / RESTORE-ASKING** — serialize and restore keys of every type.
   Supports `REPLACE`, `ABSTTL`, `IDLETIME`, `FREQ`. Payloads carry a version and
@@ -71,6 +89,25 @@
   XADD, RENAME, COPY, SWAPDB, scripts, HTTP API) wakes its waiters; each element
   goes to exactly one client. `XREAD ... $` is pinned when the client blocks.
   Inside MULTI they keep their non-blocking behaviour, as in Redis.
+
+### Documentation, CI and website
+- Project website at https://zerosandonesllc.github.io/rCache/ with a command
+  reference generated from the source, `llms.txt` / `llms-full.txt`, and
+  structured data for search engines.
+- README and FEATURES.md list only implemented features; unimplemented ones
+  are under Roadmap. Configuration table regenerated from the code.
+- Release workflow builds Linux (x86_64, aarch64) and macOS (x86_64, arm64)
+  binaries with SHA-256 checksums when a GitHub release is published.
+- Weekly `cargo audit` and Dependabot updates; CI runs on every pull request.
+- `rcache --version`.
+- Issue forms, PR template, code of conduct, `CITATION.cff`.
+
+### Corrections to earlier notes
+The 0.10.0 entry below lists time series, vector search, data compression and
+blocking operations as delivered. Time series, vector search and compression
+were never implemented, and blocking commands returned immediately until this
+release. Keyspace notifications (listed under 0.8.0) were never wired up. These remain on
+the roadmap; see FEATURES.md for the current status.
 
 ### Maintenance
 - Dependencies updated to latest compatible releases; removed unused `thiserror`.
