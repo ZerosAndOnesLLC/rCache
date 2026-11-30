@@ -18,7 +18,9 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Redis 7.2+ / Valkey 8 wire compatibility** — RESP2 and RESP3 (`HELLO 3`), with Redis 7 reply
   shapes in RESP3 (maps, sets, doubles)
 - **Core data types** — strings, lists, sets, hashes, sorted sets, streams (with consumer groups),
-  bitmaps, HyperLogLog, geospatial indexes
+  bitmaps, HyperLogLog, geospatial indexes, and Valkey 9.2 path hashes (`PH*`: binary paths with
+  field/value payloads, ancestor lookups with `PHPREFIXES`, subtree deletion and ordered path
+  scans; RDB and `DUMP` payloads are byte-compatible with Valkey)
 - **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
   `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
 - **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
