@@ -7,8 +7,8 @@
 //! * relative expiries are logged as absolute `PEXPIREAT` timestamps;
 //! * non-deterministic commands (`SPOP`, time-based rate limiting) are logged
 //!   as their effect (`SREM` of the popped members, a state snapshot);
-//! * `EVALSHA` is logged as `EVAL` with the script body, since the script
-//!   cache does not survive a restart.
+//! * scripts (`EVAL`, `EVALSHA`, `FCALL`) are logged as the write commands
+//!   they executed, as Redis 7 does.
 //!
 //! Must be called with the store lock held, right after the command ran, and
 //! never mutates the database (no lazy expiry, LRU touches or version bumps).
@@ -117,6 +117,11 @@ pub fn aof_entries(
     result: &RespValue,
     db: &Database,
 ) -> Vec<Vec<Bytes>> {
+    // Scripts are logged as the writes they performed (even if the script
+    // failed after writing), never as the script itself.
+    if matches!(cmd, "EVAL" | "EVALSHA" | "FCALL") {
+        return crate::scripting_engine::take_effects();
+    }
     if matches!(result, RespValue::Error(_)) || args.len() < 2 {
         return if matches!(result, RespValue::Error(_)) {
             Vec::new()
@@ -228,18 +233,6 @@ pub fn aof_entries(
 
         // Depends on wall-clock time: log the resulting state.
         "RATELIMIT.CHECK" | "RATELIMIT.ACQUIRE" | "RATELIMIT.RESET" => state_snapshot(db, key),
-
-        // The script cache does not survive restarts.
-        "EVALSHA" => {
-            match super::super::command::scripting::cached_script(&String::from_utf8_lossy(key)) {
-                Some(body) => {
-                    let mut eval = vec![b("EVAL"), Bytes::from(body)];
-                    eval.extend_from_slice(&args[2..]);
-                    vec![eval]
-                }
-                None => Vec::new(),
-            }
-        }
 
         // Only write when storing their result.
         "SORT" | "GEORADIUS" | "GEORADIUSBYMEMBER" => {

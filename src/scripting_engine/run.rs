@@ -1,0 +1,690 @@
+//! Running a script: the per-run context, `redis.call` dispatch with Redis's
+//! script checks, the running-script registry used by SCRIPT KILL /
+//! FUNCTION KILL / FUNCTION STATS, and the script PRNG.
+
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use mlua::{Function, Lua, MultiValue, Table, Value};
+
+use super::convert::{error_table, lua_to_resp, number_to_arg, resp_to_lua, sanitize};
+use super::vm::{Limits, ScriptVm};
+use crate::command::{CommandContext, CommandRegistry};
+use crate::persistence::propagate;
+use crate::protocol::RespValue;
+use crate::storage::Store;
+
+/// Safety net: a script still running after this long is aborted. Redis has
+/// no such limit (it serves BUSY replies and waits for SCRIPT KILL), but a
+/// script here holds the store lock, so a runaway script would otherwise
+/// wedge the server.
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT_MSG: &str = "ERR Script exceeded the maximum execution time and was aborted";
+
+static REGISTRY: LazyLock<CommandRegistry> = LazyLock::new(CommandRegistry::new);
+
+/// The script currently executing, if any.
+struct Running {
+    name: String,
+    is_eval: bool,
+    command: Vec<Bytes>,
+    started: Instant,
+    dirty: Arc<AtomicBool>,
+    kill: Arc<AtomicBool>,
+}
+
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// SCRIPT KILL (`is_eval`) / FUNCTION KILL.
+pub(crate) fn kill(is_eval: bool) -> RespValue {
+    let guard = running();
+    let Some(r) = guard.as_ref() else {
+        return RespValue::error("NOTBUSY No scripts in execution right now.");
+    };
+    if r.dirty.load(Ordering::SeqCst) {
+        return RespValue::error(
+            "UNKILLABLE Sorry the script already executed write commands against the dataset. \
+             You can either wait the script termination or kill the server in a hard way using \
+             the SHUTDOWN NOSAVE command.",
+        );
+    }
+    if is_eval && !r.is_eval {
+        return RespValue::error(
+            "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.",
+        );
+    }
+    if !is_eval && r.is_eval {
+        return RespValue::error(
+            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+        );
+    }
+    r.kill.store(true, Ordering::SeqCst);
+    RespValue::ok()
+}
+
+/// The running function for FUNCTION STATS: `(name, command, duration_ms)`.
+pub(crate) fn running_function() -> Option<(String, Vec<Bytes>, u64)> {
+    let guard = running();
+    let r = guard.as_ref().filter(|r| !r.is_eval)?;
+    Some((
+        r.name.clone(),
+        r.command.clone(),
+        r.started.elapsed().as_millis() as u64,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// PRNG: Redis's rand48, so math.random yields the same sequence for a seed
+// on every platform.
+// ---------------------------------------------------------------------------
+
+static RAND48: Mutex<u64> = Mutex::new(0);
+static RAND48_INIT: std::sync::Once = std::sync::Once::new();
+
+const RAND48_MASK: u64 = (1 << 48) - 1;
+
+pub(crate) fn rand48_seed(seed: i32) {
+    RAND48_INIT.call_once(|| {});
+    *RAND48.lock().unwrap_or_else(|e| e.into_inner()) =
+        (((seed as u32 as u64) << 16) | 0x330E) & RAND48_MASK;
+}
+
+/// Next value in [0, 1), like Redis's `redisLrand48() % MAX / MAX`.
+pub(crate) fn rand48_unit() -> f64 {
+    RAND48_INIT.call_once(|| {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (std::process::id() as u64) << 20;
+        *RAND48.lock().unwrap_or_else(|e| e.into_inner()) = seed & RAND48_MASK;
+    });
+    let mut x = RAND48.lock().unwrap_or_else(|e| e.into_inner());
+    *x = (x.wrapping_mul(0x5DEECE66D).wrapping_add(0xB)) & RAND48_MASK;
+    let v = (*x >> 17) as i64; // lrand48: 31 high bits
+    const MAX: i64 = (1 << 31) - 1;
+    (v % MAX) as f64 / MAX as f64
+}
+
+// ---------------------------------------------------------------------------
+// Commands as seen from scripts.
+// ---------------------------------------------------------------------------
+
+/// Arity of a command known to the registry.
+pub(crate) fn command_arity(name: &str) -> Option<i32> {
+    REGISTRY.arity(name)
+}
+
+pub(crate) fn arity_ok(arity: i32, argc: usize) -> bool {
+    let argc = argc as i32;
+    if arity >= 0 {
+        argc == arity
+    } else {
+        argc >= -arity
+    }
+}
+
+/// Commands Redis flags `noscript`.
+fn denied_in_scripts(name: &str, args: &[Bytes]) -> bool {
+    let sub = || {
+        args.get(1)
+            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+            .unwrap_or_default()
+    };
+    match name {
+        "AUTH" | "HELLO" | "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "SUBSCRIBE"
+        | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE" | "SSUBSCRIBE" | "SUNSUBSCRIBE"
+        | "MONITOR" | "SYNC" | "PSYNC" | "REPLCONF" | "EVAL" | "EVALSHA" | "EVAL_RO"
+        | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "SCRIPT" | "FUNCTION" | "DEBUG" | "SAVE"
+        | "BGSAVE" | "BGREWRITEAOF" | "SHUTDOWN" | "SLAVEOF" | "REPLICAOF" | "ROLE"
+        | "FAILOVER" | "QUIT" | "RESET" | "WAITAOF" | "MODULE" | "LATENCY" | "CONFIG"
+        | "CLIENT" | "NAMESPACE" | "MIGRATE" => true,
+        "ACL" => sub() != "HELP",
+        "CLUSTER" => sub() == "RESET",
+        _ => false,
+    }
+}
+
+/// Commands a read-only script may not run: writes and commands that may
+/// replicate.
+fn writes_or_replicates(name: &str) -> bool {
+    propagate::is_write_command(name) || matches!(name, "PUBLISH" | "SPUBLISH" | "PFCOUNT")
+}
+
+/// Commands Redis refuses while over `maxmemory` (`denyoom`): writes that
+/// may grow the dataset.
+fn denies_oom(name: &str) -> bool {
+    propagate::is_write_command(name)
+        && !matches!(
+            name,
+            "DEL"
+                | "UNLINK"
+                | "EXPIRE"
+                | "PEXPIRE"
+                | "EXPIREAT"
+                | "PEXPIREAT"
+                | "PERSIST"
+                | "LPOP"
+                | "RPOP"
+                | "LREM"
+                | "LTRIM"
+                | "SPOP"
+                | "SREM"
+                | "SMOVE"
+                | "HDEL"
+                | "ZREM"
+                | "ZREMRANGEBYLEX"
+                | "ZREMRANGEBYRANK"
+                | "ZREMRANGEBYSCORE"
+                | "ZPOPMIN"
+                | "ZPOPMAX"
+                | "ZMPOP"
+                | "LMPOP"
+                | "GETDEL"
+                | "XDEL"
+                | "XTRIM"
+                | "XACK"
+                | "FLUSHDB"
+                | "FLUSHALL"
+                | "RENAME"
+                | "RENAMENX"
+                | "MOVE"
+                | "EVAL"
+                | "EVALSHA"
+                | "FCALL"
+                | "FUNCTION"
+        )
+}
+
+/// Whether the server is over `maxmemory`.
+pub(crate) fn over_maxmemory(store: &Store) -> bool {
+    let max = crate::runtime_config::try_get().map_or(0, |c| c.maxmemory());
+    max > 0 && store.total_used_memory() > max
+}
+
+/// How a script may run, decided by `prepare`.
+pub(crate) struct RunMode {
+    pub readonly: bool,
+    pub allow_oom: bool,
+    pub oom: bool,
+}
+
+/// State of one script run.
+pub(crate) struct RunState {
+    db: usize,
+    resp3: bool,
+    readonly: bool,
+    allow_oom: bool,
+    /// The server was over `maxmemory` when the script started.
+    oom: bool,
+    propagate_aof: bool,
+    collect_effects: bool,
+    effects: Vec<(usize, Vec<Bytes>)>,
+    dirty: Arc<AtomicBool>,
+    start_time: Instant,
+}
+
+/// Run one command for `redis.call` / `redis.pcall`. `Err` is a script-level
+/// rejection (the command did not run).
+fn call_command(
+    store: &mut Store,
+    state: &mut RunState,
+    args: Vec<Bytes>,
+) -> Result<RespValue, String> {
+    let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    let Some(arity) = command_arity(&name) else {
+        return Err("Unknown Redis command called from script".into());
+    };
+    if !arity_ok(arity, args.len()) {
+        return Err("Wrong number of args calling Redis command from script".into());
+    }
+    if denied_in_scripts(&name, &args) {
+        return Err("This Redis command is not allowed from script".into());
+    }
+    if state.readonly && writes_or_replicates(&name) {
+        return Err("Write commands are not allowed from read-only scripts.".into());
+    }
+    if matches!(name.as_str(), "XREAD" | "XREADGROUP")
+        && args
+            .iter()
+            .skip(1)
+            .any(|a| a.eq_ignore_ascii_case(b"BLOCK"))
+    {
+        return Ok(RespValue::error(format!(
+            "ERR {} command is not allowed with BLOCK option from scripts",
+            name.to_ascii_lowercase()
+        )));
+    }
+
+    if state.oom && !state.allow_oom && !state.dirty.load(Ordering::SeqCst) && denies_oom(&name) {
+        return Err("-OOM command not allowed when used memory > 'maxmemory'.".into());
+    }
+
+    let args = if matches!(name.as_str(), "SORT" | "SORT_RO") {
+        sort_for_script(store, state.db, args)
+    } else {
+        args
+    };
+
+    let is_write = propagate::is_write_command(&name);
+    if is_write {
+        state.dirty.store(true, Ordering::SeqCst);
+    }
+    let record = state.collect_effects && state.propagate_aof && is_write;
+    let args_copy = if record { args.clone() } else { Vec::new() };
+
+    let exec_db = state.db;
+    let mut ctx = CommandContext {
+        store: &mut *store,
+        db_index: exec_db,
+        args,
+        start_time: state.start_time,
+    };
+    let result = REGISTRY.execute(&mut ctx);
+    state.db = ctx.db_index;
+
+    if state.collect_effects {
+        // Keys removed by lazy expiry during the script are logged in order.
+        for (db, keys) in store.take_removed() {
+            for key in keys {
+                state
+                    .effects
+                    .push((db, vec![Bytes::from_static(b"DEL"), key]));
+            }
+        }
+    }
+    if record {
+        for entry in propagate::aof_entries(&name, &args_copy, &result, store.db(exec_db)) {
+            state.effects.push((exec_db, entry));
+        }
+    }
+    Ok(result)
+}
+
+/// SORT of a set `BY` a pattern without `*` does not sort; Redis forces an
+/// ALPHA sort inside scripts so the reply is deterministic.
+fn sort_for_script(store: &Store, db: usize, args: Vec<Bytes>) -> Vec<Bytes> {
+    let is_set = args.get(1).is_some_and(|key| {
+        matches!(
+            store.db(db).peek(key),
+            Some(crate::storage::types::RedisObject::Set(_))
+        )
+    });
+    let by = args
+        .iter()
+        .enumerate()
+        .skip(2)
+        .find(|(_, a)| a.eq_ignore_ascii_case(b"BY"))
+        .map(|(i, _)| i);
+    let Some(by) = by.filter(|&i| is_set && args.get(i + 1).is_some_and(|p| !p.contains(&b'*')))
+    else {
+        return args;
+    };
+    let mut out: Vec<Bytes> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != by && *i != by + 1)
+        .map(|(_, a)| a.clone())
+        .collect();
+    if !out.iter().skip(2).any(|a| a.eq_ignore_ascii_case(b"ALPHA")) {
+        out.push(Bytes::from_static(b"ALPHA"));
+    }
+    out
+}
+
+/// Arguments of a `redis.*` call converted to command arguments. Long
+/// argument lists arrive packed as `(I, n, {...})`, `I` being the internal
+/// table as a marker no user value can equal.
+fn command_args(
+    internal: &Table,
+    args: MultiValue,
+) -> mlua::Result<Result<Vec<Bytes>, &'static str>> {
+    if let (Some(Value::Table(marker)), Some(n), Some(Value::Table(packed))) = (
+        args.front(),
+        args.get(1).and_then(super::convert::as_number),
+        args.get(2),
+    ) && marker.to_pointer() == internal.to_pointer()
+    {
+        let mut values = Vec::with_capacity(n as usize);
+        for i in 1..=n as usize {
+            // Convert as we go: holding thousands of Lua values at once would
+            // exhaust the interpreter's reference stack.
+            match arg_bytes(packed.raw_get::<Value>(i)?) {
+                Some(b) => values.push(b),
+                None => return Ok(Err(BAD_ARG)),
+            }
+        }
+        return Ok(finish_args(values));
+    }
+    let mut values = Vec::with_capacity(args.len());
+    for v in args {
+        match arg_bytes(v) {
+            Some(b) => values.push(b),
+            None => return Ok(Err(BAD_ARG)),
+        }
+    }
+    Ok(finish_args(values))
+}
+
+const BAD_ARG: &str = "Lua redis lib command arguments must be strings or integers";
+
+fn finish_args(values: Vec<Bytes>) -> Result<Vec<Bytes>, &'static str> {
+    if values.is_empty() {
+        return Err("Please specify at least one argument for this redis lib call");
+    }
+    Ok(values)
+}
+
+fn arg_bytes(v: Value) -> Option<Bytes> {
+    Some(match v {
+        Value::Integer(i) => Bytes::from(i.to_string()),
+        Value::Number(n) => Bytes::from(number_to_arg(n)),
+        Value::String(s) => Bytes::copy_from_slice(&s.as_bytes()),
+        _ => return None,
+    })
+}
+
+fn fail(lua: &Lua, msg: &str) -> mlua::Result<MultiValue> {
+    Ok(MultiValue::from_iter([
+        Value::Boolean(false),
+        Value::Table(error_table(lua, msg)?),
+    ]))
+}
+
+fn success(values: impl IntoIterator<Item = Value>) -> mlua::Result<MultiValue> {
+    let mut out = MultiValue::new();
+    out.push_back(Value::Boolean(true));
+    out.extend(values);
+    Ok(out)
+}
+
+fn lua_tonumber(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Integer(i)) => *i as f64,
+        Some(Value::Number(n)) => *n,
+        Some(Value::String(s)) => std::str::from_utf8(&s.as_bytes())
+            .ok()
+            .and_then(|s| super::convert::parse_lua_number(s.trim()))
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// `I.exec(op, ...)`: the run-dependent part of the redis API. Returns
+/// `(true, results...)` or `(false, error_table)` for the Lua wrapper to
+/// raise.
+fn dispatch(
+    lua: &Lua,
+    internal: &Table,
+    store: &RefCell<&mut Store>,
+    state: &RefCell<RunState>,
+    mut args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let op = args
+        .pop_front()
+        .as_ref()
+        .and_then(super::convert::as_number)
+        .unwrap_or(0.0) as i64;
+    match op {
+        1 | 2 => {
+            let raise = op == 1;
+            let argv = match command_args(internal, args)? {
+                Ok(a) => a,
+                Err(msg) => return fail(lua, msg),
+            };
+            let result = {
+                let mut store = store.borrow_mut();
+                let mut state = state.borrow_mut();
+                call_command(&mut store, &mut state, argv)
+            };
+            let resp = match result {
+                Ok(r) => r,
+                Err(msg) => {
+                    let t = Value::Table(error_table(lua, &msg)?);
+                    return Ok(MultiValue::from_iter([Value::Boolean(!raise), t]));
+                }
+            };
+            if let RespValue::Error(e) = &resp {
+                let t = Value::Table(error_table(lua, &format!("-{e}"))?);
+                return Ok(MultiValue::from_iter([Value::Boolean(!raise), t]));
+            }
+            let resp3 = state.borrow().resp3;
+            success([resp_to_lua(lua, &resp, resp3)?])
+        }
+        3 => {
+            if args.len() != 1 {
+                return fail(lua, "redis.setresp() requires one argument.");
+            }
+            let resp = lua_tonumber(args.front()) as i64;
+            if resp != 2 && resp != 3 {
+                return fail(lua, "RESP version must be 2 or 3.");
+            }
+            state.borrow_mut().resp3 = resp == 3;
+            success([])
+        }
+        4 => {
+            if args.len() != 1 {
+                return fail(lua, "redis.set_repl() requires one argument.");
+            }
+            let flags = lua_tonumber(args.front()) as i64;
+            if flags & !3 != 0 {
+                return fail(
+                    lua,
+                    "Invalid replication flags. Use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.",
+                );
+            }
+            state.borrow_mut().propagate_aof = flags & 1 != 0;
+            success([])
+        }
+        5 => {
+            let argv = match command_args(internal, args)? {
+                Ok(a) => a,
+                Err(msg) => return fail(lua, msg),
+            };
+            let name = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
+            let Some(arity) = command_arity(&name) else {
+                return fail(lua, "Invalid command passed to redis.acl_check_cmd()");
+            };
+            if !arity_ok(arity, argv.len()) {
+                return fail(lua, "Wrong number of args for redis.acl_check_cmd()");
+            }
+            // Command handlers do not know the calling user; permissions are
+            // evaluated for the default user.
+            let user = "default";
+            let lower = name.to_ascii_lowercase();
+            let mut allowed = crate::command::acl::is_command_allowed(user, &lower);
+            if allowed && !crate::command::acl::user_has_all_keys(user) {
+                allowed = crate::command::acl::command_keys(&name, &argv)
+                    .into_iter()
+                    .all(|k| {
+                        crate::command::acl::is_key_allowed(user, &String::from_utf8_lossy(k))
+                    });
+            }
+            success([Value::Boolean(allowed)])
+        }
+        _ => fail(lua, "Unknown redis lib operation"),
+    }
+}
+
+fn array(lua: &Lua, items: &[Bytes]) -> mlua::Result<Table> {
+    let t = lua.create_table_with_capacity(items.len(), 0)?;
+    for (i, item) in items.iter().enumerate() {
+        t.raw_set(i + 1, lua.create_string(item.as_ref())?)?;
+    }
+    Ok(t)
+}
+
+/// What to run.
+pub(crate) struct RunSpec<'a> {
+    pub is_eval: bool,
+    /// `f_<sha>` for EVAL, the function name for FCALL.
+    pub name: String,
+    pub func: Function,
+    pub keys: &'a [Bytes],
+    pub argv: &'a [Bytes],
+    pub mode: RunMode,
+    /// The full calling command (FUNCTION STATS).
+    pub command: &'a [Bytes],
+    pub db: usize,
+    pub start_time: Instant,
+}
+
+/// The reply for a script that raised an error.
+fn error_reply(val: &Value, name: &str) -> RespValue {
+    let Value::Table(t) = val else {
+        return RespValue::Error(sanitize(&format!(
+            "ERR Error running script {name}, execution failure"
+        )));
+    };
+    let msg = match t.raw_get::<Value>("err") {
+        Ok(Value::String(s)) => s.to_string_lossy(),
+        Ok(Value::Integer(i)) => i.to_string(),
+        Ok(Value::Number(n)) => n.to_string(),
+        _ => "ERR unknown error".to_string(),
+    };
+    let source: Option<String> = t.raw_get("source").ok().flatten();
+    let line: Option<i64> = t.raw_get("line").ok().flatten();
+    let full = match (source, line) {
+        (Some(src), Some(line)) => format!("{msg} script: {name}, on {src}:{line}."),
+        _ => msg,
+    };
+    RespValue::Error(sanitize(&full))
+}
+
+/// Run a compiled script or function against the store.
+pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespValue {
+    let kill = Arc::new(AtomicBool::new(false));
+    let dirty = Arc::new(AtomicBool::new(false));
+    // Effects are only logged when the calling command itself is propagated.
+    let caller = String::from_utf8_lossy(&spec.command[0]).to_ascii_uppercase();
+    let collect_effects = propagate::is_write_command(&caller);
+    *running() = Some(Running {
+        name: spec.name.clone(),
+        is_eval: spec.is_eval,
+        command: spec.command.to_vec(),
+        started: Instant::now(),
+        dirty: dirty.clone(),
+        kill: kill.clone(),
+    });
+    vm.hook.begin(Limits {
+        deadline: Some(Instant::now() + SCRIPT_TIMEOUT),
+        timeout_msg: TIMEOUT_MSG,
+        kill: Some(kill),
+    });
+
+    let state = RefCell::new(RunState {
+        db: spec.db,
+        resp3: false,
+        readonly: spec.mode.readonly,
+        allow_oom: spec.mode.allow_oom,
+        oom: spec.mode.oom,
+        propagate_aof: true,
+        collect_effects,
+        effects: Vec::new(),
+        dirty,
+        start_time: spec.start_time,
+    });
+    let store_cell = RefCell::new(store);
+    let lua = &vm.lua;
+
+    let result = lua.scope(|scope| {
+        let exec = scope.create_function(|lua, args: MultiValue| {
+            dispatch(lua, &vm.internal, &store_cell, &state, args)
+        })?;
+        vm.internal.raw_set("exec", exec)?;
+        let keys = array(lua, spec.keys)?;
+        let argv = array(lua, spec.argv)?;
+        let outcome: mlua::Result<(bool, Value)> = if spec.is_eval {
+            vm.globals.raw_set("KEYS", keys)?;
+            vm.globals.raw_set("ARGV", argv)?;
+            vm.xpcall.call((spec.func.clone(), vm.handler.clone()))
+        } else {
+            vm.xpcall
+                .call((spec.func.clone(), vm.handler.clone(), keys, argv))
+        };
+        let reply = match outcome {
+            Ok((true, val)) => lua_to_resp(&val, state.borrow().resp3),
+            Ok((false, err)) => error_reply(&err, &spec.name),
+            Err(e) => RespValue::Error(sanitize(&format!(
+                "ERR Error running script {}, {}",
+                spec.name,
+                super::convert::error_message(&e)
+            ))),
+        };
+        vm.internal.raw_set("exec", Value::Nil)?;
+        Ok(reply)
+    });
+
+    vm.hook.end();
+    *running() = None;
+    let state = state.into_inner();
+    if collect_effects {
+        super::effects::store(spec.db, state.effects);
+    } else {
+        super::effects::clear();
+    }
+    result.unwrap_or_else(|e| {
+        RespValue::Error(sanitize(&format!(
+            "ERR Error running script {}, {}",
+            spec.name,
+            super::convert::error_message(&e)
+        )))
+    })
+}
+
+/// Checks Redis applies before running a script with the given flags
+/// (`scriptPrepareForRun`).
+pub(crate) fn prepare(store: &Store, flags: u32, ro: bool) -> Result<RunMode, RespValue> {
+    use super::shebang::{FLAG_ALLOW_OOM, FLAG_EVAL_COMPAT, FLAG_NO_CLUSTER, FLAG_NO_WRITES};
+    let compat = flags & FLAG_EVAL_COMPAT != 0;
+    let oom = over_maxmemory(store);
+    if !compat {
+        let cluster = crate::runtime_config::try_get()
+            .and_then(|c| c.value("cluster-enabled"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        if flags & FLAG_NO_CLUSTER != 0 && cluster {
+            return Err(RespValue::error(
+                "ERR Can not run script on cluster, 'no-cluster' flag is set.",
+            ));
+        }
+        if flags & FLAG_NO_WRITES == 0 && ro {
+            return Err(RespValue::error(
+                "ERR Can not execute a script with write flag using *_ro command.",
+            ));
+        }
+        if oom && flags & (FLAG_ALLOW_OOM | FLAG_NO_WRITES) == 0 {
+            return Err(RespValue::error(
+                "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'",
+            ));
+        }
+    }
+    Ok(RunMode {
+        readonly: ro || (!compat && flags & FLAG_NO_WRITES != 0),
+        allow_oom: !compat && flags & FLAG_ALLOW_OOM != 0,
+        oom,
+    })
+}
+
+/// Number of keys argument of EVAL/FCALL: `Ok(n)` or the error reply.
+pub(crate) fn parse_numkeys(raw: &[u8], argc: usize, bad_number: &str) -> Result<usize, RespValue> {
+    let n: i64 = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| RespValue::error(bad_number))?;
+    if n > argc as i64 - 3 {
+        return Err(RespValue::error(
+            "ERR Number of keys can't be greater than number of args",
+        ));
+    }
+    if n < 0 {
+        return Err(RespValue::error("ERR Number of keys can't be negative"));
+    }
+    Ok(n as usize)
+}

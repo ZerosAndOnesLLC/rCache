@@ -70,6 +70,12 @@ impl CommandRegistry {
         (entry.handler)(ctx)
     }
 
+    /// Arity of a registered command (`name` in upper case): positive =
+    /// exact argument count, negative = minimum.
+    pub fn arity(&self, name: &str) -> Option<i32> {
+        self.commands.get(name).map(|e| e.arity)
+    }
+
     #[allow(dead_code)] // public registry introspection API
     pub fn command_count(&self) -> usize {
         self.commands.len()

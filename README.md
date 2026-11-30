@@ -28,7 +28,8 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
   compacts the file; `WAITAOF` waits for durable writes
 - **Key migration** — `DUMP`, `RESTORE`, `MIGRATE` (between rCache instances)
 - **Memory limits and eviction** — LRU, LFU, random and TTL-based policies
-- **Lua scripting and functions** — `EVAL`/`EVALSHA` (sandboxed Lua 5.4), `FUNCTION LOAD`/`FCALL`
+- **Lua scripting and functions** — `EVAL`/`EVALSHA`/`FUNCTION`/`FCALL` on sandboxed Lua 5.1 (as in Redis) with
+  globals protection, script flags, `cjson`/`cmsgpack`/`bit`/`struct`, and effects-based AOF logging
 - **ACL** — per-user command, key-pattern and channel permissions
 - **Client-side caching** — `CLIENT TRACKING` with invalidation messages
 - **TLS** — built in via rustls, no OpenSSL dependency
@@ -110,7 +111,8 @@ When a password or ACL users are configured, send `Authorization: Bearer <passwo
   not to or from Redis
 - Replication and cluster mode are not implemented yet (the commands are accepted for client
   compatibility); see the roadmap
-- Lua scripts run on Lua 5.4 rather than Redis's Lua 5.1
+- A script still running after 5 seconds is aborted (Redis instead replies `BUSY` to other clients
+  until `SCRIPT KILL`); the Lua debugger (`SCRIPT DEBUG`) is not implemented
 - When several clients block on one key, every element goes to exactly one client, but service
   order is not strictly first-come-first-served
 

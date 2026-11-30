@@ -65,7 +65,16 @@ fn category_commands(cat: &str) -> Vec<&'static str> {
             "del", "exists", "expire", "ttl", "type", "rename", "keys", "scan",
         ],
         "@keyspace" => vec!["del", "exists", "expire", "ttl", "type", "rename", "unlink"],
-        "@scripting" => vec!["eval", "evalsha", "script"],
+        "@scripting" => vec![
+            "eval",
+            "evalsha",
+            "eval_ro",
+            "evalsha_ro",
+            "fcall",
+            "fcall_ro",
+            "function",
+            "script",
+        ],
         _ => vec![],
     }
 }
