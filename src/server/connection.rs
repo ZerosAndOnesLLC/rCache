@@ -118,7 +118,7 @@ impl Connection {
         client_id: u64,
         peer_addr: Option<std::net::SocketAddr>,
     ) -> Self {
-        let authenticated = state.config.requirepass.is_none();
+        let authenticated = crate::runtime_config::get().requirepass().is_none();
         let (tx, rx) = mpsc::unbounded_channel();
         let (tracking_tx, tracking_rx) = mpsc::unbounded_channel();
         Self {
@@ -307,7 +307,7 @@ impl Connection {
                 }
 
                 // Record to slowlog if above threshold
-                let threshold = self.state.config.slowlog_log_slower_than;
+                let threshold = crate::runtime_config::get().slowlog_log_slower_than();
                 if threshold >= 0 && elapsed_us > threshold as u64 {
                     let id = self.state.slowlog_next_id.fetch_add(1, Ordering::Relaxed);
                     let timestamp = std::time::SystemTime::now()
@@ -327,7 +327,7 @@ impl Connection {
                             client_name: client_name.clone(),
                         };
                         let mut slowlog = self.state.slowlog.lock().await;
-                        let max_len = self.state.config.slowlog_max_len;
+                        let max_len = crate::runtime_config::get().slowlog_max_len();
                         slowlog.push(entry);
                         if slowlog.len() > max_len {
                             slowlog.remove(0);
@@ -344,7 +344,7 @@ impl Connection {
                             client_addr: String::new(),
                             client_name,
                         });
-                        let max_len = self.state.config.slowlog_max_len;
+                        let max_len = crate::runtime_config::get().slowlog_max_len();
                         if global_log.len() > max_len {
                             global_log.remove(0);
                         }
@@ -737,14 +737,14 @@ impl Connection {
 
         // Check memory eviction before write commands
         if is_write {
-            let cfg = &self.state.config;
+            let cfg = crate::runtime_config::get();
             if store
                 .check_memory_limit(
-                    cfg.maxmemory,
-                    &cfg.maxmemory_policy,
-                    cfg.maxmemory_samples,
-                    cfg.lfu_log_factor,
-                    cfg.lfu_decay_time,
+                    cfg.maxmemory(),
+                    &cfg.maxmemory_policy(),
+                    cfg.maxmemory_samples(),
+                    cfg.lfu_log_factor(),
+                    cfg.lfu_decay_time(),
                 )
                 .is_err()
             {
@@ -1298,7 +1298,7 @@ impl Connection {
         };
 
         if username == "default" {
-            if let Some(ref req_pass) = self.state.config.requirepass {
+            if let Some(ref req_pass) = crate::runtime_config::get().requirepass() {
                 if crate::command::acl::verify_secret(&password, req_pass) {
                     self.auth_success(username);
                     return RespValue::ok();
@@ -1327,7 +1327,7 @@ impl Connection {
         let password = String::from_utf8_lossy(password).to_string();
 
         if username == "default"
-            && let Some(ref req_pass) = self.state.config.requirepass
+            && let Some(ref req_pass) = crate::runtime_config::get().requirepass()
             && crate::command::acl::verify_secret(&password, req_pass)
         {
             self.auth_success(username);

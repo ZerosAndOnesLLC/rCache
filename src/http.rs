@@ -68,7 +68,7 @@ async fn handle_request(
     let user = if method == Method::GET && path == "/health" {
         "default".to_string()
     } else {
-        match check_auth(&req, &state).await {
+        match check_auth(&req).await {
             Ok(u) => u,
             Err(resp) => return Ok(*resp),
         }
@@ -115,13 +115,11 @@ fn forbidden_response(msg: &str) -> Result<Response<Full<Bytes>>, BoxError> {
 ///
 /// If no `requirepass` is set AND every ACL user is `no_pass` or has no passwords
 /// configured, the API is open (matching Redis no-auth behavior).
-async fn check_auth(
-    req: &Request<Incoming>,
-    state: &Arc<SharedState>,
-) -> Result<String, Box<Response<Full<Bytes>>>> {
+async fn check_auth(req: &Request<Incoming>) -> Result<String, Box<Response<Full<Bytes>>>> {
     use crate::command::acl;
 
-    let has_requirepass = state.config.requirepass.is_some();
+    let requirepass = crate::runtime_config::get().requirepass();
+    let has_requirepass = requirepass.is_some();
     let has_acl_password = acl::any_password_required();
 
     // Open (no auth configured): act as the unrestricted default user.
@@ -141,7 +139,7 @@ async fn check_auth(
         None => return Err(Box::new(unauthorized_response())),
     };
 
-    if let Some(ref req_pass) = state.config.requirepass
+    if let Some(ref req_pass) = requirepass
         && crate::command::acl::verify_secret(&token, req_pass)
     {
         return Ok("default".to_string());

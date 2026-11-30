@@ -68,8 +68,13 @@ impl AofWriter {
         })
     }
 
+    /// The active fsync policy: CONFIG SET appendfsync takes effect
+    /// immediately; without a running server, the policy given to `open`.
     pub fn fsync_mode(&self) -> FsyncMode {
-        self.fsync_mode
+        match crate::runtime_config::try_get() {
+            Some(rc) => FsyncMode::from(rc.appendfsync().as_str()),
+            None => self.fsync_mode,
+        }
     }
 
     /// Offset just past the last appended command.
@@ -169,7 +174,7 @@ impl AofWriter {
     }
 
     fn apply_fsync_policy(&mut self) -> io::Result<()> {
-        match self.fsync_mode {
+        match self.fsync_mode() {
             FsyncMode::Always => self.fsync_now(),
             FsyncMode::Everysec => {
                 self.writer.flush()?;

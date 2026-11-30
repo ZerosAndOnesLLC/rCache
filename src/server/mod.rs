@@ -376,9 +376,7 @@ impl Server {
         // appendfsync everysec: fsync pending AOF data once per second even
         // when no further writes arrive (append only fsyncs opportunistically),
         // which also wakes WAITAOF waiters.
-        if self.config.aof_enabled
-            && FsyncMode::from(self.config.appendfsync.as_str()) == FsyncMode::Everysec
-        {
+        if aof_active {
             let fsync_state = Arc::clone(&state);
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -387,6 +385,7 @@ impl Server {
                     tick.tick().await;
                     let mut aof = fsync_state.aof_writer.lock().await;
                     if let Some(writer) = aof.as_mut()
+                        && writer.fsync_mode() == FsyncMode::Everysec
                         && writer.has_unsynced()
                         && let Err(e) = writer.fsync_now()
                     {
@@ -398,12 +397,12 @@ impl Server {
 
         // Start active expiration task
         let expire_state = Arc::clone(&state);
-        let hz = self.config.hz;
         tokio::spawn(async move {
             let manager = ExpirationManager::new(20);
-            let interval = std::time::Duration::from_millis(1000 / hz);
             loop {
-                tokio::time::sleep(interval).await;
+                // CONFIG SET hz takes effect on the next cycle.
+                let hz = crate::runtime_config::get().int("hz").clamp(1, 500) as u64;
+                tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
                 if expire_state.aof_active {
@@ -448,7 +447,7 @@ impl Server {
                     let state = Arc::clone(&tls_state);
 
                     // Protected mode: refuse non-loopback clients when no auth is set.
-                    if protected_mode_reject(&state, addr.ip()) {
+                    if protected_mode_reject(addr.ip()) {
                         tracing::warn!("Protected mode: rejecting TLS connection from {}", addr);
                         continue;
                     }
@@ -512,7 +511,7 @@ impl Server {
             let state = Arc::clone(&state);
 
             // Protected mode: refuse non-loopback clients when no auth is set.
-            if protected_mode_reject(&state, addr.ip()) {
+            if protected_mode_reject(addr.ip()) {
                 tracing::warn!("Protected mode: rejecting connection from {}", addr);
                 let mut socket = socket;
                 tokio::spawn(async move {
@@ -559,9 +558,10 @@ password (requirepass / ACL), or disable protected mode with '--protected-mode n
 
 /// Whether a peer should be refused under protected mode: it is enabled, no
 /// authentication is configured, and the peer is not on the loopback interface.
-fn protected_mode_reject(state: &SharedState, ip: std::net::IpAddr) -> bool {
-    state.config.protected_mode
-        && state.config.requirepass.is_none()
+fn protected_mode_reject(ip: std::net::IpAddr) -> bool {
+    let rc = crate::runtime_config::get();
+    rc.protected_mode()
+        && rc.requirepass().is_none()
         && !crate::command::acl::any_password_required()
         && !ip.is_loopback()
 }

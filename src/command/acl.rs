@@ -507,6 +507,25 @@ pub enum AuthOutcome {
 /// Apply the server-level `requirepass` to the default user at startup so the
 /// enforcement path (which reads this same registry) requires it. This makes the
 /// ACL registry the single source of truth for authentication and authorization.
+/// CONFIG SET requirepass: replace the default user's passwords (empty
+/// value = no password), matching Redis.
+pub fn set_default_password(requirepass: Option<&str>) {
+    if let Ok(mut users) = ACL_USERS.lock()
+        && let Some(def) = users.get_mut("default")
+    {
+        def.passwords.clear();
+        match requirepass {
+            Some(pass) => {
+                use sha2::{Digest, Sha256};
+                def.passwords
+                    .push(crate::hex::encode(&Sha256::digest(pass.as_bytes())));
+                def.no_pass = false;
+            }
+            None => def.no_pass = true,
+        }
+    }
+}
+
 pub fn init_default_password(requirepass: Option<&str>) {
     if let (Some(pass), Ok(mut users)) = (requirepass, ACL_USERS.lock())
         && let Some(def) = users.get_mut("default")

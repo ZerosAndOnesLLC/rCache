@@ -7,6 +7,7 @@ mod hex;
 mod http;
 pub mod persistence;
 mod protocol;
+mod runtime_config;
 pub mod scripting_engine;
 mod server;
 mod storage;
@@ -25,6 +26,7 @@ async fn main() {
         .init();
 
     let config = Config::from_args();
+    runtime_config::init(&config);
     tracing::info!("Starting rCache on {}:{}", config.bind, config.port);
 
     let store = load_on_startup(&config);
