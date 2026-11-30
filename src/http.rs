@@ -68,7 +68,7 @@ async fn handle_request(
     let user = if method == Method::GET && path == "/health" {
         "default".to_string()
     } else {
-        match check_auth(&req, &state).await {
+        match check_auth(&req).await {
             Ok(u) => u,
             Err(resp) => return Ok(*resp),
         }
@@ -109,23 +109,17 @@ fn forbidden_response(msg: &str) -> Result<Response<Full<Bytes>>, BoxError> {
 /// Validate request authentication. Returns `None` if the request is authorized,
 /// `Some(401-response)` otherwise.
 ///
-/// Accepted credentials (any one):
-///   * `Authorization: Bearer <password>` matching `requirepass`
-///   * `Authorization: Bearer <password>` matching any ACL user's hashed password
+/// Accepted credentials: `Authorization: Bearer <password>` matching an
+/// enabled ACL user's password (`requirepass` is the default user's
+/// password).
 ///
-/// If no `requirepass` is set AND every ACL user is `no_pass` or has no passwords
-/// configured, the API is open (matching Redis no-auth behavior).
-async fn check_auth(
-    req: &Request<Incoming>,
-    state: &Arc<SharedState>,
-) -> Result<String, Box<Response<Full<Bytes>>>> {
+/// If no enabled ACL user has a password, the API is open (matching Redis
+/// no-auth behavior) and requests run as the default user.
+async fn check_auth(req: &Request<Incoming>) -> Result<String, Box<Response<Full<Bytes>>>> {
     use crate::command::acl;
 
-    let has_requirepass = state.config.requirepass.is_some();
-    let has_acl_password = acl::any_password_required();
-
-    // Open (no auth configured): act as the unrestricted default user.
-    if !has_requirepass && !has_acl_password {
+    // Open (no auth configured): act as the default user.
+    if !acl::any_password_required() {
         return Ok("default".to_string());
     }
 
@@ -140,12 +134,6 @@ async fn check_auth(
         Some(t) => t,
         None => return Err(Box::new(unauthorized_response())),
     };
-
-    if let Some(ref req_pass) = state.config.requirepass
-        && crate::command::acl::verify_secret(&token, req_pass)
-    {
-        return Ok("default".to_string());
-    }
 
     match acl::http_authenticate(&token) {
         Some(user) => Ok(user),
@@ -316,14 +304,9 @@ async fn handle_get_key(
     user: &str,
     key: &str,
 ) -> Result<Response<Full<Bytes>>, BoxError> {
-    use crate::command::acl;
-    if !acl::is_command_allowed(user, "GET") {
-        return forbidden_response("this user has no permissions to run the 'get' command");
-    }
-    if !acl::is_key_allowed(user, key) {
-        return forbidden_response(
-            "this user has no permissions to access one of the keys used as arguments",
-        );
+    let acl_args = [Bytes::from_static(b"GET"), Bytes::from(key.to_string())];
+    if let Err(msg) = crate::command::acl::http_check(user, &acl_args) {
+        return forbidden_response(&msg);
     }
     let key_bytes = Bytes::from(key.to_string());
     let mut store = state.store.lock().await;
@@ -361,14 +344,9 @@ async fn handle_put_key(
     key: &str,
     body: &[u8],
 ) -> Result<Response<Full<Bytes>>, BoxError> {
-    use crate::command::acl;
-    if !acl::is_command_allowed(user, "SET") {
-        return forbidden_response("this user has no permissions to run the 'set' command");
-    }
-    if !acl::is_key_allowed(user, key) {
-        return forbidden_response(
-            "this user has no permissions to access one of the keys used as arguments",
-        );
+    let acl_args = [Bytes::from_static(b"SET"), Bytes::from(key.to_string())];
+    if let Err(msg) = crate::command::acl::http_check(user, &acl_args) {
+        return forbidden_response(&msg);
     }
     let key_bytes = Bytes::from(key.to_string());
     let value = Bytes::from(body.to_vec());
@@ -378,6 +356,9 @@ async fn handle_put_key(
         key_bytes.clone(),
         crate::storage::RedisObject::String(value.clone()),
     );
+    db.notify(crate::notification::STRING, "set", &key_bytes);
+    crate::notification::flush(state, &mut store).await;
+    crate::server::tracking::process(state, &mut store, None);
     if state.aof_active {
         let args = [Bytes::from_static(b"SET"), key_bytes, value];
         let entries =
@@ -394,23 +375,21 @@ async fn handle_delete_key(
     user: &str,
     key: &str,
 ) -> Result<Response<Full<Bytes>>, BoxError> {
-    use crate::command::acl;
-    if !acl::is_command_allowed(user, "DEL") {
-        return forbidden_response("this user has no permissions to run the 'del' command");
-    }
-    if !acl::is_key_allowed(user, key) {
-        return forbidden_response(
-            "this user has no permissions to access one of the keys used as arguments",
-        );
+    let acl_args = [Bytes::from_static(b"DEL"), Bytes::from(key.to_string())];
+    if let Err(msg) = crate::command::acl::http_check(user, &acl_args) {
+        return forbidden_response(&msg);
     }
     let key_bytes = Bytes::from(key.to_string());
     let mut store = state.store.lock().await;
     let db = store.db_mut(0);
     let deleted = if db.remove(&key_bytes).is_some() {
+        db.notify(crate::notification::GENERIC, "del", &key_bytes);
         1
     } else {
         0
     };
+    crate::notification::flush(state, &mut store).await;
+    crate::server::tracking::process(state, &mut store, None);
     if state.aof_active {
         let args = [Bytes::from_static(b"DEL"), key_bytes];
         let result = RespValue::integer(deleted);
@@ -466,28 +445,15 @@ async fn handle_command(
 
     // Enforce the same ACL command/key gating the RESP path applies, so the
     // HTTP command endpoint cannot bypass a user's restrictions.
+    if state.registry.validate(&args).is_ok()
+        && let Err(msg) = crate::command::acl::http_check(user, &args)
     {
-        use crate::command::acl;
-        if !acl::is_command_allowed(user, &cmd_name) {
-            return forbidden_response(&format!(
-                "this user has no permissions to run the '{}' command",
-                cmd_name.to_lowercase()
-            ));
-        }
-        if !acl::user_has_all_keys(user) {
-            for key in acl::command_keys(&cmd_name, &args) {
-                let key_str = String::from_utf8_lossy(key);
-                if !acl::is_key_allowed(user, &key_str) {
-                    return forbidden_response(
-                        "this user has no permissions to access one of the keys used as arguments",
-                    );
-                }
-            }
-        }
+        return forbidden_response(&msg);
     }
 
     let aof_args = state.aof_active.then(|| args.clone());
     let mut store = state.store.lock().await;
+    crate::command::acl::set_current_user(user);
     let mut ctx = CommandContext {
         store: &mut store,
         db_index: 0,
@@ -496,6 +462,8 @@ async fn handle_command(
     };
     let result = state.registry.execute(&mut ctx);
     crate::server::blocking::signal_ready(state, &mut store);
+    crate::notification::flush(state, &mut store).await;
+    crate::server::tracking::process(state, &mut store, None);
     if let Some(aof_args) = aof_args {
         let entries =
             crate::server::aof_log::command_entries(&mut store, 0, &cmd_name, &aof_args, &result);

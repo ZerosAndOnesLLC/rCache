@@ -14,6 +14,19 @@ pub fn cmd_module(ctx: &mut CommandContext) -> RespValue {
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "MODULE",
+            &[
+                "LIST",
+                "    Return a list of loaded modules.",
+                "LOAD <path> [<arg> ...]",
+                "    Load a module library from <path>, passing to it any optional arguments.",
+                "LOADEX <path> [[CONFIG NAME VALUE] [CONFIG NAME VALUE]] [ARGS ...]",
+                "    Load a module library from <path>, while passing it module configurations and optional arguments.",
+                "UNLOAD <name>",
+                "    Unload a module.",
+            ],
+        ),
         "LIST" => RespValue::array(vec![]),
         "LOAD" | "LOADEX" => RespValue::error("ERR module system not supported"),
         "UNLOAD" => RespValue::error("ERR module system not supported"),
@@ -152,13 +165,20 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
         }
         i += 1;
     }
+    if len_only && idx_mode {
+        return RespValue::error(
+            "ERR If you want both the length and indexes, please just use IDX.",
+        );
+    }
 
     // Get the two string values
     let s1 = {
         let db = ctx.db();
         match db.get(&key1) {
             Some(RedisObject::String(b)) => b.clone(),
-            Some(_) => return RespValue::wrong_type(),
+            Some(_) => {
+                return RespValue::error("ERR The specified keys must contain string values");
+            }
             None => Bytes::new(),
         }
     };
@@ -167,7 +187,9 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
         let db = ctx.db();
         match db.get(&key2) {
             Some(RedisObject::String(b)) => b.clone(),
-            Some(_) => return RespValue::wrong_type(),
+            Some(_) => {
+                return RespValue::error("ERR The specified keys must contain string values");
+            }
             None => Bytes::new(),
         }
     };
@@ -199,7 +221,6 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
     if idx_mode {
         // Backtrack to find all match ranges
         let matches = lcs_matches(a, b, &dp, min_match_len);
-        let total_len = matches.iter().map(|m| m.len).sum::<usize>() as i64;
 
         let mut match_array = Vec::new();
         for mat in &matches {
@@ -223,7 +244,7 @@ pub fn cmd_lcs(ctx: &mut CommandContext) -> RespValue {
             RespValue::bulk_string(Bytes::from("matches")),
             RespValue::array(match_array),
             RespValue::bulk_string(Bytes::from("len")),
-            RespValue::integer(total_len),
+            RespValue::integer(lcs_len),
         ]);
     }
 
@@ -279,7 +300,8 @@ fn lcs_matches(a: &[u8], b: &[u8], dp: &[Vec<u32>], min_match_len: usize) -> Vec
     }
     positions.reverse();
 
-    // Group consecutive positions into match ranges
+    // Group consecutive positions into match ranges (reported last to first,
+    // in the order Redis' backtracking finds them).
     let mut matches = Vec::new();
     if positions.is_empty() {
         return matches;
@@ -311,6 +333,7 @@ fn lcs_matches(a: &[u8], b: &[u8], dp: &[Vec<u32>], min_match_len: usize) -> Vec
         }
     }
 
+    matches.reverse();
     matches
 }
 

@@ -1,570 +1,288 @@
+//! RDB snapshot files in the Redis format (`REDIS0011`, as written by Redis
+//! 7.2), so `dump.rdb` files move freely between Redis and rCache.
+//!
+//! Layout: `REDIS<4-digit version>`, AUX fields, then per database a
+//! `SELECTDB` + `RESIZEDB` header followed by key/value pairs (each optionally
+//! preceded by `EXPIRETIME_MS`), `EOF`, and an 8-byte CRC-64 of everything
+//! before it. Values use the codec in [`super::rdb_value`].
+//!
+//! Snapshots written by older rCache versions (a private layout tagged with
+//! the `rcache-ver` AUX field) are still loaded through
+//! [`super::rdb_legacy`].
+
 use bytes::Bytes;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::crc64::{crc64, crc64_update};
+use super::rdb_value::{self, RDB_VERSION, Reader};
 use crate::storage::Store;
-use crate::storage::types::{RedisObject, SortedSetData, StreamData, StreamId};
+use crate::storage::clock;
 
-/// RDB file magic header.
-const RDB_MAGIC: &[u8] = b"REDIS0011";
+// Opcodes (rdb.h).
+const RDB_OPCODE_FUNCTION2: u8 = 245;
+const RDB_OPCODE_FUNCTION_PRE_GA: u8 = 246;
+const RDB_OPCODE_MODULE_AUX: u8 = 247;
+const RDB_OPCODE_IDLE: u8 = 248;
+const RDB_OPCODE_FREQ: u8 = 249;
+const RDB_OPCODE_AUX: u8 = 250;
+const RDB_OPCODE_RESIZEDB: u8 = 251;
+const RDB_OPCODE_EXPIRETIME_MS: u8 = 252;
+const RDB_OPCODE_EXPIRETIME: u8 = 253;
+const RDB_OPCODE_SELECTDB: u8 = 254;
+const RDB_OPCODE_EOF: u8 = 255;
 
-// RDB opcodes
-const RDB_OPCODE_AUX: u8 = 0xFA;
-const RDB_OPCODE_SELECTDB: u8 = 0xFE;
-const RDB_OPCODE_EXPIRETIME_MS: u8 = 0xFC;
-const RDB_OPCODE_EOF: u8 = 0xFF;
+/// Version reported in the `redis-ver` AUX field.
+const REDIS_VER: &str = "7.2.0";
 
-/// Hard cap on per-entry collection size when loading. A corrupt or
-/// adversarial RDB file declaring `u32::MAX` items would otherwise allocate
-/// gigabytes before failing. Matches Redis's own multibulk ceiling.
-const MAX_RDB_COLLECTION_SIZE: u32 = 1_048_576 * 16;
-
-fn read_bounded_count(data: &[u8], cursor: usize, field: &str) -> io::Result<(u32, usize)> {
-    let (count, c) = read_u32_le(data, cursor)?;
-    if count > MAX_RDB_COLLECTION_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "RDB {} count {} exceeds maximum {}",
-                field, count, MAX_RDB_COLLECTION_SIZE
-            ),
-        ));
-    }
-    Ok((count, c))
+/// Writer that keeps a running CRC-64 of everything written.
+struct CrcWriter<W: Write> {
+    inner: W,
+    crc: u64,
 }
 
-// Type bytes
-const RDB_TYPE_STRING: u8 = 0;
-const RDB_TYPE_LIST: u8 = 1;
-const RDB_TYPE_SET: u8 = 2;
-const RDB_TYPE_SORTEDSET: u8 = 3;
-const RDB_TYPE_HASH: u8 = 4;
-const RDB_TYPE_STREAM: u8 = 5;
-const RDB_TYPE_JSON: u8 = 6;
+impl<W: Write> CrcWriter<W> {
+    fn put(&mut self, data: &[u8]) -> io::Result<()> {
+        self.crc = crc64_update(self.crc, data);
+        self.inner.write_all(data)
+    }
+}
 
-/// Save the entire store to an RDB file at the given path.
+fn aux_field(buf: &mut Vec<u8>, key: &str, value: &[u8]) {
+    buf.push(RDB_OPCODE_AUX);
+    rdb_value::write_string(buf, key.as_bytes());
+    rdb_value::write_string(buf, value);
+}
+
+/// Save the entire store to an RDB file at the given path (atomically, via
+/// a temp file and rename).
 pub fn save(store: &Store, path: &Path) -> io::Result<()> {
-    let (mut file, temp_path) = crate::persistence::util::create_temp_file(path)?;
+    let (file, temp_path) = crate::persistence::util::create_temp_file(path)?;
+    let result = (|| -> io::Result<()> {
+        let mut w = CrcWriter {
+            inner: BufWriter::with_capacity(1 << 16, file),
+            crc: 0,
+        };
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 12);
+        buf.extend_from_slice(format!("REDIS{:04}", RDB_VERSION).as_bytes());
+        let now_secs = (clock::now_unix_ms() / 1000).to_string();
+        let used_mem = store.total_used_memory();
+        aux_field(&mut buf, "redis-ver", REDIS_VER.as_bytes());
+        aux_field(&mut buf, "redis-bits", b"64");
+        aux_field(&mut buf, "ctime", now_secs.as_bytes());
+        aux_field(&mut buf, "used-mem", used_mem.to_string().as_bytes());
+        aux_field(&mut buf, "aof-base", b"0");
+        aux_field(
+            &mut buf,
+            "rcache-version",
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        );
+        // Function libraries precede the databases, as in `rdbSaveRio`.
+        for code in crate::scripting_engine::functions::library_codes() {
+            buf.push(RDB_OPCODE_FUNCTION2);
+            rdb_value::write_string(&mut buf, &code);
+        }
+        w.put(&buf)?;
 
-    // Magic header
-    file.write_all(RDB_MAGIC)?;
+        let encoder = rdb_value::Encoder::new();
+        for db_index in 0..store.db_count() {
+            let db = store.db(db_index);
+            if db.is_empty() {
+                continue;
+            }
+            buf.clear();
+            buf.push(RDB_OPCODE_SELECTDB);
+            rdb_value::write_len(&mut buf, db_index as u64);
+            buf.push(RDB_OPCODE_RESIZEDB);
+            rdb_value::write_len(&mut buf, db.len() as u64);
+            rdb_value::write_len(&mut buf, db.expires_iter().count() as u64);
+            w.put(&buf)?;
 
-    // Auxiliary fields
-    write_aux_field(&mut file, "redis-ver", "7.2.0")?;
-    write_aux_field(&mut file, "rcache-ver", env!("CARGO_PKG_VERSION"))?;
-
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-
-    // Per-database sections
-    for db_index in 0..store.db_count() {
-        let db = store.db(db_index);
-        if db.is_empty() {
-            continue;
+            for (key, value) in db.iter() {
+                buf.clear();
+                if let Some(at) = db.get_expire(key) {
+                    buf.push(RDB_OPCODE_EXPIRETIME_MS);
+                    rdb_value::write_millis(&mut buf, clock::instant_to_unix_ms(at));
+                }
+                encoder.write_key_value(&mut buf, key, value)?;
+                w.put(&buf)?;
+            }
         }
 
-        // DB selector
-        file.write_all(&[RDB_OPCODE_SELECTDB])?;
-        write_u32_le(&mut file, db_index as u32)?;
-
-        // Collect expiry info
-        let expires: HashMap<Bytes, Instant> =
-            db.expires_iter().map(|(k, v)| (k.clone(), *v)).collect();
-
-        // Write each key-value pair
-        for (key, value) in db.iter() {
-            // Optional expiry
-            if let Some(expire_at) = expires.get(key) {
-                let now = Instant::now();
-                if *expire_at > now {
-                    let remaining = *expire_at - now;
-                    let expire_ms = now_ms + remaining.as_millis() as u64;
-                    file.write_all(&[RDB_OPCODE_EXPIRETIME_MS])?;
-                    file.write_all(&expire_ms.to_le_bytes())?;
-                }
-            }
-
-            // Type byte + key + value
-            file.write_all(&[type_byte(value)])?;
-            write_bytes(&mut file, key)?;
-            write_value(&mut file, value)?;
+        w.put(&[RDB_OPCODE_EOF])?;
+        let crc = w.crc;
+        let mut inner = w.inner;
+        inner.write_all(&crc.to_le_bytes())?;
+        let file = inner.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => std::fs::rename(&temp_path, path),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(e)
         }
     }
+}
 
-    // EOF marker
-    file.write_all(&[RDB_OPCODE_EOF])?;
-
-    // Compute CRC64 of everything written so far
-    // We need to re-read the temp file to compute the checksum
-    file.flush()?;
-    drop(file);
-    let file_data = std::fs::read(&temp_path)?;
-    let crc = crc64_compute(&file_data);
-    let mut file = std::fs::OpenOptions::new().append(true).open(&temp_path)?;
-    file.write_all(&crc.to_le_bytes())?;
-
-    file.flush()?;
-    drop(file);
-
-    // Atomically rename temp file to target
-    std::fs::rename(&temp_path, path)?;
-
-    Ok(())
+/// Redis's CRC-64, under the name other modules (FUNCTION DUMP/RESTORE)
+/// use.
+pub(crate) fn crc64_compute(data: &[u8]) -> u64 {
+    crc64(data)
 }
 
 /// Load an RDB file into a new Store.
 pub fn load(path: &Path, num_databases: usize) -> io::Result<Store> {
     let data = std::fs::read(path)?;
-    if data.len() < RDB_MAGIC.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "RDB file too short",
-        ));
-    }
+    load_bytes(&data, num_databases)
+}
 
-    if &data[..RDB_MAGIC.len()] != RDB_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid RDB magic header",
-        ));
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// Load a Redis-format RDB image (or a legacy rCache snapshot).
+pub fn load_bytes(data: &[u8], num_databases: usize) -> io::Result<Store> {
+    if data.len() < 9 || &data[..5] != b"REDIS" {
+        return Err(invalid("Wrong signature trying to load DB from file"));
+    }
+    let version: u16 = std::str::from_utf8(&data[5..9])
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| invalid("Wrong signature trying to load DB from file"))?;
+    if !(1..=RDB_VERSION).contains(&version) {
+        return Err(invalid(format!(
+            "Can't handle RDB format version {version}"
+        )));
+    }
+    if super::rdb_legacy::is_legacy_rdb(data) {
+        tracing::info!("Loading legacy rCache-format RDB snapshot");
+        return super::rdb_legacy::load(data, num_databases);
     }
 
     let mut store = Store::new(num_databases);
-    let mut cursor = RDB_MAGIC.len();
-    let mut current_db: usize = 0;
-
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let mut r = Reader::new(data, 9);
+    let mut db_index = 0usize;
+    let now_ms = clock::now_unix_ms();
+    let mut expire_ms: Option<i64> = None;
+    let mut lfu: Option<u8> = None;
+    let mut functions: Vec<Bytes> = Vec::new();
 
     loop {
-        if cursor >= data.len() {
-            break;
-        }
-
-        let opcode = data[cursor];
-        cursor += 1;
-
-        match opcode {
-            RDB_OPCODE_AUX => {
-                // Read auxiliary key and value, skip them
-                let (_, c1) = read_bytes(&data, cursor)?;
-                cursor = c1;
-                let (_, c2) = read_bytes(&data, cursor)?;
-                cursor = c2;
-            }
-            RDB_OPCODE_SELECTDB => {
-                let (db_idx, c) = read_u32_le(&data, cursor)?;
-                cursor = c;
-                current_db = db_idx as usize;
-                if current_db >= num_databases {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("DB index {} out of range", current_db),
-                    ));
-                }
-            }
-            RDB_OPCODE_EOF => {
-                // Verify CRC64 if present (8 bytes after EOF marker)
-                if cursor + 8 <= data.len() {
-                    let stored_crc =
-                        u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                    // A stored CRC of 0 means checksums were disabled when the
-                    // file was written; only enforce when a checksum is present.
-                    if stored_crc != 0 {
-                        // Compute CRC64 of everything up to (but not including) the CRC bytes
-                        // cursor points to right after the EOF opcode, so data[..cursor] includes EOF
-                        let computed_crc = crc64_compute(&data[..cursor]);
-                        if stored_crc != computed_crc {
-                            // Refuse to load a corrupt/tampered snapshot rather
-                            // than silently trusting mismatched data.
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!(
-                                    "RDB CRC64 mismatch: stored={:#x}, computed={:#x}",
-                                    stored_crc, computed_crc
-                                ),
-                            ));
-                        }
-                    }
-                }
-                break;
-            }
+        let t = r.u8()?;
+        match t {
             RDB_OPCODE_EXPIRETIME_MS => {
-                // Read expiry timestamp, then the type byte and entry
-                if cursor + 8 > data.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated expiry",
-                    ));
-                }
-                let expire_ms = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                cursor += 8;
-
-                // Now read the actual type + key + value
-                if cursor >= data.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated entry after expiry",
-                    ));
-                }
-                let type_byte = data[cursor];
-                cursor += 1;
-
-                let (key, value, new_cursor) = read_entry(&data, cursor, type_byte)?;
-                cursor = new_cursor;
-
-                let db = store.db_mut(current_db);
-                db.set_raw(key.clone(), value);
-
-                // Set expiry if it's still in the future
-                if expire_ms > now_ms {
-                    let remaining = Duration::from_millis(expire_ms - now_ms);
-                    db.set_expire_raw(key, Instant::now() + remaining);
-                } else {
-                    // Key has expired, remove it
-                    db.remove(&key);
-                }
+                expire_ms = Some(r.millis()?);
+                continue;
             }
-            type_byte @ (RDB_TYPE_STRING | RDB_TYPE_LIST | RDB_TYPE_SET | RDB_TYPE_SORTEDSET
-            | RDB_TYPE_HASH | RDB_TYPE_STREAM | RDB_TYPE_JSON) => {
-                let (key, value, new_cursor) = read_entry(&data, cursor, type_byte)?;
-                cursor = new_cursor;
-                store.db_mut(current_db).set_raw(key, value);
+            RDB_OPCODE_EXPIRETIME => {
+                expire_ms = Some(r.i32_le()? as i64 * 1000);
+                continue;
             }
-            unknown => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Unknown RDB opcode: 0x{:02X}", unknown),
+            RDB_OPCODE_FREQ => {
+                lfu = Some(r.u8()?);
+                continue;
+            }
+            RDB_OPCODE_IDLE => {
+                // LRU idle time: rCache's LRU is not clock based.
+                r.length()?;
+                continue;
+            }
+            RDB_OPCODE_EOF => break,
+            RDB_OPCODE_SELECTDB => {
+                let id = r.length()?;
+                if id >= num_databases as u64 {
+                    return Err(invalid(format!(
+                        "Data file was created with a server configured to handle more than {num_databases} databases"
+                    )));
+                }
+                db_index = id as usize;
+                continue;
+            }
+            RDB_OPCODE_RESIZEDB => {
+                r.length()?;
+                r.length()?;
+                continue;
+            }
+            RDB_OPCODE_AUX => {
+                let key = r.string()?;
+                let value = r.string()?;
+                tracing::debug!(
+                    "RDB aux {}={}",
+                    String::from_utf8_lossy(&key),
+                    String::from_utf8_lossy(&value)
+                );
+                continue;
+            }
+            RDB_OPCODE_MODULE_AUX => {
+                return Err(invalid(
+                    "The RDB file contains module AUX data, which rCache cannot load",
                 ));
             }
+            RDB_OPCODE_FUNCTION2 => {
+                // Library code; compiled once the whole file has loaded.
+                functions.push(r.string()?);
+                continue;
+            }
+            RDB_OPCODE_FUNCTION_PRE_GA => {
+                return Err(invalid("Pre-release function format not supported"));
+            }
+            t if rdb_value::is_object_type(t) => {}
+            other => {
+                return Err(invalid(format!("Unknown RDB opcode or type: {other}")));
+            }
+        }
+
+        let key = r.string()?;
+        let value = rdb_value::read_object(&mut r, t)?;
+        let expire = expire_ms.take();
+        let freq = lfu.take();
+        let Some(value) = value else {
+            // Empty collections are skipped, like Redis does.
+            continue;
+        };
+        if expire.is_some_and(|at| at <= now_ms) {
+            continue;
+        }
+        let db = store.db_mut(db_index);
+        db.set_raw(key.clone(), value);
+        if let Some(at) = expire {
+            db.set_expire_raw(key.clone(), clock::unix_ms_to_instant(at));
+        }
+        if let Some(f) = freq {
+            db.set_lfu(&key, f);
         }
     }
 
+    if version >= 5 {
+        let end = r.pos();
+        let stored = r.take(8)?;
+        let stored = u64::from_le_bytes(stored.try_into().unwrap_or_default());
+        if stored != 0 {
+            let computed = crc64(&data[..end]);
+            if stored != computed {
+                return Err(invalid(format!(
+                    "Wrong RDB checksum: stored={stored:#x}, computed={computed:#x}"
+                )));
+            }
+        }
+    }
+    if !functions.is_empty() {
+        let count = functions.len();
+        crate::scripting_engine::functions::load_rdb_libraries(functions)
+            .map_err(|e| invalid(format!("Failed loading library, {e}")))?;
+        tracing::info!("Loaded {count} function libraries from RDB");
+    }
     Ok(store)
 }
-
-/// Read a single key-value entry from the data buffer.
-fn read_entry(
-    data: &[u8],
-    cursor: usize,
-    type_byte: u8,
-) -> io::Result<(Bytes, RedisObject, usize)> {
-    let (key, cursor) = read_bytes(data, cursor)?;
-    let (value, cursor) = read_value(data, cursor, type_byte)?;
-    Ok((key, value, cursor))
-}
-
-/// Return the rCache type byte used to tag `value` in RDB and DUMP payloads.
-pub(crate) fn type_byte(value: &RedisObject) -> u8 {
-    match value {
-        RedisObject::String(_) => RDB_TYPE_STRING,
-        RedisObject::List(_) => RDB_TYPE_LIST,
-        RedisObject::Set(_) => RDB_TYPE_SET,
-        RedisObject::SortedSet(_) => RDB_TYPE_SORTEDSET,
-        RedisObject::Hash(_) => RDB_TYPE_HASH,
-        RedisObject::Stream(_) => RDB_TYPE_STREAM,
-        RedisObject::Json(_) => RDB_TYPE_JSON,
-    }
-}
-
-/// Encode the body of `value` (everything after the type byte and key).
-pub(crate) fn write_value(w: &mut impl Write, value: &RedisObject) -> io::Result<()> {
-    match value {
-        RedisObject::String(s) => write_bytes(w, s)?,
-        RedisObject::List(list) => {
-            write_u32_le(w, list.len() as u32)?;
-            for item in list {
-                write_bytes(w, item)?;
-            }
-        }
-        RedisObject::Set(set) => {
-            write_u32_le(w, set.len() as u32)?;
-            for member in set {
-                write_bytes(w, member)?;
-            }
-        }
-        RedisObject::SortedSet(zset) => {
-            write_u32_le(w, zset.members.len() as u32)?;
-            for (member, score) in &zset.members {
-                write_bytes(w, member)?;
-                w.write_all(&score.to_le_bytes())?;
-            }
-        }
-        RedisObject::Hash(hash) => {
-            write_u32_le(w, hash.len() as u32)?;
-            for (field, val) in hash {
-                write_bytes(w, field)?;
-                write_bytes(w, val)?;
-            }
-        }
-        RedisObject::Stream(stream) => {
-            w.write_all(&stream.last_id.ms.to_le_bytes())?;
-            w.write_all(&stream.last_id.seq.to_le_bytes())?;
-            write_u32_le(w, stream.entries.len() as u32)?;
-            for (id, fields) in &stream.entries {
-                w.write_all(&id.ms.to_le_bytes())?;
-                w.write_all(&id.seq.to_le_bytes())?;
-                write_u32_le(w, fields.len() as u32)?;
-                for (k, v) in fields {
-                    write_bytes(w, k)?;
-                    write_bytes(w, v)?;
-                }
-            }
-            write_u32_le(w, stream.groups.len() as u32)?;
-            for (name, group) in &stream.groups {
-                write_bytes(w, name)?;
-                w.write_all(&group.last_delivered.ms.to_le_bytes())?;
-                w.write_all(&group.last_delivered.seq.to_le_bytes())?;
-                // PEL and consumers are not persisted; write zero counts.
-                write_u32_le(w, 0u32)?;
-                write_u32_le(w, 0u32)?;
-            }
-        }
-        RedisObject::Json(value) => {
-            let json_str = serde_json::to_string(value)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            write_bytes(w, json_str.as_bytes())?;
-        }
-    }
-    Ok(())
-}
-
-/// Decode a value body written by [`write_value`] for the given type byte.
-pub(crate) fn read_value(
-    data: &[u8],
-    mut cursor: usize,
-    type_byte: u8,
-) -> io::Result<(RedisObject, usize)> {
-    let value = match type_byte {
-        RDB_TYPE_STRING => {
-            let (val, c) = read_bytes(data, cursor)?;
-            cursor = c;
-            RedisObject::String(val)
-        }
-        RDB_TYPE_LIST => {
-            let (count, c) = read_bounded_count(data, cursor, "list")?;
-            cursor = c;
-            let mut list = VecDeque::with_capacity(count as usize);
-            for _ in 0..count {
-                let (item, c) = read_bytes(data, cursor)?;
-                cursor = c;
-                list.push_back(item);
-            }
-            RedisObject::List(list)
-        }
-        RDB_TYPE_SET => {
-            let (count, c) = read_bounded_count(data, cursor, "set")?;
-            cursor = c;
-            let mut set = HashSet::with_capacity(count as usize);
-            for _ in 0..count {
-                let (member, c) = read_bytes(data, cursor)?;
-                cursor = c;
-                set.insert(member);
-            }
-            RedisObject::Set(set)
-        }
-        RDB_TYPE_SORTEDSET => {
-            let (count, c) = read_bounded_count(data, cursor, "sortedset")?;
-            cursor = c;
-            let mut zset = SortedSetData::new();
-            for _ in 0..count {
-                let (member, c) = read_bytes(data, cursor)?;
-                cursor = c;
-                if cursor + 8 > data.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated score",
-                    ));
-                }
-                let score = f64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                cursor += 8;
-                zset.insert(member, score);
-            }
-            RedisObject::SortedSet(zset)
-        }
-        RDB_TYPE_HASH => {
-            let (count, c) = read_bounded_count(data, cursor, "hash")?;
-            cursor = c;
-            let mut hash = HashMap::with_capacity(count as usize);
-            for _ in 0..count {
-                let (field, c) = read_bytes(data, cursor)?;
-                cursor = c;
-                let (val, c) = read_bytes(data, cursor)?;
-                cursor = c;
-                hash.insert(field, val);
-            }
-            RedisObject::Hash(hash)
-        }
-        RDB_TYPE_STREAM => {
-            // Read last_id
-            if cursor + 16 > data.len() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated stream last_id",
-                ));
-            }
-            let last_ms = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-            let last_seq = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-            cursor += 8;
-
-            let mut stream = StreamData::new();
-            stream.last_id = StreamId {
-                ms: last_ms,
-                seq: last_seq,
-            };
-
-            // Read entries
-            let (entry_count, c) = read_bounded_count(data, cursor, "stream entries")?;
-            cursor = c;
-            for _ in 0..entry_count {
-                if cursor + 16 > data.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated stream entry id",
-                    ));
-                }
-                let ms = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                cursor += 8;
-                let seq = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                cursor += 8;
-                let (field_count, c) = read_bounded_count(data, cursor, "stream fields")?;
-                cursor = c;
-                let mut fields = Vec::with_capacity(field_count as usize);
-                for _ in 0..field_count {
-                    let (k, c) = read_bytes(data, cursor)?;
-                    cursor = c;
-                    let (v, c) = read_bytes(data, cursor)?;
-                    cursor = c;
-                    fields.push((k, v));
-                }
-                stream.entries.insert(StreamId { ms, seq }, fields);
-            }
-
-            // Read consumer groups
-            let (group_count, c) = read_bounded_count(data, cursor, "stream groups")?;
-            cursor = c;
-            for _ in 0..group_count {
-                let (name, c) = read_bytes(data, cursor)?;
-                cursor = c;
-                if cursor + 16 > data.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated group last_delivered",
-                    ));
-                }
-                let ld_ms = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                cursor += 8;
-                let ld_seq = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
-                cursor += 8;
-                // Skip PEL entries
-                let (pel_count, c) = read_u32_le(data, cursor)?;
-                cursor = c;
-                let _ = pel_count; // PEL entries not persisted, just skip count
-                // Skip consumer entries
-                let (consumer_count, c) = read_u32_le(data, cursor)?;
-                cursor = c;
-                let _ = consumer_count;
-
-                let group = crate::storage::types::ConsumerGroup::new(StreamId {
-                    ms: ld_ms,
-                    seq: ld_seq,
-                });
-                stream.groups.insert(name, group);
-            }
-
-            RedisObject::Stream(stream)
-        }
-        RDB_TYPE_JSON => {
-            let (json_bytes, c) = read_bytes(data, cursor)?;
-            cursor = c;
-            let json_str = std::str::from_utf8(&json_bytes)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let value: serde_json::Value = serde_json::from_str(json_str)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            RedisObject::Json(value)
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Unknown type byte: {}", type_byte),
-            ));
-        }
-    };
-
-    Ok((value, cursor))
-}
-
-// --- Binary helpers ---
-
-fn write_bytes(w: &mut impl Write, data: &[u8]) -> io::Result<()> {
-    write_u32_le(w, data.len() as u32)?;
-    w.write_all(data)?;
-    Ok(())
-}
-
-fn write_u32_le(w: &mut impl Write, val: u32) -> io::Result<()> {
-    w.write_all(&val.to_le_bytes())
-}
-
-fn write_aux_field(w: &mut impl Write, key: &str, value: &str) -> io::Result<()> {
-    w.write_all(&[RDB_OPCODE_AUX])?;
-    write_bytes(w, key.as_bytes())?;
-    write_bytes(w, value.as_bytes())?;
-    Ok(())
-}
-
-fn read_bytes(data: &[u8], cursor: usize) -> io::Result<(Bytes, usize)> {
-    let (len, cursor) = read_u32_le(data, cursor)?;
-    let len = len as usize;
-    if cursor + len > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated bytes",
-        ));
-    }
-    let bytes = Bytes::copy_from_slice(&data[cursor..cursor + len]);
-    Ok((bytes, cursor + len))
-}
-
-fn read_u32_le(data: &[u8], cursor: usize) -> io::Result<(u32, usize)> {
-    if cursor + 4 > data.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated u32",
-        ));
-    }
-    let val = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap());
-    Ok((val, cursor + 4))
-}
-
-/// CRC64 computation using the ECMA-182 polynomial.
-/// This is a simplified implementation for RDB file integrity checking.
-pub(crate) fn crc64_compute(data: &[u8]) -> u64 {
-    const POLY: u64 = 0xad93d23594c935a9;
-    let mut crc: u64 = 0;
-    for &byte in data {
-        crc ^= byte as u64;
-        for _ in 0..8 {
-            if crc & 1 == 1 {
-                crc = (crc >> 1) ^ POLY;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    crc
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::types::{RedisObject, SortedSetData};
+    use bytes::Bytes;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn test_rdb_save_load_strings() {
@@ -602,7 +320,7 @@ mod tests {
         list.push_back(Bytes::from("c"));
         store
             .db_mut(0)
-            .set_raw(Bytes::from("mylist"), RedisObject::List(list));
+            .set_raw(Bytes::from("mylist"), RedisObject::List(list.into()));
 
         save(&store, &path).unwrap();
 
@@ -624,7 +342,7 @@ mod tests {
         set.insert(Bytes::from("y"));
         store
             .db_mut(0)
-            .set_raw(Bytes::from("myset"), RedisObject::Set(set));
+            .set_raw(Bytes::from("myset"), RedisObject::Set(set.into()));
 
         save(&store, &path).unwrap();
 
@@ -646,7 +364,7 @@ mod tests {
         hash.insert(Bytes::from("field2"), Bytes::from("val2"));
         store
             .db_mut(0)
-            .set_raw(Bytes::from("myhash"), RedisObject::Hash(hash));
+            .set_raw(Bytes::from("myhash"), RedisObject::Hash(hash.into()));
 
         save(&store, &path).unwrap();
 

@@ -88,12 +88,16 @@ The full list of recognised commands is generated from the source on the
 
 | Feature | rCache | Notes |
 |---|---|---|
-| ACL users, passwords (SHA-256) | Yes | |
-| Command and category permissions | Yes | |
-| Key patterns `~pattern` | Yes | |
-| Read/write key patterns `%R~` / `%W~` | No | |
-| Channel patterns `&pattern` | Yes | |
-| `ACL DRYRUN`, `ACL SAVE` / `LOAD` | No | |
+| ACL users, passwords (SHA-256) | Yes | `>pass`, `#hash`, `<pass`, `!hash`, `nopass`, `resetpass` |
+| Command and category permissions | Yes | All Redis 7.2 categories, applied in order; subcommand rules (`-config\|set`, `+client\|id`) and first-arg rules (`+select\|0`) |
+| Key patterns `~pattern` | Yes | Every key of a command is checked, using Redis's key specs |
+| Read/write key patterns `%R~` / `%W~` | Yes | |
+| Channel patterns `&pattern` | Yes | `PSUBSCRIBE` patterns must be granted literally; `acl-pubsub-default` |
+| Selectors `(...)`, `clearselectors` | Yes | |
+| `ACL GETUSER` / `LIST` canonical rules | Yes | Same rule strings as Redis |
+| `ACL LOG`, `ACL DRYRUN`, `ACL SAVE` / `LOAD`, ACL file | Yes | `--aclfile`, `--user` |
+| Disconnecting clients of deleted users / revoked channels | Yes | |
+| Categories of rCache-only commands | Yes | `@json`, `@bloom`, `@cms`, `@topk`, `@ratelimit` plus `@read`/`@write`/`@fast`/`@slow` |
 
 ## Replication and cluster
 
@@ -103,7 +107,7 @@ The full list of recognised commands is generated from the source on the
 | `ROLE` | Partial | Always reports a primary with no replicas |
 | `MIGRATE` | Yes | Between rCache instances |
 | Cluster mode, `CLUSTER` slot management | No | `CLUSTER KEYSLOT`, `INFO`, `NODES`, `SLOTS` answer for a single node |
-| Sharded pub/sub (`SPUBLISH`) | Accepted | |
+| Sharded pub/sub (`SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`, `PUBSUB SHARDCHANNELS/SHARDNUMSUB`) | Yes | Single node: shard channels are their own namespace, delivered as `smessage` |
 
 ## Beyond Redis
 
@@ -116,6 +120,6 @@ The full list of recognised commands is generated from the source on the
 | Cuckoo filters (`CF.*`) | No | |
 | Rate limiting (`RATELIMIT.*`) | Yes | Sliding window and token bucket |
 | HTTP API and Prometheus metrics | Yes | No CORS headers |
-| Keyspace notifications | No | |
+| Keyspace notifications | Yes | All Redis 7.2 classes (`KEg$lshzxetmdnA`); module (`d`) events are never emitted |
 | Namespaces (`NAMESPACE`) | Accepted | Does not isolate keys yet |
 | Time series (`TS.*`), vector search (`VEC.*`) | No | Planned |

@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
 use crate::storage::RedisObject;
 use bytes::Bytes;
@@ -42,17 +43,24 @@ pub fn cmd_setbit(ctx: &mut CommandContext) -> RespValue {
         return e;
     }
 
-    let mut data = get_or_create_string(ctx, &key);
-
     let byte_idx = offset / 8;
     let bit_idx = 7 - (offset % 8);
 
-    // Extend if needed
+    // Read first: a SETBIT that changes nothing (same bit, no growth, key
+    // exists) must not count as a write.
+    let (existed, old_bit) = match ctx.db().get(&key) {
+        Some(RedisObject::String(b)) => (true, b.get(byte_idx).map(|byte| (byte >> bit_idx) & 1)),
+        _ => (false, None),
+    };
+    if existed && old_bit == Some(value) {
+        return RespValue::integer(value as i64);
+    }
+    let old_bit = old_bit.unwrap_or(0);
+
+    let mut data = get_or_create_string(ctx, &key);
     if byte_idx >= data.len() {
         data.resize(byte_idx + 1, 0);
     }
-
-    let old_bit = (data[byte_idx] >> bit_idx) & 1;
 
     if value == 1 {
         data[byte_idx] |= 1 << bit_idx;
@@ -60,8 +68,10 @@ pub fn cmd_setbit(ctx: &mut CommandContext) -> RespValue {
         data[byte_idx] &= !(1 << bit_idx);
     }
 
-    ctx.db()
-        .set_keep_ttl(key, RedisObject::String(Bytes::from(data)));
+    let db = ctx.db();
+    db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
+    db.mark_raw_string(&key);
+    db.notify(notify::STRING, "setbit", &key);
     RespValue::integer(old_bit as i64)
 }
 
@@ -93,87 +103,81 @@ pub fn cmd_getbit(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_bitcount(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
+    // BITCOUNT key [start end [BYTE|BIT]] — arguments are validated before
+    // the key is looked up, as in Redis.
+    let range = match ctx.args.len() {
+        2 => None,
+        4 | 5 => {
+            let (Some(start), Some(end)) = (
+                super::parse::int(&ctx.args[2]),
+                super::parse::int(&ctx.args[3]),
+            ) else {
+                return RespValue::error("ERR value is not an integer or out of range");
+            };
+            let bit = match ctx
+                .args
+                .get(4)
+                .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+            {
+                None => false,
+                Some(u) if u == "BYTE" => false,
+                Some(u) if u == "BIT" => true,
+                Some(_) => return RespValue::error("ERR syntax error"),
+            };
+            Some((start, end, bit))
+        }
+        _ => return RespValue::error("ERR syntax error"),
+    };
 
-    let db = ctx.db();
-    let data = match db.get(&key) {
+    let key = ctx.args[1].clone();
+    let data = match ctx.db().get(&key) {
         Some(RedisObject::String(b)) => b.clone(),
         Some(_) => return RespValue::wrong_type(),
         None => return RespValue::integer(0),
     };
 
-    if ctx.args.len() <= 2 {
-        // Count all bits
-        let count: u32 = data.iter().map(|b| b.count_ones()).sum();
+    let Some((start, end, bit)) = range else {
+        let count: u64 = data.iter().map(|b| b.count_ones() as u64).sum();
         return RespValue::integer(count as i64);
-    }
-
-    let start = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
-    let end = match super::parse::int(&ctx.args[3]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
     };
 
-    let use_bit =
-        ctx.args.len() > 4 && String::from_utf8_lossy(&ctx.args[4]).to_uppercase() == "BIT";
-
-    // An empty value has no bits/bytes to count. Guard here so the range math
-    // below (`data.len() - 1` / `total_bits - 1`) can't underflow.
-    if data.is_empty() {
-        return RespValue::integer(0);
-    }
-
-    if use_bit {
-        // BIT mode: start and end are bit offsets
-        let total_bits = data.len() * 8;
-        let s = if start < 0 {
-            (total_bits as i64 + start).max(0) as usize
-        } else {
-            (start as usize).min(total_bits)
-        };
-        let e = if end < 0 {
-            (total_bits as i64 + end).max(0) as usize
-        } else {
-            (end as usize).min(total_bits - 1)
-        };
-
-        if s > e {
-            return RespValue::integer(0);
-        }
-
-        let mut count = 0i64;
-        for bit_pos in s..=e {
-            let byte_idx = bit_pos / 8;
-            let bit_idx = 7 - (bit_pos % 8);
-            if byte_idx < data.len() && (data[byte_idx] >> bit_idx) & 1 == 1 {
-                count += 1;
-            }
-        }
-        RespValue::integer(count)
+    let total = if bit {
+        data.len() as i64 * 8
     } else {
-        // BYTE mode (default)
-        let len = data.len() as i64;
-        let s = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            (start as usize).min(data.len())
-        };
-        let e = if end < 0 {
-            (len + end).max(0) as usize
-        } else {
-            (end as usize).min(data.len() - 1)
-        };
+        data.len() as i64
+    };
+    let Some((s, e)) = normalize_range(start, end, total) else {
+        return RespValue::integer(0);
+    };
 
-        if s > e {
-            return RespValue::integer(0);
-        }
+    let count: u64 = if bit {
+        (s..=e)
+            .filter(|&pos| (data[(pos / 8) as usize] >> (7 - pos % 8)) & 1 == 1)
+            .count() as u64
+    } else {
+        data[s as usize..=e as usize]
+            .iter()
+            .map(|b| b.count_ones() as u64)
+            .sum()
+    };
+    RespValue::integer(count as i64)
+}
 
-        let count: u32 = data[s..=e].iter().map(|b| b.count_ones()).sum();
-        RespValue::integer(count as i64)
+/// Redis's start/end normalisation for BITCOUNT/BITPOS-style ranges over
+/// `total` units. Returns `None` when the range is empty.
+fn normalize_range(mut start: i64, mut end: i64, total: i64) -> Option<(i64, i64)> {
+    if start < 0 && end < 0 && start > end {
+        return None;
     }
+    if start < 0 {
+        start += total;
+    }
+    if end < 0 {
+        end += total;
+    }
+    start = start.max(0);
+    end = end.max(0).min(total - 1);
+    (total > 0 && start <= end).then_some((start, end))
 }
 
 pub fn cmd_bitpos(ctx: &mut CommandContext) -> RespValue {
@@ -356,181 +360,253 @@ pub fn cmd_bitop(ctx: &mut CommandContext) -> RespValue {
     }
 
     let len = result.len() as i64;
+    let db = ctx.db();
     if result.is_empty() {
-        ctx.db().remove(&destkey);
+        if db.remove(&destkey).is_some() {
+            db.notify(notify::GENERIC, "del", &destkey);
+        }
     } else {
-        ctx.db()
-            .set(destkey, RedisObject::String(Bytes::from(result)));
+        db.set(destkey.clone(), RedisObject::String(Bytes::from(result)));
+        db.notify(notify::STRING, "set", &destkey);
     }
     RespValue::integer(len)
 }
 
 pub fn cmd_bitfield(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-
-    if let Err(e) = check_type(ctx, &key) {
-        return e;
-    }
-
-    let mut results = Vec::new();
-    let mut overflow = OverflowBehavior::Wrap;
-    let mut i = 2;
-
-    while i < ctx.args.len() {
-        let subcmd = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match subcmd.as_str() {
-            "GET" => {
-                if i + 2 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let (signed, bits) = match parse_encoding(&ctx.args[i + 1]) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR Invalid bitfield type"),
-                };
-                let offset = match parse_bitfield_offset(&ctx.args[i + 2], bits) {
-                    Some(v) => v,
-                    None => {
-                        return RespValue::error(
-                            "ERR bit offset is not an integer or out of range",
-                        );
-                    }
-                };
-                i += 3;
-
-                let data = get_or_create_string(ctx, &key);
-                let val = read_bits(&data, offset, bits, signed);
-                results.push(RespValue::integer(val));
-            }
-            "SET" => {
-                if i + 3 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let (signed, bits) = match parse_encoding(&ctx.args[i + 1]) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR Invalid bitfield type"),
-                };
-                let offset = match parse_bitfield_offset(&ctx.args[i + 2], bits) {
-                    Some(v) => v,
-                    None => {
-                        return RespValue::error(
-                            "ERR bit offset is not an integer or out of range",
-                        );
-                    }
-                };
-                let value = match super::parse::int(&ctx.args[i + 3]) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR value is not an integer or out of range"),
-                };
-                i += 4;
-
-                let mut data = get_or_create_string(ctx, &key);
-                let old = read_bits(&data, offset, bits, signed);
-                let clamped = clamp_value(value, bits, signed, overflow);
-                write_bits(&mut data, offset, bits, clamped);
-                ctx.db()
-                    .set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
-                results.push(RespValue::integer(old));
-            }
-            "INCRBY" => {
-                if i + 3 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let (signed, bits) = match parse_encoding(&ctx.args[i + 1]) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR Invalid bitfield type"),
-                };
-                let offset = match parse_bitfield_offset(&ctx.args[i + 2], bits) {
-                    Some(v) => v,
-                    None => {
-                        return RespValue::error(
-                            "ERR bit offset is not an integer or out of range",
-                        );
-                    }
-                };
-                let increment = match super::parse::int(&ctx.args[i + 3]) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR value is not an integer or out of range"),
-                };
-                i += 4;
-
-                let mut data = get_or_create_string(ctx, &key);
-                let old = read_bits(&data, offset, bits, signed);
-                let new_val = old.wrapping_add(increment);
-
-                if overflow == OverflowBehavior::Fail {
-                    // Check for overflow
-                    let clamped = clamp_value(new_val, bits, signed, OverflowBehavior::Sat);
-                    if clamped != new_val {
-                        results.push(RespValue::Null);
-                        continue;
-                    }
-                }
-
-                let clamped = clamp_value(new_val, bits, signed, overflow);
-                write_bits(&mut data, offset, bits, clamped);
-                ctx.db()
-                    .set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
-                results.push(RespValue::integer(clamped));
-            }
-            "OVERFLOW" => {
-                if i + 1 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let behavior = String::from_utf8_lossy(&ctx.args[i + 1]).to_uppercase();
-                overflow = match behavior.as_str() {
-                    "WRAP" => OverflowBehavior::Wrap,
-                    "SAT" => OverflowBehavior::Sat,
-                    "FAIL" => OverflowBehavior::Fail,
-                    _ => return RespValue::error("ERR Invalid OVERFLOW type"),
-                };
-                i += 2;
-            }
-            _ => return RespValue::error("ERR syntax error"),
-        }
-    }
-
-    RespValue::array(results)
+    bitfield_generic(ctx, false)
 }
 
 pub fn cmd_bitfield_ro(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
+    bitfield_generic(ctx, true)
+}
 
+#[derive(Clone, Copy, PartialEq)]
+enum BfOp {
+    Get,
+    Set,
+    Incrby,
+}
+
+struct BfStep {
+    op: BfOp,
+    signed: bool,
+    bits: u32,
+    offset: usize,
+    value: i64,
+    overflow: OverflowBehavior,
+}
+
+/// Redis' checkSignedBitfieldOverflow: Some(replacement) on overflow
+/// (wrapped or saturated value; ignored for FAIL), None if it fits.
+fn signed_overflow(value: i64, incr: i64, bits: u32, ow: OverflowBehavior) -> Option<i64> {
+    let max: i64 = if bits == 64 {
+        i64::MAX
+    } else {
+        (1i64 << (bits - 1)) - 1
+    };
+    let min = -max - 1;
+    let maxincr = (max as u64).wrapping_sub(value as u64) as i64;
+    let minincr = min.wrapping_sub(value);
+    let wrap = || {
+        let mut c = (value as u64).wrapping_add(incr as u64);
+        if bits < 64 {
+            let mask = u64::MAX << bits;
+            if c & (1u64 << (bits - 1)) != 0 {
+                c |= mask;
+            } else {
+                c &= !mask;
+            }
+        }
+        c as i64
+    };
+    if value > max || (bits != 64 && incr > maxincr) || (value >= 0 && incr > 0 && incr > maxincr) {
+        Some(if ow == OverflowBehavior::Wrap {
+            wrap()
+        } else {
+            max
+        })
+    } else if value < min
+        || (bits != 64 && incr < minincr)
+        || (value < 0 && incr < 0 && incr < minincr)
+    {
+        Some(if ow == OverflowBehavior::Wrap {
+            wrap()
+        } else {
+            min
+        })
+    } else {
+        None
+    }
+}
+
+/// Redis' checkUnsignedBitfieldOverflow (values as u64).
+fn unsigned_overflow(value: u64, incr: i64, bits: u32, ow: OverflowBehavior) -> Option<u64> {
+    let max: u64 = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let maxincr = max.wrapping_sub(value) as i64;
+    let minincr = (value as i64).wrapping_neg();
+    let wrap = || value.wrapping_add(incr as u64) & !(u64::MAX.checked_shl(bits).unwrap_or(0));
+    if value > max || (incr > 0 && incr > maxincr) {
+        Some(if ow == OverflowBehavior::Wrap {
+            wrap()
+        } else {
+            max
+        })
+    } else if incr < 0 && incr < minincr {
+        Some(if ow == OverflowBehavior::Wrap {
+            wrap()
+        } else {
+            0
+        })
+    } else {
+        None
+    }
+}
+
+/// BITFIELD / BITFIELD_RO, following Redis: every operation is parsed and
+/// validated before any is executed.
+fn bitfield_generic(ctx: &mut CommandContext, readonly_cmd: bool) -> RespValue {
+    let key = ctx.args[1].clone();
+    let mut steps: Vec<BfStep> = Vec::new();
+    let mut overflow = OverflowBehavior::Wrap;
+    let mut j = 2;
+    while j < ctx.args.len() {
+        let rem = ctx.args.len() - j - 1;
+        let sub = &ctx.args[j];
+        let op = if sub.eq_ignore_ascii_case(b"GET") && rem >= 2 {
+            BfOp::Get
+        } else if sub.eq_ignore_ascii_case(b"SET") && rem >= 3 {
+            BfOp::Set
+        } else if sub.eq_ignore_ascii_case(b"INCRBY") && rem >= 3 {
+            BfOp::Incrby
+        } else if sub.eq_ignore_ascii_case(b"OVERFLOW") && rem >= 1 {
+            let t = &ctx.args[j + 1];
+            overflow = if t.eq_ignore_ascii_case(b"WRAP") {
+                OverflowBehavior::Wrap
+            } else if t.eq_ignore_ascii_case(b"SAT") {
+                OverflowBehavior::Sat
+            } else if t.eq_ignore_ascii_case(b"FAIL") {
+                OverflowBehavior::Fail
+            } else {
+                return RespValue::error("ERR Invalid OVERFLOW type specified");
+            };
+            j += 2;
+            continue;
+        } else {
+            return RespValue::error("ERR syntax error");
+        };
+        let Some((signed, bits)) = parse_encoding(&ctx.args[j + 1]) else {
+            return RespValue::error(
+                "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not \
+                 supported but i64 is.",
+            );
+        };
+        let Some(offset) = parse_bitfield_offset(&ctx.args[j + 2], bits) else {
+            return RespValue::error("ERR bit offset is not an integer or out of range");
+        };
+        let mut value = 0;
+        if op != BfOp::Get {
+            value = match super::parse::int(&ctx.args[j + 3]) {
+                Some(v) => v,
+                None => return RespValue::error("ERR value is not an integer or out of range"),
+            };
+        }
+        steps.push(BfStep {
+            op,
+            signed,
+            bits,
+            offset,
+            value,
+            overflow,
+        });
+        j += if op == BfOp::Get { 3 } else { 4 };
+    }
+
+    let writes = steps.iter().any(|s| s.op != BfOp::Get);
     if let Err(e) = check_type(ctx, &key) {
         return e;
     }
+    if writes && readonly_cmd {
+        return RespValue::error("ERR BITFIELD_RO only supports the GET subcommand");
+    }
 
-    let mut results = Vec::new();
-    let mut i = 2;
-
-    while i < ctx.args.len() {
-        let subcmd = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
-        match subcmd.as_str() {
-            "GET" => {
-                if i + 2 >= ctx.args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let (signed, bits) = match parse_encoding(&ctx.args[i + 1]) {
-                    Some(v) => v,
-                    None => return RespValue::error("ERR Invalid bitfield type"),
-                };
-                let offset = match parse_bitfield_offset(&ctx.args[i + 2], bits) {
-                    Some(v) => v,
-                    None => {
-                        return RespValue::error(
-                            "ERR bit offset is not an integer or out of range",
-                        );
+    let existed = ctx.db().exists(&key);
+    let mut data = get_or_create_string(ctx, &key);
+    let orig_len = data.len();
+    let mut changed = false;
+    // Successful SET/INCRBY operations (Redis notifies when there are any).
+    let mut write_ops = 0usize;
+    let mut results = Vec::with_capacity(steps.len());
+    for s in &steps {
+        let old = read_bits(&data, s.offset, s.bits, s.signed);
+        match s.op {
+            BfOp::Get => results.push(RespValue::integer(old)),
+            BfOp::Set | BfOp::Incrby => {
+                let (new, reply, overflowed) = if s.signed {
+                    if s.op == BfOp::Incrby {
+                        match signed_overflow(old, s.value, s.bits, s.overflow) {
+                            Some(w) => (w, w, true),
+                            None => (old + s.value, old + s.value, false),
+                        }
+                    } else {
+                        match signed_overflow(s.value, 0, s.bits, s.overflow) {
+                            Some(w) => (w, old, true),
+                            None => (s.value, old, false),
+                        }
+                    }
+                } else {
+                    let uold = old as u64;
+                    if s.op == BfOp::Incrby {
+                        match unsigned_overflow(uold, s.value, s.bits, s.overflow) {
+                            Some(w) => (w as i64, w as i64, true),
+                            None => {
+                                let n = uold.wrapping_add(s.value as u64) as i64;
+                                (n, n, false)
+                            }
+                        }
+                    } else {
+                        match unsigned_overflow(s.value as u64, 0, s.bits, s.overflow) {
+                            Some(w) => (w as i64, old, true),
+                            None => (s.value, old, false),
+                        }
                     }
                 };
-                i += 3;
-
-                let data = get_or_create_string(ctx, &key);
-                let val = read_bits(&data, offset, bits, signed);
-                results.push(RespValue::integer(val));
+                if overflowed && s.overflow == OverflowBehavior::Fail {
+                    results.push(RespValue::Null);
+                } else {
+                    write_bits(&mut data, s.offset, s.bits, new);
+                    write_ops += 1;
+                    changed |= read_bits(&data, s.offset, s.bits, s.signed) != old;
+                    results.push(RespValue::integer(reply));
+                }
             }
-            _ => return RespValue::error("ERR BITFIELD_RO only supports GET subcommand"),
         }
     }
 
+    // Writes create the key (sized to the highest written offset) even when
+    // every write failed, as Redis does.
+    let highest = steps
+        .iter()
+        .filter(|s| s.op != BfOp::Get)
+        .map(|s| (s.offset + s.bits as usize).div_ceil(8))
+        .max();
+    if let Some(len) = highest {
+        if data.len() < len {
+            data.resize(len, 0);
+        }
+        changed |= data.len() != orig_len;
+        if changed || !existed {
+            let db = ctx.db();
+            db.set_keep_ttl(key.clone(), RedisObject::String(Bytes::from(data)));
+            db.mark_raw_string(&key);
+        }
+        if write_ops > 0 {
+            ctx.notify(notify::STRING, "setbit", &key);
+        }
+    }
     RespValue::array(results)
 }
 
@@ -611,40 +687,6 @@ fn write_bits(data: &mut Vec<u8>, offset: usize, bits: u32, value: i64) {
             data[byte_idx] |= 1 << bit_idx;
         } else {
             data[byte_idx] &= !(1 << bit_idx);
-        }
-    }
-}
-
-fn clamp_value(value: i64, bits: u32, signed: bool, overflow: OverflowBehavior) -> i64 {
-    if bits >= 64 {
-        return value;
-    }
-
-    if signed {
-        let min = -(1i64 << (bits - 1));
-        let max = (1i64 << (bits - 1)) - 1;
-        match overflow {
-            OverflowBehavior::Wrap => {
-                let range = 1i64 << bits;
-                let mut v = value % range;
-                if v > max {
-                    v -= range;
-                }
-                if v < min {
-                    v += range;
-                }
-                v
-            }
-            OverflowBehavior::Sat | OverflowBehavior::Fail => value.max(min).min(max),
-        }
-    } else {
-        let max = (1i64 << bits) - 1;
-        match overflow {
-            OverflowBehavior::Wrap => {
-                let range = 1i64 << bits;
-                ((value % range) + range) % range
-            }
-            OverflowBehavior::Sat | OverflowBehavior::Fail => value.max(0).min(max),
         }
     }
 }

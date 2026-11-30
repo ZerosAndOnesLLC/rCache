@@ -7,13 +7,11 @@
 //! * relative expiries are logged as absolute `PEXPIREAT` timestamps;
 //! * non-deterministic commands (`SPOP`, time-based rate limiting) are logged
 //!   as their effect (`SREM` of the popped members, a state snapshot);
-//! * `EVALSHA` is logged as `EVAL` with the script body, since the script
-//!   cache does not survive a restart.
+//! * scripts (`EVAL`, `EVALSHA`, `FCALL`) are logged as the write commands
+//!   they executed, as Redis 7 does.
 //!
 //! Must be called with the store lock held, right after the command ran, and
 //! never mutates the database (no lazy expiry, LRU touches or version bumps).
-
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 
@@ -69,29 +67,18 @@ fn upper(arg: &Bytes) -> String {
     String::from_utf8_lossy(arg).to_ascii_uppercase()
 }
 
-/// Convert a monotonic deadline to Unix milliseconds.
-pub fn instant_to_unix_ms(at: Instant) -> u64 {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let now = Instant::now();
-    if at >= now {
-        now_ms + (at - now).as_millis() as u64
-    } else {
-        now_ms.saturating_sub((now - at).as_millis() as u64)
-    }
-}
-
 /// Entry that leaves `key`'s expiry exactly as it is now: `PEXPIREAT` with an
-/// absolute time, `PERSIST`, or nothing if the key does not exist.
+/// absolute time, `PERSIST`, or `DEL` if the command removed the key (an
+/// expiry already in the past deletes it).
 fn expiry_state(db: &Database, key: &Bytes) -> Option<Vec<Bytes>> {
-    db.peek(key)?;
+    if db.peek(key).is_none() {
+        return Some(vec![b("DEL"), key.clone()]);
+    }
     Some(match db.get_expire(key) {
         Some(at) => vec![
             b("PEXPIREAT"),
             key.clone(),
-            Bytes::from(instant_to_unix_ms(at).to_string()),
+            Bytes::from(crate::storage::clock::instant_to_unix_ms(at).to_string()),
         ],
         None => vec![b("PERSIST"), key.clone()],
     })
@@ -116,6 +103,53 @@ fn state_snapshot(db: &Database, key: &Bytes) -> Vec<Vec<Bytes>> {
     out
 }
 
+/// XADD/XTRIM as Redis propagates them: the ID actually generated replaces
+/// `*`/`ms-*`, and an approximate trim (`~`, possibly with `LIMIT`) becomes
+/// an exact `MAXLEN = <resulting length>`, since how much `~` trims depends
+/// on the node layout at the time.
+fn stream_trim_entry(args: &[Bytes], added_id: Option<&Bytes>, db: &Database) -> Vec<Bytes> {
+    let key = &args[1];
+    let mut out = vec![args[0].clone(), key.clone()];
+    let mut trim: Option<(Bytes, Bytes, bool)> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if added_id.is_some() && args[i].as_ref() == b"*" {
+            break;
+        }
+        match upper(&args[i]).as_str() {
+            "NOMKSTREAM" if added_id.is_some() => out.push(args[i].clone()),
+            "MAXLEN" | "MINID" if i + 1 < args.len() => {
+                let mut j = i + 1;
+                let approx = args[j].as_ref() == b"~";
+                if (approx || args[j].as_ref() == b"=") && j + 1 < args.len() {
+                    j += 1;
+                }
+                trim = Some((args[i].clone(), args[j].clone(), approx));
+                i = j;
+            }
+            "LIMIT" if i + 1 < args.len() => i += 1,
+            _ => break,
+        }
+        i += 1;
+    }
+    if let Some((strategy, threshold, approx)) = trim {
+        if approx {
+            let len = match db.peek(key) {
+                Some(crate::storage::RedisObject::Stream(s)) => s.len(),
+                _ => 0,
+            };
+            out.extend([b("MAXLEN"), b("="), Bytes::from(len.to_string())]);
+        } else {
+            out.extend([strategy, b("="), threshold]);
+        }
+    }
+    if let Some(id) = added_id {
+        out.push(id.clone());
+        out.extend_from_slice(args.get(i + 1..).unwrap_or_default());
+    }
+    out
+}
+
 fn has_expiry_option(args: &[Bytes], from: usize) -> bool {
     args.iter()
         .skip(from)
@@ -130,6 +164,11 @@ pub fn aof_entries(
     result: &RespValue,
     db: &Database,
 ) -> Vec<Vec<Bytes>> {
+    // Scripts are logged as the writes they performed (even if the script
+    // failed after writing), never as the script itself.
+    if matches!(cmd, "EVAL" | "EVALSHA" | "FCALL") {
+        return crate::scripting_engine::take_effects();
+    }
     if matches!(result, RespValue::Error(_)) || args.len() < 2 {
         return if matches!(result, RespValue::Error(_)) {
             Vec::new()
@@ -242,17 +281,12 @@ pub fn aof_entries(
         // Depends on wall-clock time: log the resulting state.
         "RATELIMIT.CHECK" | "RATELIMIT.ACQUIRE" | "RATELIMIT.RESET" => state_snapshot(db, key),
 
-        // The script cache does not survive restarts.
-        "EVALSHA" => {
-            match super::super::command::scripting::cached_script(&String::from_utf8_lossy(key)) {
-                Some(body) => {
-                    let mut eval = vec![b("EVAL"), Bytes::from(body)];
-                    eval.extend_from_slice(&args[2..]);
-                    vec![eval]
-                }
-                None => Vec::new(),
-            }
-        }
+        // Auto-generated IDs and approximate trims are not deterministic.
+        "XADD" => match result {
+            RespValue::BulkString(id) => vec![stream_trim_entry(args, Some(id), db)],
+            _ => Vec::new(),
+        },
+        "XTRIM" => vec![stream_trim_entry(args, None, db)],
 
         // Only write when storing their result.
         "SORT" | "GEORADIUS" | "GEORADIUSBYMEMBER" => {
@@ -281,7 +315,7 @@ pub fn aof_entries(
 mod tests {
     use super::*;
     use crate::storage::RedisObject;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn args(parts: &[&str]) -> Vec<Bytes> {
         parts.iter().map(|s| Bytes::from(s.to_string())).collect()
@@ -319,8 +353,8 @@ mod tests {
             &db,
         );
         assert_eq!(names(&e), vec!["PEXPIREAT"]);
-        let at: u64 = std::str::from_utf8(&e[0][2]).unwrap().parse().unwrap();
-        let now = instant_to_unix_ms(Instant::now());
+        let at: i64 = std::str::from_utf8(&e[0][2]).unwrap().parse().unwrap();
+        let now = crate::storage::clock::now_unix_ms();
         assert!(at > now + 95_000 && at <= now + 100_000);
 
         let e = aof_entries(
@@ -364,6 +398,68 @@ mod tests {
         );
         assert_eq!(e[0], args(&["RESTORE", "k", "0", "payload", "REPLACE"]));
         assert_eq!(e[1], args(&["PERSIST", "k"]));
+    }
+
+    fn stream_db(len: u64) -> Database {
+        let mut db = Database::new();
+        let mut s = crate::storage::types::StreamData::new();
+        for ms in 1..=len {
+            s.append(
+                crate::storage::types::StreamId { ms, seq: 0 },
+                vec![(Bytes::from("f"), Bytes::from("v"))],
+            )
+            .unwrap();
+        }
+        db.set(Bytes::from("x"), RedisObject::Stream(s));
+        db
+    }
+
+    #[test]
+    fn xadd_logs_generated_id_and_exact_trim() {
+        let db = stream_db(3);
+        let id = RespValue::bulk_string(Bytes::from("3-0"));
+        let e = aof_entries(
+            "XADD",
+            &args(&["XADD", "x", "MAXLEN", "~", "1", "LIMIT", "5", "*", "f", "v"]),
+            &id,
+            &db,
+        );
+        assert_eq!(
+            e,
+            vec![args(&["XADD", "x", "MAXLEN", "=", "3", "3-0", "f", "v"])]
+        );
+        let e = aof_entries(
+            "XADD",
+            &args(&["XADD", "x", "NOMKSTREAM", "MINID", "2", "3-*", "f", "v"]),
+            &id,
+            &db,
+        );
+        assert_eq!(
+            e,
+            vec![args(&[
+                "XADD",
+                "x",
+                "NOMKSTREAM",
+                "MINID",
+                "=",
+                "2",
+                "3-0",
+                "f",
+                "v"
+            ])]
+        );
+    }
+
+    #[test]
+    fn approximate_xtrim_is_logged_as_exact_length() {
+        let db = stream_db(2);
+        let e = aof_entries(
+            "XTRIM",
+            &args(&["XTRIM", "x", "MINID", "~", "9"]),
+            &RespValue::integer(0),
+            &db,
+        );
+        assert_eq!(e, vec![args(&["XTRIM", "x", "MAXLEN", "=", "2"])]);
     }
 
     #[test]

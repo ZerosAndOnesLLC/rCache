@@ -1,14 +1,15 @@
+use super::encoding::{self, HashValue, ListValue, SetValue};
 use bytes::Bytes;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 /// Internal Redis data types.
 #[derive(Debug, Clone)]
 pub enum RedisObject {
     String(Bytes),
-    List(VecDeque<Bytes>),
-    Set(HashSet<Bytes>),
-    Hash(HashMap<Bytes, Bytes>),
+    List(ListValue),
+    Set(SetValue),
+    Hash(HashValue),
     SortedSet(SortedSetData),
     Stream(StreamData),
     Json(serde_json::Value),
@@ -27,64 +28,16 @@ impl RedisObject {
         }
     }
 
-    pub fn encoding_name(&self) -> &'static str {
+    /// The encoding `OBJECT ENCODING` reports. `raw_string` marks a string
+    /// last written by a command that leaves it unencoded in Redis.
+    pub fn encoding_name(&self, raw_string: bool) -> &'static str {
         match self {
-            RedisObject::String(b) => {
-                if std::str::from_utf8(b)
-                    .ok()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .is_some()
-                {
-                    "int"
-                } else if b.len() <= 44 {
-                    "embstr"
-                } else {
-                    "raw"
-                }
-            }
-            RedisObject::List(l) => {
-                if l.len() <= 128 {
-                    "listpack"
-                } else {
-                    "quicklist"
-                }
-            }
-            RedisObject::Set(s) => {
-                let all_ints = s.iter().all(|v| {
-                    std::str::from_utf8(v)
-                        .ok()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .is_some()
-                });
-                if all_ints && s.len() <= 512 {
-                    "intset"
-                } else if s.len() <= 128 {
-                    "listpack"
-                } else {
-                    "hashtable"
-                }
-            }
-            RedisObject::Hash(h) => {
-                if h.len() <= 128 {
-                    "listpack"
-                } else {
-                    "hashtable"
-                }
-            }
-            RedisObject::SortedSet(z) => {
-                if z.members.len() <= 128 {
-                    "listpack"
-                } else {
-                    "skiplist"
-                }
-            }
-            RedisObject::Stream(s) => {
-                if s.entries.len() <= 128 {
-                    "listpack"
-                } else {
-                    "stream"
-                }
-            }
+            RedisObject::String(b) => encoding::string_encoding(b, raw_string),
+            RedisObject::List(l) => l.encoding(),
+            RedisObject::Set(s) => s.encoding(),
+            RedisObject::Hash(h) => h.encoding(),
+            RedisObject::SortedSet(z) => encoding::zset_encoding(z.hw_len, z.hw_elem),
+            RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
         }
     }
@@ -153,6 +106,10 @@ fn estimate_json_size(v: &serde_json::Value) -> usize {
 pub struct SortedSetData {
     pub members: HashMap<Bytes, f64>,
     pub scores: BTreeSet<ScoreKey>,
+    /// Largest cardinality ever reached (or announced by a size hint).
+    pub hw_len: u32,
+    /// Longest member ever added.
+    pub hw_elem: u32,
 }
 
 /// A key for the score-ordered BTreeSet: (score, member) for unique ordering.
@@ -190,7 +147,27 @@ impl SortedSetData {
         Self {
             members: HashMap::new(),
             scores: BTreeSet::new(),
+            hw_len: 0,
+            hw_elem: 0,
         }
+    }
+
+    /// ZADD's size hint: the number of elements and longest member in the
+    /// command, applied before they are added.
+    pub fn size_hint(&mut self, count: usize, max_member_len: usize) {
+        self.hw_len = self.hw_len.max(u32::try_from(count).unwrap_or(u32::MAX));
+        self.hw_elem = self
+            .hw_elem
+            .max(u32::try_from(max_member_len).unwrap_or(u32::MAX));
+    }
+
+    /// Forget the history: the encoding is decided by the content alone, as
+    /// for a freshly built destination (ZUNIONSTORE, ZRANGESTORE, ...).
+    pub fn reset_encoding(&mut self) {
+        self.hw_len = 0;
+        self.hw_elem = 0;
+        let max_member = self.members.keys().map(|m| m.len()).max().unwrap_or(0);
+        self.size_hint(self.members.len(), max_member);
     }
 
     /// Add or update a member. Returns true if the member was newly inserted.
@@ -203,7 +180,13 @@ impl SortedSetData {
             self.scores.insert(ScoreKey { score, member });
             false
         } else {
+            self.hw_elem = self
+                .hw_elem
+                .max(u32::try_from(member.len()).unwrap_or(u32::MAX));
             self.scores.insert(ScoreKey { score, member });
+            self.hw_len = self
+                .hw_len
+                .max(u32::try_from(self.members.len()).unwrap_or(u32::MAX));
             true
         }
     }
@@ -254,17 +237,17 @@ impl SortedSetData {
         let start = if start < 0 {
             (len + start).max(0)
         } else {
-            start.min(len)
-        } as usize;
+            start
+        };
         let stop = if stop < 0 {
-            (len + stop).max(0)
+            len + stop
         } else {
             stop.min(len - 1)
-        } as usize;
-
-        if start > stop {
+        };
+        if start > stop || start >= len {
             return vec![];
         }
+        let (start, stop) = (start as usize, stop as usize);
 
         self.scores
             .iter()
@@ -383,11 +366,37 @@ impl fmt::Display for StreamId {
     }
 }
 
+/// A stream. Entries live in `entries` (live entries only); `nodes` mirrors
+/// Redis's radix tree of listpack nodes so that node-granular behaviour
+/// (approximate trimming, `XINFO` node counts) matches Redis.
 #[derive(Debug, Clone)]
 pub struct StreamData {
     pub entries: BTreeMap<StreamId, Vec<(Bytes, Bytes)>>,
     pub last_id: StreamId,
-    pub groups: HashMap<Bytes, ConsumerGroup>,
+    pub groups: BTreeMap<Bytes, ConsumerGroup>,
+    /// Number of entries ever added to the stream.
+    pub entries_added: u64,
+    /// Largest ID ever deleted with XDEL (tombstone).
+    pub max_deleted_entry_id: StreamId,
+    /// First live entry ID as recorded by Redis (0-0 when empty).
+    pub first_id: StreamId,
+    /// Listpack nodes keyed by their master entry ID.
+    pub nodes: BTreeMap<StreamId, StreamNode>,
+}
+
+/// Bookkeeping for one listpack node of a stream.
+#[derive(Debug, Clone)]
+pub struct StreamNode {
+    /// Fields of the master entry (the first entry added to the node).
+    pub master_fields: Vec<Bytes>,
+    /// Live entries in the node.
+    pub live: u64,
+    /// Entries flagged as deleted but still physically in the node.
+    pub deleted: u64,
+    /// Encoded size of all entries appended to the node (listpack bytes).
+    pub entries_bytes: usize,
+    /// ID of the last entry appended to the node (live or deleted).
+    pub last_id: StreamId,
 }
 
 impl StreamData {
@@ -395,7 +404,11 @@ impl StreamData {
         Self {
             entries: BTreeMap::new(),
             last_id: StreamId::zero(),
-            groups: HashMap::new(),
+            groups: BTreeMap::new(),
+            entries_added: 0,
+            max_deleted_entry_id: StreamId::zero(),
+            first_id: StreamId::zero(),
+            nodes: BTreeMap::new(),
         }
     }
 
@@ -416,19 +429,29 @@ impl StreamData {
     }
 }
 
+/// `SCG_INVALID_ENTRIES_READ`: the group's read counter is unknown.
+pub const INVALID_ENTRIES_READ: i64 = -1;
+
 #[derive(Debug, Clone)]
 pub struct ConsumerGroup {
     pub last_delivered: StreamId,
+    /// Logical read counter (`entries_read`), or [`INVALID_ENTRIES_READ`].
+    pub entries_read: i64,
     pub pel: BTreeMap<StreamId, PendingEntry>,
-    pub consumers: HashMap<Bytes, ConsumerData>,
+    pub consumers: BTreeMap<Bytes, ConsumerData>,
 }
 
 impl ConsumerGroup {
     pub fn new(last_delivered: StreamId) -> Self {
+        Self::with_entries_read(last_delivered, INVALID_ENTRIES_READ)
+    }
+
+    pub fn with_entries_read(last_delivered: StreamId, entries_read: i64) -> Self {
         Self {
             last_delivered,
+            entries_read,
             pel: BTreeMap::new(),
-            consumers: HashMap::new(),
+            consumers: BTreeMap::new(),
         }
     }
 }
@@ -442,6 +465,19 @@ pub struct PendingEntry {
 
 #[derive(Debug, Clone)]
 pub struct ConsumerData {
-    pub pel: HashSet<StreamId>,
+    pub pel: BTreeSet<StreamId>,
+    /// Last time the consumer attempted an interaction (ms).
     pub seen_time: u64,
+    /// Last successful interaction (ms), or -1 if never.
+    pub active_time: i64,
+}
+
+impl ConsumerData {
+    pub fn new(now: u64) -> Self {
+        Self {
+            pel: BTreeSet::new(),
+            seen_time: now,
+            active_time: -1,
+        }
+    }
 }

@@ -5,8 +5,11 @@ pub mod compression;
 mod config;
 mod hex;
 mod http;
+mod memory;
+mod notification;
 pub mod persistence;
 mod protocol;
+mod runtime_config;
 pub mod scripting_engine;
 mod server;
 mod storage;
@@ -25,6 +28,16 @@ async fn main() {
         .init();
 
     let config = Config::from_args();
+    runtime_config::init(&config);
+    // requirepass is the default user's password; `user` directives and the
+    // ACL file are applied after it (they may redefine the default user).
+    if let Some(pass) = config.requirepass.as_deref() {
+        command::acl::set_default_password(Some(pass));
+    }
+    if let Err(e) = command::acl::init(&config.acl) {
+        eprintln!("ACL configuration error: {}", e);
+        std::process::exit(1);
+    }
     tracing::info!("Starting rCache on {}:{}", config.bind, config.port);
 
     let store = load_on_startup(&config);

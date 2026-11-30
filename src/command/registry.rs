@@ -18,9 +18,50 @@ impl<'a> CommandContext<'a> {
     pub fn db(&mut self) -> &mut crate::storage::Database {
         self.store.db_mut(self.db_index)
     }
+
+    /// Record a keyspace notification for `key` in the current database.
+    #[inline]
+    pub fn notify(&mut self, class: u32, event: &'static str, key: &Bytes) {
+        self.store.db_mut(self.db_index).notify(class, event, key);
+    }
 }
 
 type CommandHandler = fn(&mut CommandContext) -> RespValue;
+
+/// Run a command while client-side caching records changes: a read-only
+/// command's own key changes are dropped (only lazy expiry counts), and the
+/// keys it reads are remembered for a tracking client. As in Redis, the
+/// read-only script commands are not tracked themselves, only the commands
+/// they call.
+fn run_tracked(
+    ctx: &mut CommandContext,
+    run: impl FnOnce(&mut CommandContext) -> RespValue,
+) -> RespValue {
+    let readonly = super::command_info::is_readonly(&ctx.args);
+    if !readonly {
+        return run(ctx);
+    }
+    let read_keys = if ctx.store.tracks_reads() {
+        let name = String::from_utf8_lossy(&ctx.args[0]).to_ascii_uppercase();
+        if matches!(name.as_str(), "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO") {
+            None
+        } else {
+            super::command_info::get_keys(&ctx.args)
+                .ok()
+                .map(|keys| keys.into_iter().map(|(k, _)| k).collect::<Vec<_>>())
+                .filter(|keys| !keys.is_empty())
+        }
+    } else {
+        None
+    };
+    let mark = ctx.store.tracking_mark();
+    let result = run(ctx);
+    ctx.store.discard_explicit_changes(mark);
+    if let Some(keys) = read_keys {
+        ctx.store.record_tracked_read(keys);
+    }
+    result
+}
 
 struct CommandEntry {
     handler: CommandHandler,
@@ -30,14 +71,21 @@ struct CommandEntry {
 
 pub struct CommandRegistry {
     commands: HashMap<String, CommandEntry>,
+    arities: HashMap<String, i32>,
 }
 
 impl CommandRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
             commands: HashMap::new(),
+            arities: HashMap::new(),
         };
         registry.register_all();
+        registry.arities = registry
+            .commands
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.arity))
+            .collect();
         registry
     }
 
@@ -47,37 +95,69 @@ impl CommandRegistry {
     }
 
     pub fn execute(&self, ctx: &mut CommandContext) -> RespValue {
-        if ctx.args.is_empty() {
-            return RespValue::error("ERR empty command");
+        match self.lookup(&ctx.args) {
+            Ok(entry) => {
+                // Key misses of write commands emit no `keymiss` (only
+                // checked while that event class is enabled).
+                let write = crate::notification::enabled(crate::notification::KEY_MISS)
+                    && crate::persistence::propagate::is_write_command(
+                        &String::from_utf8_lossy(&ctx.args[0]).to_ascii_uppercase(),
+                    );
+                if crate::storage::tracking_log::active() {
+                    return run_tracked(ctx, |ctx| {
+                        crate::notification::with_write_lookups(write, || (entry.handler)(ctx))
+                    });
+                }
+                crate::notification::with_write_lookups(write, || (entry.handler)(ctx))
+            }
+            Err(e) => e,
         }
+    }
 
-        let cmd_name = String::from_utf8_lossy(&ctx.args[0]).to_uppercase();
+    /// Check that a command exists and has a valid number of arguments,
+    /// without running it (MULTI uses this to reject commands at queue time).
+    pub fn validate(&self, args: &[Bytes]) -> Result<(), RespValue> {
+        self.lookup(args).map(|_| ())
+    }
 
-        let entry = match self.commands.get(&cmd_name) {
-            Some(e) => e,
-            None => return RespValue::error(format!("ERR unknown command '{}'", cmd_name)),
+    fn lookup(&self, args: &[Bytes]) -> Result<&CommandEntry, RespValue> {
+        let Some(name) = args.first() else {
+            return Err(RespValue::error("ERR empty command"));
         };
-
-        // Check arity
-        let argc = ctx.args.len() as i32;
-        if entry.arity > 0 && argc != entry.arity {
-            return RespValue::wrong_arity(&cmd_name.to_lowercase());
+        let cmd_name = String::from_utf8_lossy(name).to_uppercase();
+        let Some(entry) = self.commands.get(&cmd_name) else {
+            // Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
+            let mut msg = format!(
+                "ERR unknown command '{}', with args beginning with: ",
+                String::from_utf8_lossy(&name[..name.len().min(128)])
+            );
+            for arg in args.iter().skip(1) {
+                if msg.len() >= 128 {
+                    break;
+                }
+                msg.push_str(&format!(
+                    "'{}' ",
+                    String::from_utf8_lossy(&arg[..arg.len().min(128)])
+                ));
+            }
+            return Err(RespValue::error(msg));
+        };
+        let argc = args.len() as i32;
+        if (entry.arity > 0 && argc != entry.arity) || (entry.arity < 0 && argc < -entry.arity) {
+            return Err(RespValue::wrong_arity(&cmd_name.to_lowercase()));
         }
-        if entry.arity < 0 && argc < -entry.arity {
-            return RespValue::wrong_arity(&cmd_name.to_lowercase());
-        }
-
-        (entry.handler)(ctx)
+        Ok(entry)
     }
 
-    #[allow(dead_code)] // public registry introspection API
-    pub fn command_count(&self) -> usize {
-        self.commands.len()
+    /// Registered command names (upper case) and their arity, for COMMAND.
+    pub fn arities(&self) -> &HashMap<String, i32> {
+        &self.arities
     }
 
-    #[allow(dead_code)] // public registry introspection API
-    pub fn command_names(&self) -> Vec<String> {
-        self.commands.keys().cloned().collect()
+    /// Arity of a registered command (`name` in upper case): positive =
+    /// exact argument count, negative = minimum.
+    pub fn arity(&self, name: &str) -> Option<i32> {
+        self.commands.get(name).map(|e| e.arity)
     }
 
     fn register_all(&mut self) {
@@ -211,8 +291,8 @@ impl CommandRegistry {
             super::sorted_set::cmd_zrevrangebyscore,
             -4,
         );
-        self.register("ZRANK", super::sorted_set::cmd_zrank, 3);
-        self.register("ZREVRANK", super::sorted_set::cmd_zrevrank, 3);
+        self.register("ZRANK", super::sorted_set::cmd_zrank, -3);
+        self.register("ZREVRANK", super::sorted_set::cmd_zrevrank, -3);
         self.register("ZPOPMIN", super::sorted_set::cmd_zpopmin, -2);
         self.register("ZPOPMAX", super::sorted_set::cmd_zpopmax, -2);
         self.register("ZRANDMEMBER", super::sorted_set::cmd_zrandmember, -2);
@@ -222,8 +302,8 @@ impl CommandRegistry {
         self.register("ZLEXCOUNT", super::sorted_set::cmd_zlexcount, 4);
 
         // === Sort ===
-        self.register("SORT", super::keys::cmd_sort, -2);
-        self.register("SORT_RO", super::keys::cmd_sort, -2);
+        self.register("SORT", super::sort::cmd_sort, -2);
+        self.register("SORT_RO", super::sort::cmd_sort_ro, -2);
 
         // === ACL commands ===
         self.register("ACL", super::acl::cmd_acl, -2);
@@ -251,13 +331,13 @@ impl CommandRegistry {
         self.register("XDEL", super::stream::cmd_xdel, -3);
         self.register("XTRIM", super::stream::cmd_xtrim, -4);
         self.register("XREAD", super::stream::cmd_xread, -4);
-        self.register("XINFO", super::stream::cmd_xinfo, -3);
+        self.register("XINFO", super::stream::cmd_xinfo, -2);
         self.register("XGROUP", super::stream::cmd_xgroup, -2);
         self.register("XREADGROUP", super::stream::cmd_xreadgroup, -7);
         self.register("XACK", super::stream::cmd_xack, -4);
         self.register("XPENDING", super::stream::cmd_xpending, -3);
         self.register("XCLAIM", super::stream::cmd_xclaim, -6);
-        self.register("XAUTOCLAIM", super::stream::cmd_xautoclaim, -7);
+        self.register("XAUTOCLAIM", super::stream::cmd_xautoclaim, -6);
 
         // === Blocking list ops (non-blocking stubs) ===
         self.register("BLPOP", super::list::cmd_blpop, -3);
@@ -332,21 +412,21 @@ impl CommandRegistry {
         self.register("UNSUBSCRIBE", super::stubs::cmd_unsubscribe_stub, -1);
         self.register("PSUBSCRIBE", super::stubs::cmd_psubscribe_stub, -2);
         self.register("PUNSUBSCRIBE", super::stubs::cmd_punsubscribe_stub, -1);
-        self.register("PUBLISH", super::stubs::cmd_publish_stub, 3);
+        self.register("PUBLISH", super::stubs::cmd_publish, 3);
         self.register("PUBSUB", super::stubs::cmd_pubsub_stub, -2);
         self.register("QUIT", super::stubs::cmd_quit_stub, 1);
 
         // === Deprecated aliases (Group 2) ===
-        self.register("HMSET", super::hash::cmd_hset, -4);
+        self.register("HMSET", super::hash::cmd_hmset, -4);
         self.register("RPOPLPUSH", super::list::cmd_rpoplpush, 3);
         self.register("BRPOPLPUSH", super::list::cmd_brpoplpush, 4);
         self.register("HSTRLEN", super::hash::cmd_hstrlen, 3);
-        self.register("GEORADIUS", super::stubs::cmd_georadius, -6);
-        self.register("GEORADIUSBYMEMBER", super::stubs::cmd_georadiusbymember, -5);
-        self.register("GEORADIUS_RO", super::stubs::cmd_georadius, -6);
+        self.register("GEORADIUS", super::geo::cmd_georadius, -6);
+        self.register("GEORADIUSBYMEMBER", super::geo::cmd_georadiusbymember, -5);
+        self.register("GEORADIUS_RO", super::geo::cmd_georadius_ro, -6);
         self.register(
             "GEORADIUSBYMEMBER_RO",
-            super::stubs::cmd_georadiusbymember,
+            super::geo::cmd_georadiusbymember_ro,
             -5,
         );
 
@@ -378,7 +458,7 @@ impl CommandRegistry {
         self.register("SSUBSCRIBE", super::stubs::cmd_ssubscribe_stub, -2);
         self.register("SUNSUBSCRIBE", super::stubs::cmd_sunsubscribe_stub, -1);
         self.register("COMMANDLOG", super::stubs::cmd_commandlog, -2);
-        self.register("PFDEBUG", super::stubs::cmd_pfdebug, -1);
+        self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, -3);
         self.register("PFSELFTEST", super::stubs::cmd_pfselftest, 1);
         self.register("FAILOVER", super::stubs::cmd_failover, -1);
         self.register("SYNC", super::stubs::cmd_sync, 1);

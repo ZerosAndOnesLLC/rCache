@@ -1,4 +1,5 @@
 use super::db::Database;
+use super::tracking_log::{self, Change};
 use bytes::Bytes;
 
 /// Maximum size of the eviction pool for LFU.
@@ -12,7 +13,22 @@ pub struct Store {
     /// Eviction pool for LFU: (key, counter, db_index), kept sorted so the
     /// worst candidate (lowest counter) can be efficiently popped.
     lfu_eviction_pool: Vec<(Bytes, u8, usize)>,
+    /// Modification count at the last save (see `dirty`).
+    saved_modifications: u64,
+    /// Delivers PUBLISH from command handlers (scripts, EXEC); set by the
+    /// server. Returns the number of receivers.
+    publisher: Option<Publisher>,
+    /// Client-side caching: changes and reads in execution order, gathered
+    /// from the databases (see `tracking_log`).
+    tracking_log: Vec<Change>,
+    /// The command now running belongs to a tracking client whose reads
+    /// are remembered.
+    track_reads: bool,
 }
+
+/// Publishes a message on a channel, returning the number of receivers.
+/// Publishes `(channel, message, shard)`; `shard` selects SPUBLISH.
+pub type Publisher = std::sync::Arc<dyn Fn(&Bytes, &Bytes, bool) -> i64 + Send + Sync>;
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -30,7 +46,30 @@ impl Store {
             databases,
             last_save: 0,
             lfu_eviction_pool: Vec::with_capacity(EVICTION_POOL_SIZE),
+            saved_modifications: 0,
+            publisher: None,
+            tracking_log: Vec::new(),
+            track_reads: false,
         }
+    }
+
+    /// Route PUBLISH run by command handlers to the server's subscribers.
+    pub fn set_publisher(&mut self, publisher: Publisher) {
+        self.publisher = Some(publisher);
+    }
+
+    /// PUBLISH: deliver to subscribers, returning how many received it.
+    pub fn publish(&self, channel: &Bytes, message: &Bytes) -> i64 {
+        self.publisher
+            .as_ref()
+            .map_or(0, |p| p(channel, message, false))
+    }
+
+    /// SPUBLISH: deliver to shard-channel subscribers.
+    pub fn spublish(&self, channel: &Bytes, message: &Bytes) -> i64 {
+        self.publisher
+            .as_ref()
+            .map_or(0, |p| p(channel, message, true))
     }
 
     pub fn db(&self, index: usize) -> &Database {
@@ -69,6 +108,28 @@ impl Store {
         out
     }
 
+    /// Take the keyspace notifications recorded since the last call, in the
+    /// order they happened, as (db_index, event, key).
+    pub fn take_events(&mut self) -> Vec<crate::notification::Event> {
+        if !crate::notification::may_have_events() {
+            return Vec::new();
+        }
+        let mut tagged: Vec<(u64, crate::notification::Event)> = Vec::new();
+        let mut dbs_with_events = 0;
+        for (i, db) in self.databases.iter_mut().enumerate() {
+            let events = db.take_events();
+            if !events.is_empty() {
+                dbs_with_events += 1;
+                tagged.extend(events.into_iter().map(|(seq, ev, key)| (seq, (i, ev, key))));
+            }
+        }
+        // Events of one database are already in order.
+        if dbs_with_events > 1 {
+            tagged.sort_by_key(|(seq, _)| *seq);
+        }
+        tagged.into_iter().map(|(_, e)| e).collect()
+    }
+
     /// Drain recorded implicit removals as (db_index, keys) pairs.
     pub fn take_removed(&mut self) -> Vec<(usize, Vec<Bytes>)> {
         self.databases
@@ -79,6 +140,64 @@ impl Store {
                 (!keys.is_empty()).then_some((i, keys))
             })
             .collect()
+    }
+
+    /// Client-side caching: whether reads of the command about to run are
+    /// remembered for its (tracking) client.
+    pub fn set_track_reads(&mut self, on: bool) {
+        self.track_reads = on;
+    }
+
+    pub fn tracks_reads(&self) -> bool {
+        self.track_reads
+    }
+
+    /// Move the changes recorded by the databases into the store's log.
+    fn gather_tracking_changes(&mut self) {
+        for db in &mut self.databases {
+            for change in db.take_tracking_changes() {
+                tracking_log::push(&mut self.tracking_log, change);
+            }
+        }
+    }
+
+    /// Position in the tracking log (after gathering pending changes), for
+    /// `discard_explicit_changes`.
+    pub fn tracking_mark(&mut self) -> usize {
+        self.gather_tracking_changes();
+        self.tracking_log.len()
+    }
+
+    /// Forget client-caused key changes recorded since `mark`: a read-only
+    /// command changes nothing (it may only expire keys lazily).
+    pub fn discard_explicit_changes(&mut self, mark: usize) {
+        self.gather_tracking_changes();
+        if mark >= self.tracking_log.len() {
+            return;
+        }
+        let mut tail = self.tracking_log.split_off(mark);
+        tail.retain(|c| {
+            !matches!(
+                c,
+                Change::Key {
+                    implicit: false,
+                    ..
+                }
+            )
+        });
+        self.tracking_log.extend(tail);
+    }
+
+    /// Record keys read by the tracking client running the command.
+    pub fn record_tracked_read(&mut self, keys: Vec<Bytes>) {
+        self.gather_tracking_changes();
+        self.tracking_log.push(Change::Read(keys));
+    }
+
+    /// Take everything recorded for client-side caching, in order.
+    pub fn take_tracking_log(&mut self) -> Vec<Change> {
+        self.gather_tracking_changes();
+        std::mem::take(&mut self.tracking_log)
     }
 
     /// Swap two databases by index.
@@ -107,6 +226,38 @@ impl Store {
         self.databases.iter().map(|db| db.used_memory).sum()
     }
 
+    fn modifications(&self) -> u64 {
+        self.databases.iter().map(|db| db.stats().2).sum()
+    }
+
+    /// Changes since the last successful save (INFO rdb_changes_since_last_save).
+    pub fn dirty(&self) -> u64 {
+        self.modifications()
+            .saturating_sub(self.saved_modifications)
+    }
+
+    /// Record a successful save: resets `dirty`.
+    pub fn mark_saved(&mut self, unix_secs: u64) {
+        self.last_save = unix_secs;
+        self.saved_modifications = self.modifications();
+    }
+
+    /// CONFIG RESETSTAT: reset per-database counters.
+    pub fn reset_stats(&mut self) {
+        for db in &mut self.databases {
+            db.reset_stats();
+        }
+    }
+
+    /// Totals across databases: (hits, misses, expired, evicted).
+    pub fn key_stats(&self) -> (u64, u64, u64, u64) {
+        self.databases.iter().fold((0, 0, 0, 0), |acc, db| {
+            let (h, m, _) = db.stats();
+            let (x, e) = db.expired_and_evicted();
+            (acc.0 + h, acc.1 + m, acc.2 + x, acc.3 + e)
+        })
+    }
+
     /// Check if memory limit is exceeded and try to evict keys.
     /// Returns Ok(()) if under limit or eviction succeeded, Err if OOM and noeviction.
     pub fn check_memory_limit(
@@ -120,14 +271,15 @@ impl Store {
         if maxmemory == 0 {
             return Ok(());
         }
-        let used = self.total_used_memory();
-        if used <= maxmemory {
+        // Real allocated bytes (see crate::memory); evicting a key frees its
+        // memory immediately, so the loop observes progress.
+        if crate::memory::used() <= maxmemory {
             return Ok(());
         }
 
         // Try to evict until under limit
         let mut attempts = 0;
-        while self.total_used_memory() > maxmemory && attempts < 100 {
+        while crate::memory::used() > maxmemory && attempts < 100 {
             attempts += 1;
             if !self.evict_one(policy, samples, lfu_log_factor, lfu_decay_time) {
                 return Err(());
@@ -162,7 +314,7 @@ impl Store {
                     }
                     let keys = db.all_keys();
                     if let Some(key) = keys.choose(&mut rng) {
-                        db.remove_implicit(key);
+                        db.evict(key);
                         return true;
                     }
                 }
@@ -175,7 +327,7 @@ impl Store {
                         continue;
                     }
                     if let Some(key) = vkeys.choose(&mut rng) {
-                        db.remove_implicit(key);
+                        db.evict(key);
                         return true;
                     }
                 }
@@ -220,7 +372,7 @@ impl Store {
         }
 
         if let Some(key) = best_key {
-            self.databases[best_db].remove_implicit(&key);
+            self.databases[best_db].evict(&key);
             true
         } else {
             false
@@ -259,7 +411,7 @@ impl Store {
         }
 
         if let Some(key) = best_key {
-            self.databases[best_db].remove_implicit(&key);
+            self.databases[best_db].evict(&key);
             true
         } else {
             false
@@ -338,7 +490,7 @@ impl Store {
 
         // Verify the key still exists before removing
         if db_idx < self.databases.len() && self.databases[db_idx].lfu_of(&key).is_some() {
-            self.databases[db_idx].remove_implicit(&key);
+            self.databases[db_idx].evict(&key);
             true
         } else {
             // Key was already removed; stale pool entry

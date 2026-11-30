@@ -22,16 +22,20 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
   `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
 - **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
-- **Pub/Sub** — channels and patterns, RESP3 push messages
+- **Pub/Sub** — channels, patterns and sharded channels (SSUBSCRIBE/SPUBLISH), RESP3 push messages
 - **Persistence** — RDB snapshots and an append-only file (AOF) with `always`, `everysec` and `no`
   fsync policies. AOF replay runs through the normal command handlers, logs expiries as absolute
   times, applies `MULTI`/`EXEC` blocks atomically and tolerates a truncated tail. `BGREWRITEAOF`
   compacts the file; `WAITAOF` waits for durable writes
 - **Key migration** — `DUMP`, `RESTORE`, `MIGRATE` (between rCache instances)
 - **Memory limits and eviction** — LRU, LFU, random and TTL-based policies
-- **Lua scripting and functions** — `EVAL`/`EVALSHA` (sandboxed Lua 5.4), `FUNCTION LOAD`/`FCALL`
-- **ACL** — per-user command, key-pattern and channel permissions
-- **Client-side caching** — `CLIENT TRACKING` with invalidation messages
+- **Lua scripting and functions** — `EVAL`/`EVALSHA`/`FUNCTION`/`FCALL` on sandboxed Lua 5.1 (as in Redis) with
+  globals protection, script flags, `cjson`/`cmsgpack`/`bit`/`struct`, and effects-based AOF logging
+- **ACL** — Redis 7.2 ACL semantics: users, selectors, every command category (`+@all`,
+  `-@dangerous`, ...), subcommand rules (`-config|set`), read/write key patterns (`%R~`/`%W~`),
+  channel patterns, `ACL LOG`/`DRYRUN`/`LOAD`/`SAVE`, and an ACL file. Permission checks use
+  precomputed per-user command bitmaps
+- **Client-side caching** — `CLIENT TRACKING` (default, REDIRECT, BCAST with prefixes, OPTIN/OPTOUT, NOLOOP) with RESP3 push or RESP2 `__redis__:invalidate` invalidation messages
 - **TLS** — built in via rustls, no OpenSSL dependency
 - **HTTP API** — REST endpoints for keys and commands, plus Prometheus metrics at `/metrics`
 - **Observability** — `MONITOR`, `SLOWLOG`, per-command latency statistics
@@ -87,6 +91,10 @@ each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 | `--tls-key-file` | (none) | TLS private key (PEM) |
 | `--slowlog-log-slower-than` | `10000` | Slow log threshold in microseconds (`-1` disables) |
 | `--slowlog-max-len` | `128` | Slow log length |
+| `--aclfile` | (none) | ACL file for `ACL LOAD` / `ACL SAVE`, loaded at startup |
+| `--user` | (none) | A user, as in a redis.conf `user` line: `--user "alice on >pw ~app:* +@read"` (repeatable; not with `--aclfile`) |
+| `--acl-pubsub-default` | `resetchannels` | Channel permissions of new users: `resetchannels` or `allchannels` |
+| `--acllog-max-len` | `128` | `ACL LOG` length |
 
 ## HTTP API
 
@@ -111,7 +119,8 @@ When a password or ACL users are configured, send `Authorization: Bearer <passwo
   not to or from Redis
 - Replication and cluster mode are not implemented yet (the commands are accepted for client
   compatibility); see the roadmap
-- Lua scripts run on Lua 5.4 rather than Redis's Lua 5.1
+- A script still running after 5 seconds is aborted (Redis instead replies `BUSY` to other clients
+  until `SCRIPT KILL`); the Lua debugger (`SCRIPT DEBUG`) is not implemented
 - When several clients block on one key, every element goes to exactly one client, but service
   order is not strictly first-come-first-served
 

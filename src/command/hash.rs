@@ -1,8 +1,8 @@
 use super::registry::CommandContext;
+use crate::notification as notify;
 use crate::protocol::RespValue;
-use crate::storage::RedisObject;
+use crate::storage::{HashValue, RedisObject};
 use bytes::Bytes;
-use std::collections::HashMap;
 
 /// Upper bound on the magnitude of a negative HRANDFIELD `count` (the
 /// with-duplicates form), preventing an unbounded allocation.
@@ -11,30 +11,45 @@ const MAX_RAND_COUNT: u64 = 1_000_000;
 fn ensure_hash<'a>(
     ctx: &'a mut CommandContext,
     key: &Bytes,
-) -> Result<&'a mut HashMap<Bytes, Bytes>, RespValue> {
+) -> Result<&'a mut HashValue, RespValue> {
     match ctx
         .db()
-        .get_or_insert_with(key, || RedisObject::Hash(HashMap::new()))
+        .get_or_insert_with(key, || RedisObject::Hash(HashValue::new()))
     {
         RedisObject::Hash(h) => Ok(h),
         _ => Err(RespValue::wrong_type()),
     }
 }
 
-fn cleanup_empty_hash(ctx: &mut CommandContext, key: &Bytes) {
+/// Delete `key` if it holds an empty hash. Returns true if it was deleted.
+fn cleanup_empty_hash(ctx: &mut CommandContext, key: &Bytes) -> bool {
     let db = ctx.db();
     if let Some(RedisObject::Hash(h)) = db.get(key)
         && h.is_empty()
     {
         db.remove(key);
+        return true;
     }
+    false
 }
 
 pub fn cmd_hset(ctx: &mut CommandContext) -> RespValue {
+    hset_generic(ctx, "hset")
+}
+
+/// HMSET: HSET that replies OK.
+pub fn cmd_hmset(ctx: &mut CommandContext) -> RespValue {
+    match hset_generic(ctx, "hmset") {
+        RespValue::Integer(_) => RespValue::ok(),
+        other => other,
+    }
+}
+
+fn hset_generic(ctx: &mut CommandContext, name: &str) -> RespValue {
     let key = ctx.args[1].clone();
     let pairs: Vec<Bytes> = ctx.args[2..].to_vec();
     if !pairs.len().is_multiple_of(2) {
-        return RespValue::wrong_arity("hset");
+        return RespValue::wrong_arity(name);
     }
 
     let hash = match ensure_hash(ctx, &key) {
@@ -51,6 +66,9 @@ pub fn cmd_hset(ctx: &mut CommandContext) -> RespValue {
         }
     }
 
+    // Redis counts every field written.
+    ctx.db().record_changes((pairs.len() / 2) as u64);
+    ctx.notify(notify::HASH, "hset", &key);
     RespValue::integer(added)
 }
 
@@ -64,11 +82,14 @@ pub fn cmd_hsetnx(ctx: &mut CommandContext) -> RespValue {
         Err(e) => return e,
     };
 
-    if let std::collections::hash_map::Entry::Vacant(e) = hash.entry(field) {
-        e.insert(value);
-        RespValue::integer(1)
-    } else {
+    // Redis checks the argument lengths for conversion before the lookup.
+    hash.note_elem_len(field.len().max(value.len()));
+    if hash.contains_key(&field) {
         RespValue::integer(0)
+    } else {
+        hash.insert(field, value);
+        ctx.notify(notify::HASH, "hset", &key);
+        RespValue::integer(1)
     }
 }
 
@@ -118,7 +139,13 @@ pub fn cmd_hdel(ctx: &mut CommandContext) -> RespValue {
                     removed += 1;
                 }
             }
-            cleanup_empty_hash(ctx, &key);
+            ctx.db().record_changes(removed as u64);
+            if removed > 0 {
+                ctx.notify(notify::HASH, "hdel", &key);
+            }
+            if cleanup_empty_hash(ctx, &key) {
+                ctx.notify(notify::GENERIC, "del", &key);
+            }
             RespValue::integer(removed)
         }
         Some(_) => RespValue::wrong_type(),
@@ -221,10 +248,14 @@ pub fn cmd_hincrby(ctx: &mut CommandContext) -> RespValue {
 
     let new_val = match current.checked_add(delta) {
         Some(v) => v,
-        None => return RespValue::error("ERR increment or decrement would overflow"),
+        None => {
+            cleanup_empty_hash(ctx, &key);
+            return RespValue::error("ERR increment or decrement would overflow");
+        }
     };
 
     hash.insert(field, Bytes::from(new_val.to_string()));
+    ctx.notify(notify::HASH, "hincrby", &key);
     RespValue::integer(new_val)
 }
 
@@ -232,7 +263,8 @@ pub fn cmd_hincrbyfloat(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     let field = ctx.args[2].clone();
     let delta = match super::parse::float(&ctx.args[3]) {
-        Some(v) => v,
+        Some(v) if v.is_finite() => v,
+        Some(_) => return RespValue::error("ERR value is NaN or Infinity"),
         None => return RespValue::error("ERR value is not a valid float"),
     };
 
@@ -244,18 +276,20 @@ pub fn cmd_hincrbyfloat(ctx: &mut CommandContext) -> RespValue {
     let current: f64 = match hash.get(&field) {
         Some(v) => match std::str::from_utf8(v).ok().and_then(|s| s.parse().ok()) {
             Some(n) => n,
-            None => return RespValue::error("ERR hash value is not a valid float"),
+            None => return RespValue::error("ERR hash value is not a float"),
         },
         None => 0.0,
     };
 
     let new_val = current + delta;
     if new_val.is_infinite() || new_val.is_nan() {
+        cleanup_empty_hash(ctx, &key);
         return RespValue::error("ERR increment would produce NaN or Infinity");
     }
 
-    let s = format!("{}", new_val);
+    let s = super::parse::format_human_float(new_val);
     hash.insert(field, Bytes::from(s.clone()));
+    ctx.notify(notify::HASH, "hincrbyfloat", &key);
     RespValue::bulk_string(Bytes::from(s))
 }
 

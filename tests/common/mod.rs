@@ -20,10 +20,19 @@ impl Server {
     }
 
     pub fn spawn_with_args(extra: &[&str]) -> Self {
+        Self::spawn_in(None, extra)
+    }
+
+    /// Spawn with `dir` (when given) as the working directory, which is where
+    /// relative persistence files such as `--dbfilename` live.
+    pub fn spawn_in(dir: Option<&std::path::Path>, extra: &[&str]) -> Self {
         let port = pick_port();
         let bin = env!("CARGO_BIN_EXE_rcache");
 
         let mut cmd = Command::new(bin);
+        if let Some(dir) = dir {
+            cmd.current_dir(dir);
+        }
         cmd.arg("--port")
             .arg(port.to_string())
             .arg("--bind")
@@ -32,19 +41,19 @@ impl Server {
             cmd.arg(a);
         }
         let mut child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .expect("failed to spawn rcache binary");
 
-        // The child's stderr must be drained continuously, otherwise a full
+        // The child's stdout (where the server logs) must be drained continuously, otherwise a full
         // pipe will block the server. Spawn a background reader that signals
         // when "Listening on" appears and then keeps the pipe drained for the
         // lifetime of the child.
-        let stderr = child.stderr.take().expect("piped stderr");
+        let stdout = child.stdout.take().expect("piped stdout");
         let (tx, rx) = mpsc::channel::<()>();
         std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
+            let reader = BufReader::new(stdout);
             let mut signalled = false;
             for line in reader.lines().map_while(Result::ok) {
                 if !signalled && line.contains("Listening on") {

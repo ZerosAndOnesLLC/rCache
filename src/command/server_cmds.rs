@@ -3,6 +3,9 @@ use crate::protocol::RespValue;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn cmd_ping(ctx: &mut CommandContext) -> RespValue {
+    if ctx.args.len() > 2 {
+        return RespValue::wrong_arity("ping");
+    }
     if ctx.args.len() > 1 {
         RespValue::bulk_string(ctx.args[1].clone())
     } else {
@@ -169,48 +172,61 @@ pub fn cmd_client(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-/// CONFIG command dispatcher.
+/// CONFIG GET pattern [pattern ...] / CONFIG SET name value [name value ...]
+/// / CONFIG RESETSTAT / CONFIG REWRITE, backed by the runtime configuration.
 pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
-    if ctx.args.len() < 2 {
-        return RespValue::error("ERR wrong number of arguments for 'config' command");
-    }
-
-    let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
+    let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_ascii_uppercase();
+    let rc = crate::runtime_config::get();
     match subcmd.as_str() {
-        "GET" => {
-            if ctx.args.len() < 3 {
-                return RespValue::wrong_arity("config|get");
+        "GET" if ctx.args.len() >= 3 => {
+            let patterns: Vec<String> = ctx.args[2..]
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).to_string())
+                .collect();
+            let mut out = Vec::new();
+            for (name, value) in rc.get_matching(&patterns) {
+                out.push(RespValue::bulk_string(bytes::Bytes::from(name)));
+                out.push(RespValue::bulk_string(bytes::Bytes::from(value)));
             }
-            let param = String::from_utf8_lossy(&ctx.args[2]).to_lowercase();
-            match param.as_str() {
-                "notify-keyspace-events" => RespValue::array(vec![
-                    RespValue::bulk_string(bytes::Bytes::from("notify-keyspace-events")),
-                    RespValue::bulk_string(bytes::Bytes::new()),
-                ]),
-                "save" => RespValue::array(vec![
-                    RespValue::bulk_string(bytes::Bytes::from("save")),
-                    RespValue::bulk_string(bytes::Bytes::new()),
-                ]),
-                "appendonly" => RespValue::array(vec![
-                    RespValue::bulk_string(bytes::Bytes::from("appendonly")),
-                    RespValue::bulk_string(bytes::Bytes::from("no")),
-                ]),
-                _ => RespValue::array(vec![]),
+            RespValue::array(out)
+        }
+        "SET" if ctx.args.len() >= 4 && ctx.args.len().is_multiple_of(2) => {
+            let pairs: Vec<(String, String)> = ctx.args[2..]
+                .chunks(2)
+                .map(|kv| {
+                    (
+                        String::from_utf8_lossy(&kv[0]).to_string(),
+                        String::from_utf8_lossy(&kv[1]).to_string(),
+                    )
+                })
+                .collect();
+            match rc.set(&pairs) {
+                Ok(()) => RespValue::ok(),
+                Err(e) => RespValue::error(e),
             }
         }
-        "SET" => {
-            if ctx.args.len() < 4 {
-                return RespValue::wrong_arity("config|set");
-            }
-            // Returning OK without applying changes misled operators who thought
-            // their parameter took effect. Be honest until SET is wired into a
-            // mutable runtime config. Restart with CLI flags to change values.
-            RespValue::error(
-                "ERR CONFIG SET is not supported in rCache; restart with the matching CLI flag",
-            )
+        // Handled by the connection, which owns the statistics.
+        "RESETSTAT" if ctx.args.len() == 2 => RespValue::ok(),
+        // rCache has no config file to rewrite.
+        "REWRITE" if ctx.args.len() == 2 => {
+            RespValue::error("ERR The server is running without a config file")
         }
-        "RESETSTAT" => RespValue::ok(),
-        "REWRITE" => RespValue::ok(),
+        "HELP" => RespValue::array(
+            [
+                "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "GET <pattern>",
+                "    Return parameters matching the glob-like <pattern> and their values.",
+                "SET <directive> <value>",
+                "    Set the configuration <directive> to <value>.",
+                "RESETSTAT",
+                "    Reset statistics reported by the INFO command.",
+                "REWRITE",
+                "    Rewrite the configuration file.",
+            ]
+            .iter()
+            .map(|s| RespValue::simple_string(*s))
+            .collect(),
+        ),
         _ => RespValue::error(format!(
             "ERR unknown subcommand or wrong number of arguments for 'config|{}'",
             subcmd.to_lowercase()
@@ -225,13 +241,32 @@ pub fn cmd_slowlog(ctx: &mut CommandContext) -> RespValue {
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "SLOWLOG",
+            &[
+                "GET [<count>]",
+                "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
+                "    Entries are made of:",
+                "    id, timestamp, time in microseconds, arguments array, client IP and port,",
+                "    client name",
+                "LEN",
+                "    Return the length of the slowlog.",
+                "RESET",
+                "    Reset the slowlog.",
+            ],
+        ),
         "GET" => {
-            let count = if ctx.args.len() >= 3 {
-                String::from_utf8_lossy(&ctx.args[2])
-                    .parse::<usize>()
-                    .unwrap_or(128)
-            } else {
-                128
+            // Default 10 entries; -1 means all.
+            let count = match ctx.args.get(2).map(super::parse::int) {
+                None => 10,
+                Some(Some(-1)) => usize::MAX,
+                Some(Some(n)) if n >= 0 => n as usize,
+                Some(Some(_)) => {
+                    return RespValue::error("ERR count should be greater than or equal to -1");
+                }
+                Some(None) => {
+                    return RespValue::error("ERR value is not an integer or out of range");
+                }
             };
             if let Ok(log) = GLOBAL_SLOWLOG.lock() {
                 let entries: Vec<RespValue> = log
@@ -299,6 +334,22 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
     }
     let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
     match subcmd.as_str() {
+        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
+            "MEMORY",
+            &[
+                "DOCTOR",
+                "    Return memory problems reports.",
+                "MALLOC-STATS",
+                "    Return internal statistics report from the memory allocator.",
+                "PURGE",
+                "    Attempt to purge dirty pages for reclamation by the allocator.",
+                "STATS",
+                "    Return information about the memory usage of the server.",
+                "USAGE <key> [SAMPLES <count>]",
+                "    Return memory in bytes used by <key> and its value. Nested values are",
+                "    sampled up to <count> times (default: 5, 0 means sample all).",
+            ],
+        ),
         "USAGE" => {
             if ctx.args.len() < 3 {
                 return RespValue::wrong_arity("memory|usage");

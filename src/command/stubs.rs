@@ -1,6 +1,5 @@
 use super::registry::CommandContext;
 use crate::protocol::RespValue;
-use bytes::Bytes;
 
 // ============================================================
 // Group 1: Connection-level command stubs
@@ -48,8 +47,10 @@ pub fn cmd_punsubscribe_stub(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR PUNSUBSCRIBE handled at connection level")
 }
 
-pub fn cmd_publish_stub(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR PUBLISH handled at connection level")
+/// PUBLISH channel message
+pub fn cmd_publish(ctx: &mut CommandContext) -> RespValue {
+    let (channel, message) = (ctx.args[1].clone(), ctx.args[2].clone());
+    RespValue::integer(ctx.store.publish(&channel, &message))
 }
 
 pub fn cmd_pubsub_stub(_ctx: &mut CommandContext) -> RespValue {
@@ -80,9 +81,10 @@ pub fn cmd_waitaof(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR WAITAOF is not allowed inside MULTI")
 }
 
-/// SPUBLISH channel message - sharded pub/sub stub
-pub fn cmd_spublish(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::integer(0)
+/// SPUBLISH shardchannel message
+pub fn cmd_spublish(ctx: &mut CommandContext) -> RespValue {
+    let (channel, message) = (ctx.args[1].clone(), ctx.args[2].clone());
+    RespValue::integer(ctx.store.spublish(&channel, &message))
 }
 
 /// SSUBSCRIBE - sharded subscribe stub
@@ -112,11 +114,6 @@ pub fn cmd_commandlog(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-/// PFDEBUG - stub returning OK
-pub fn cmd_pfdebug(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::ok()
-}
-
 /// PFSELFTEST - stub returning OK
 pub fn cmd_pfselftest(_ctx: &mut CommandContext) -> RespValue {
     RespValue::ok()
@@ -135,47 +132,4 @@ pub fn cmd_sync(_ctx: &mut CommandContext) -> RespValue {
 /// NAMESPACE - handled at connection level
 pub fn cmd_namespace_stub(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR NAMESPACE handled at connection level")
-}
-
-/// GEORADIUS key lng lat radius unit [options] - deprecated, wraps GEOSEARCH
-pub fn cmd_georadius(ctx: &mut CommandContext) -> RespValue {
-    if ctx.args.len() < 6 {
-        return RespValue::wrong_arity("georadius");
-    }
-    let mut new_args = vec![
-        Bytes::from("GEOSEARCH"),
-        ctx.args[1].clone(),
-        Bytes::from("FROMLONLAT"),
-        ctx.args[2].clone(),
-        ctx.args[3].clone(),
-        Bytes::from("BYRADIUS"),
-        ctx.args[4].clone(),
-        ctx.args[5].clone(),
-    ];
-    for arg in &ctx.args[6..] {
-        new_args.push(arg.clone());
-    }
-    ctx.args = new_args;
-    super::geo::cmd_geosearch(ctx)
-}
-
-/// GEORADIUSBYMEMBER key member radius unit [options] - deprecated, wraps GEOSEARCH
-pub fn cmd_georadiusbymember(ctx: &mut CommandContext) -> RespValue {
-    if ctx.args.len() < 5 {
-        return RespValue::wrong_arity("georadiusbymember");
-    }
-    let mut new_args = vec![
-        Bytes::from("GEOSEARCH"),
-        ctx.args[1].clone(),
-        Bytes::from("FROMMEMBER"),
-        ctx.args[2].clone(),
-        Bytes::from("BYRADIUS"),
-        ctx.args[3].clone(),
-        ctx.args[4].clone(),
-    ];
-    for arg in &ctx.args[5..] {
-        new_args.push(arg.clone());
-    }
-    ctx.args = new_args;
-    super::geo::cmd_geosearch(ctx)
 }

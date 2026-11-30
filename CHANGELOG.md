@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+### Features
+- **Keyspace notifications** — `CONFIG SET notify-keyspace-events` now publishes
+  `__keyspace@<db>__:<key>` / `__keyevent@<db>__:<event>` messages with the
+  event names, classes and order of Redis 7.2, including `new`, `expired`,
+  `evicted` and `keymiss`. Disabled by default at no cost.
+
+- **ACL with Redis 7.2 semantics** — the ACL was rewritten to follow Redis's
+  `acl.c`. Command categories come from Redis's command table (so `+@all`,
+  `-@dangerous`, `+@read` cover every command and subcommand), rules apply in
+  order, subcommand rules (`-command|docs`), first-arg rules (`+select|0`),
+  selectors, `%R~`/`%W~` key permissions checked per key spec, pattern-aware
+  channel permissions, `ACL GETUSER`/`LIST` with Redis's canonical rule
+  strings, `ACL LOG`, `ACL DRYRUN`, `ACL LOAD`/`SAVE` with `--aclfile`,
+  `--user`, `--acl-pubsub-default`, `--acllog-max-len` and the
+  `acl_access_denied_*` INFO counters. rCache-only commands get categories
+  (`@json`, `@bloom`, `@cms`, `@topk`, `@ratelimit`, plus read/write and
+  fast/slow). Checks run on precomputed per-user command bitmaps; a user with
+  `+@all ~* &*` (the default user) skips them entirely.
+
+- **Sharded pub/sub** — `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH` and
+  `PUBSUB SHARDCHANNELS`/`SHARDNUMSUB` work as on a single Redis node
+  (`smessage` deliveries, separate subscription counts, `ssub=` in CLIENT
+  LIST, `pubsubshard_channels` in INFO, ACL channel rules apply).
+- **Redis test-suite scripts** — `scripts/redis-suite/` runs the Redis 7.2 Tcl
+  suite against rCache, including units the harness must start itself (ACL).
+
+- **`CONFIG SET port` / `bind` at runtime** — rCache listens on the new
+  address before applying anything (a failure, e.g. a port in use, changes
+  nothing); existing connections stay open. `bind` accepts Redis's
+  space-separated list with optional `-addr` entries.
+
+### Security fixes
+- Category rules granted or denied almost nothing: `+@all` allowed no
+  commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,
+  `SHUTDOWN`, `FLUSHALL`, and `-command|docs` style rules were not
+  understood. All of these now behave as in Redis.
+- Key permissions are checked for every key of every command (and with the
+  read/write split of its key specs), in scripts, in `MULTI` (again at `EXEC`)
+  and when a blocked command is woken up; `SORT ... BY/GET` patterns require
+  read access to all keys.
+- Deleting a user (`ACL DELUSER`, `ACL LOAD`) disconnects its clients;
+  revoking channel permissions disconnects affected subscribers.
+- `requirepass` no longer bypasses the ACL: it sets the default user's
+  password, so disabling or changing the default user takes effect for
+  `AUTH`, `HELLO` and the HTTP API.
+- Clients that have not authenticated are limited to 10 arguments of up to
+  16 KB per request, as in Redis.
+
+### Fixes
+- Script errors raised by `return redis.call(...)` now end with
+  ` script: <sha>, on @user_script:<line>.` like Redis, and EVAL errors name
+  the script by its bare SHA1 (was `f_<sha>`).
+- Out of memory, only commands Redis flags DENYOOM are refused (plus
+  queuing inside MULTI), so `DEL`, `UNLINK` and reads keep working to recover
+  memory; previously every write, including `DEL`, was refused. SUBSCRIBE
+  family commands are now refused too, as in Redis.
+- Pub/sub subscription counts and disconnect cleanup no longer scan every
+  channel on the server.
+- `AUTH` with too many arguments is a syntax error; `AUTH <password>` with no
+  password configured returns Redis's error text. `HELLO` applies only the
+  last `AUTH`/`SETNAME` option, sets the name only after authentication and
+  rejects unknown options. `RESET` returns the client to the default user.
+- `COMMAND GETKEYS` follows Redis's key extraction for `BITFIELD`,
+  `GEORADIUS*` (last `STORE` wins), `XREAD`/`XREADGROUP` (a group or consumer
+  named `STREAMS`) and `MIGRATE ... AUTH/AUTH2 ... KEYS`.
+- `CONFIG GET notify-keyspace-events` returns the normalized form (`KA` → `AK`).
+- (P)SUBSCRIBE / (P)UNSUBSCRIBE confirmations are delivered under
+  `CLIENT REPLY OFF|SKIP`, also in RESP2, as in Redis 7.2.
+- `DEL` of a logically expired key returns 0 (the key expires instead).
+
 ## 0.12.0 (2026-11-30)
 
 First release published with prebuilt binaries. Highlights: real blocking

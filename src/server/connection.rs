@@ -9,9 +9,10 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use super::SharedState;
+use super::pubsub::SubKind;
+use super::tracking::{TrackingOptions, TrackingPush};
 use crate::command::CommandContext;
-use crate::protocol::{Parser, RespValue};
-use crate::storage::db::glob_match;
+use crate::protocol::RespValue;
 
 /// Maximum size of a connection's unprocessed query buffer. A single bulk
 /// argument may be up to 512 MB (the parser's `MAX_BULK_LEN`), so this ceiling
@@ -25,6 +26,12 @@ const MAX_QUERY_BUFFER: usize = 1024 * 1024 * 1024;
 /// slow-loris shapes. A fully idle, authenticated client with an empty buffer
 /// (a normal pooled connection) is left alone.
 const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Query buffer: initial/basic size and the size above which it is shrunk
+/// back once drained (Redis PROTO_IOBUF_LEN / PROTO_RESIZE_THRESHOLD).
+const QUERY_BUF_BASE: usize = 16 * 1024;
+const QUERY_BUF_RESIZE_THRESHOLD: usize = 32 * 1024;
+/// An empty query buffer is released after this much idle time.
+const QUERY_BUF_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A stream that may or may not be TLS-wrapped.
 pub enum MaybeTls {
@@ -79,13 +86,16 @@ pub struct Connection {
     db_index: usize,
     authenticated: bool,
     auth_username: String,
+    /// The ACL definition of `auth_username`, refreshed when users change.
+    acl_user: crate::command::acl::UserHandle,
     buffer: BytesMut,
-    client_name: Option<String>,
     // RESP protocol version (2 or 3)
     resp_version: u8,
     // Pub/Sub state
     subscribed_channels: HashSet<Bytes>,
     subscribed_patterns: HashSet<Bytes>,
+    /// Shard channels (SSUBSCRIBE); counted separately from the others.
+    subscribed_shard: HashSet<Bytes>,
     pubsub_rx: Option<mpsc::UnboundedReceiver<RespValue>>,
     pubsub_tx: Option<mpsc::UnboundedSender<RespValue>>,
     // Transaction state
@@ -93,12 +103,17 @@ pub struct Connection {
     tx_queue: Vec<Vec<Bytes>>,
     tx_error: bool,
     watch_keys: Vec<(Bytes, Option<u64>)>,
-    // Client-side caching
-    tracking_enabled: bool,
-    tracked_keys: HashSet<Bytes>,
-    tracking_tx: Option<mpsc::UnboundedSender<RespValue>>,
-    #[allow(dead_code)] // receiver kept on Connection for future tracking-channel reads
-    tracking_rx: Option<mpsc::UnboundedReceiver<RespValue>>,
+    // Client-side caching: options while tracking is on, the CLIENT CACHING
+    // flag for the next command or transaction, and the message channel
+    // (also used by clients redirecting to this one).
+    tracking: Option<TrackingOptions>,
+    tracking_caching: bool,
+    tracking_tx: mpsc::UnboundedSender<TrackingPush>,
+    tracking_rx: mpsc::UnboundedReceiver<TrackingPush>,
+    // Tracking messages for this client produced by its own command, written
+    // before (eviction ahead of the command) and after the reply.
+    pushes_before: Vec<RespValue>,
+    pushes_after: Vec<RespValue>,
     // Multi-tenancy namespace
     namespace: Option<String>,
     // Peer IP, used for per-IP AUTH brute-force backoff that survives reconnects.
@@ -109,6 +124,152 @@ pub struct Connection {
     monitoring: bool,
     // AOF offset just past this client's last logged write (for WAITAOF).
     last_aof_offset: u64,
+    // Set by QUIT (and CLIENT KILL of this client): close after the reply.
+    close_after_reply: bool,
+    // This client's entry in the shared client registry.
+    handle: Arc<super::clients::ClientHandle>,
+    // CLIENT REPLY ON|OFF|SKIP.
+    reply_mode: ReplyMode,
+    // Suppress the reply of the command being processed (CLIENT REPLY OFF/SKIP).
+    suppress_reply: bool,
+    /// The current command was refused before running (rejected_calls).
+    rejected: bool,
+    /// Statistics from commands the current command's scripts ran.
+    script_stats: Vec<(
+        crate::scripting_engine::stats::ScriptStats,
+        std::collections::HashMap<String, u64>,
+    )>,
+    // Execution time of the last run of the current command, excluding time
+    // spent blocked (set by run_command).
+    last_exec_us: Option<u64>,
+    // The query buffer was trimmed while idle; skip bulk pre-sizing until
+    // more data is read.
+    qbuf_trimmed: bool,
+}
+
+/// CLIENT REPLY state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyMode {
+    On,
+    Off,
+    /// Suppress the next reply only.
+    Skip,
+}
+
+/// Commands a CLIENT PAUSE WRITE holds back: writes and anything that may
+/// propagate (PUBLISH, PFCOUNT, scripts not flagged `no-writes`).
+fn pausable_on_write_pause(cmd: &str, args: &[Bytes]) -> bool {
+    match cmd {
+        "PFCOUNT" | "PUBLISH" | "SPUBLISH" => true,
+        "EVAL" => !script_is_read_only(args.get(1).map(|b| &b[..]).unwrap_or_default()),
+        "EVALSHA" => args
+            .get(1)
+            .and_then(|sha| {
+                crate::scripting_engine::eval::cached_script_read_only(&String::from_utf8_lossy(
+                    sha,
+                ))
+            })
+            .is_none_or(|read_only| !read_only),
+        "FCALL" => args
+            .get(1)
+            .and_then(|f| {
+                crate::scripting_engine::functions::function_read_only(&String::from_utf8_lossy(f))
+            })
+            .is_none_or(|read_only| !read_only),
+        "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => false,
+        _ => crate::persistence::propagate::is_write_command(cmd),
+    }
+}
+
+/// For a partially received command whose last bulk header (`$N\r\n`)
+/// announces more data than is buffered, the number of bytes still missing.
+fn pending_bulk_bytes(buf: &[u8]) -> Option<usize> {
+    const MAX_PREALLOC: usize = 512 * 1024 * 1024;
+    let header_start = buf.iter().rposition(|&b| b == b'$')?;
+    let rest = &buf[header_start + 1..];
+    let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+    let len: usize = std::str::from_utf8(&rest[..line_end]).ok()?.parse().ok()?;
+    let have = rest.len() - (line_end + 2);
+    (len <= MAX_PREALLOC && have < len + 2).then(|| len + 2 - have)
+}
+
+/// A script whose `#!lua` shebang declares `flags=no-writes`.
+fn script_is_read_only(body: &[u8]) -> bool {
+    let first_line = body.split(|&b| b == b'\n').next().unwrap_or_default();
+    first_line.starts_with(b"#!")
+        && String::from_utf8_lossy(first_line)
+            .split_whitespace()
+            .any(|tok| {
+                tok.strip_prefix("flags=")
+                    .is_some_and(|f| f.split(',').any(|x| x == "no-writes"))
+            })
+}
+
+const INVALID_CLIENT_NAME: &str =
+    "ERR Client names cannot contain spaces, newlines or special characters.";
+
+/// Redis allows printable ASCII without spaces in client names and library info.
+fn valid_client_name(name: &str) -> bool {
+    name.bytes().all(|b| (b'!'..=b'~').contains(&b))
+}
+
+/// The command name as Redis shows it in CLIENT LIST `cmd=`: lowercase, with
+/// the subcommand for container commands (`client|list`).
+fn command_label(args: &[Bytes]) -> String {
+    let Some(first) = args.first() else {
+        return "NULL".into();
+    };
+    let name = String::from_utf8_lossy(first).to_lowercase();
+    const CONTAINERS: &[&str] = &[
+        "acl", "client", "cluster", "command", "config", "debug", "function", "latency", "memory",
+        "module", "object", "pubsub", "script", "slowlog", "xgroup", "xinfo",
+    ];
+    match args.get(1) {
+        Some(sub) if CONTAINERS.contains(&name.as_str()) => {
+            format!("{}|{}", name, String::from_utf8_lossy(sub).to_lowercase())
+        }
+        _ => name,
+    }
+}
+
+/// Local socket address and descriptor of an accepted connection, for
+/// CLIENT LIST (`laddr`, `fd`).
+pub struct LocalEnd {
+    addr: String,
+    fd: i64,
+}
+
+impl LocalEnd {
+    pub fn of(socket: &TcpStream) -> Self {
+        Self {
+            addr: socket
+                .local_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
+            fd: raw_fd(socket),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn raw_fd(socket: &TcpStream) -> i64 {
+    use std::os::fd::AsRawFd;
+    socket.as_raw_fd() as i64
+}
+
+#[cfg(not(unix))]
+fn raw_fd(_socket: &TcpStream) -> i64 {
+    -1
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // Also covers connections ending on an I/O error.
+        if self.tracking.is_some() {
+            self.state.tracking().disable(self.client_id);
+        }
+        self.state.clients.unregister(self.client_id);
+    }
 }
 
 impl Connection {
@@ -117,10 +278,23 @@ impl Connection {
         state: Arc<SharedState>,
         client_id: u64,
         peer_addr: Option<std::net::SocketAddr>,
+        local: LocalEnd,
     ) -> Self {
-        let authenticated = state.config.requirepass.is_none();
-        let (tx, rx) = mpsc::unbounded_channel();
+        // Like Redis, a new client is authenticated as the default user when
+        // that user is enabled and needs no password.
+        let authenticated = crate::command::acl::default_user_open();
         let (tracking_tx, tracking_rx) = mpsc::unbounded_channel();
+        let handle = Arc::new(
+            super::clients::ClientHandle::new(
+                client_id,
+                peer_addr.map(|a| a.to_string()).unwrap_or_default(),
+                local.addr,
+                local.fd,
+            )
+            .with_push_sender(tracking_tx.clone()),
+        );
+        state.clients.register(Arc::clone(&handle));
+        let (tx, rx) = mpsc::unbounded_channel();
         Self {
             stream,
             state,
@@ -128,40 +302,54 @@ impl Connection {
             db_index: 0,
             authenticated,
             auth_username: "default".to_string(),
-            buffer: BytesMut::with_capacity(4096),
-            client_name: None,
+            acl_user: crate::command::acl::UserHandle::new("default"),
+            buffer: BytesMut::with_capacity(QUERY_BUF_BASE),
             resp_version: 2,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
+            subscribed_shard: HashSet::new(),
             pubsub_rx: Some(rx),
             pubsub_tx: Some(tx),
             in_multi: false,
             tx_queue: Vec::new(),
             tx_error: false,
             watch_keys: Vec::new(),
-            tracking_enabled: false,
-            tracked_keys: HashSet::new(),
-            tracking_tx: Some(tracking_tx),
-            tracking_rx: Some(tracking_rx),
+            tracking: None,
+            tracking_caching: false,
+            tracking_tx,
+            tracking_rx,
+            pushes_before: Vec::new(),
+            pushes_after: Vec::new(),
             namespace: None,
             peer_ip: peer_addr.map(|a| a.ip()),
             peer_addr: peer_addr.map(|a| a.to_string()).unwrap_or_default(),
             monitoring: false,
             last_aof_offset: 0,
+            close_after_reply: false,
+            handle,
+            reply_mode: ReplyMode::On,
+            suppress_reply: false,
+            rejected: false,
+            script_stats: Vec::new(),
+            last_exec_us: None,
+            qbuf_trimmed: false,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
-            let in_pubsub = self.monitoring
-                || !self.subscribed_channels.is_empty()
-                || !self.subscribed_patterns.is_empty();
+            let in_pubsub = self.monitoring || self.in_pubsub_mode();
 
             if in_pubsub {
                 // In pub/sub mode: select between incoming commands and pub/sub messages
                 let mut pubsub_rx = self.pubsub_rx.take().unwrap();
 
                 tokio::select! {
+                    _ = self.handle.killed() => {
+                        self.pubsub_rx = Some(pubsub_rx);
+                        self.cleanup_pubsub().await;
+                        return Ok(());
+                    }
                     result = self.stream.read_buf(&mut self.buffer) => {
                         self.pubsub_rx = Some(pubsub_rx);
                         let n = result?;
@@ -175,10 +363,17 @@ impl Connection {
                             self.cleanup_pubsub().await;
                             return Ok(());
                         }
-                        while let Some(response) = self.try_process_command().await? {
-                            let data = response.serialize();
-                            self.stream.write_all(&data).await?;
+                        while let Some(reply) = self.try_process_command().await? {
+                            self.write_reply(reply).await?;
+                            if self.close_after_reply || self.handle.is_killed() {
+                                self.cleanup_pubsub().await;
+                                return Ok(());
+                            }
                         }
+                    }
+                    Some(push) = self.tracking_rx.recv() => {
+                        self.pubsub_rx = Some(pubsub_rx);
+                        self.write_tracking_push(push).await?;
                     }
                     Some(msg) = pubsub_rx.recv() => {
                         self.pubsub_rx = Some(pubsub_rx);
@@ -197,9 +392,12 @@ impl Connection {
                 }
             } else {
                 // Normal mode: process commands from buffer first
-                while let Some(response) = self.try_process_command().await? {
-                    let data = response.serialize();
-                    self.stream.write_all(&data).await?;
+                while let Some(reply) = self.try_process_command().await? {
+                    self.write_reply(reply).await?;
+                    if self.close_after_reply || self.handle.is_killed() {
+                        self.cleanup_pubsub().await;
+                        return Ok(());
+                    }
                 }
 
                 // A command just processed (e.g. SUBSCRIBE) may have put us into
@@ -207,20 +405,47 @@ impl Connection {
                 // the pub/sub channel via select!, rather than blocking on the
                 // socket read below — otherwise a published message sits unread
                 // in pubsub_rx until the client happens to send more data.
-                if self.monitoring
-                    || !self.subscribed_channels.is_empty()
-                    || !self.subscribed_patterns.is_empty()
-                {
+                if self.monitoring || self.in_pubsub_mode() {
                     continue;
                 }
 
                 // Read more data from the socket, bounded by an idle timeout.
-                let n = match tokio::time::timeout(
-                    READ_IDLE_TIMEOUT,
-                    self.stream.read_buf(&mut self.buffer),
-                )
-                .await
-                {
+                self.manage_query_buffer();
+                self.report_query_buffer();
+                let can_release = (self.buffer.is_empty() && self.buffer.capacity() > 0)
+                    || self.buffer.capacity() - self.buffer.len() > QUERY_BUF_BASE;
+                let read = tokio::select! {
+                    r = tokio::time::timeout(READ_IDLE_TIMEOUT, self.stream.read_buf(&mut self.buffer)) => r,
+                    _ = self.handle.killed() => {
+                        // CLIENT KILL from another connection.
+                        self.cleanup_pubsub().await;
+                        return Ok(());
+                    }
+                    // Client-side caching message (invalidation, possibly
+                    // redirected here by another client).
+                    Some(push) = self.tracking_rx.recv() => {
+                        self.write_tracking_push(push).await?;
+                        continue;
+                    }
+                    // Idle with an empty buffer: release it (like Redis's
+                    // clientsCron), then keep waiting.
+                    _ = tokio::time::sleep(QUERY_BUF_IDLE_RELEASE), if can_release => {
+                        if self.buffer.is_empty() {
+                            self.buffer = BytesMut::new();
+                        } else {
+                            // Partial command: keep only what is buffered.
+                            let mut trimmed = BytesMut::with_capacity(self.buffer.len());
+                            trimmed.extend_from_slice(&self.buffer);
+                            self.buffer = trimmed;
+                            // Don't pre-size again until more data arrives.
+                            self.qbuf_trimmed = true;
+                        }
+                        self.report_query_buffer();
+                        continue;
+                    }
+                };
+                self.qbuf_trimmed = false;
+                let n = match read {
                     Ok(res) => res?,
                     Err(_) => {
                         // Idle timeout: reap slow/partial or pre-auth connections,
@@ -252,39 +477,159 @@ impl Connection {
         if self.monitoring {
             self.state.monitors.remove(self.client_id);
         }
-        let mut pubsub = self.state.pubsub.lock().await;
-        pubsub.remove_client(self.client_id);
-        drop(pubsub);
-        if self.tracking_enabled {
-            let mut tracking = self.state.tracking.lock().await;
-            tracking.remove_client(self.client_id);
+        self.state.pubsub().remove_client(self.client_id);
+        self.disable_tracking();
+        // No longer a redirect target: clients redirecting here learn the
+        // redirect is broken at their next invalidation.
+        self.state.clients.unregister(self.client_id);
+    }
+
+    /// Write a reply (if any) together with the tracking messages the
+    /// command produced for this client: those from evictions ahead of the
+    /// command first, the rest after the reply (as in Redis).
+    async fn write_reply(&mut self, reply: Option<RespValue>) -> std::io::Result<()> {
+        if self.pushes_before.is_empty() && self.pushes_after.is_empty() {
+            if let Some(response) = reply {
+                self.stream.write_all(&response.serialize()).await?;
+            }
+            return Ok(());
+        }
+        let mut out = Vec::new();
+        for push in std::mem::take(&mut self.pushes_before) {
+            out.extend_from_slice(&push.serialize());
+        }
+        if let Some(response) = reply {
+            out.extend_from_slice(&response.serialize());
+        }
+        for push in std::mem::take(&mut self.pushes_after) {
+            out.extend_from_slice(&push.serialize());
+        }
+        self.stream.write_all(&out).await
+    }
+
+    /// Write a tracking message from the channel, shaped for this client's
+    /// protocol (some messages are not deliverable in RESP2).
+    async fn write_tracking_push(&mut self, push: TrackingPush) -> std::io::Result<()> {
+        if let Some(frame) = push.render(self.resp_version, self.in_pubsub_mode()) {
+            self.stream.write_all(&frame.serialize()).await?;
+        }
+        Ok(())
+    }
+
+    /// Subscribed to any channel or pattern.
+    fn in_pubsub_mode(&self) -> bool {
+        !self.subscribed_channels.is_empty()
+            || !self.subscribed_patterns.is_empty()
+            || !self.subscribed_shard.is_empty()
+    }
+
+    /// Reads of the next command are remembered for this client: tracking
+    /// in default mode, unless OPTIN without CLIENT CACHING YES or OPTOUT
+    /// with CLIENT CACHING NO.
+    fn tracks_reads(&self) -> bool {
+        self.tracking.as_ref().is_some_and(|t| {
+            !t.bcast && !(t.optin && !self.tracking_caching) && !(t.optout && self.tracking_caching)
+        })
+    }
+
+    /// Turn what the command just did into tracking messages (see
+    /// `tracking::process`); this client's own are kept to be written with
+    /// the reply: after it, or before it when produced ahead of the command
+    /// (`executed` false).
+    fn process_tracking(&mut self, store: &mut crate::storage::Store, executed: bool) {
+        if !crate::storage::tracking_log::active() {
+            return;
+        }
+        let own = super::tracking::process(&self.state, store, Some(self.client_id));
+        for push in own {
+            if let Some(frame) = push.render(self.resp_version, self.in_pubsub_mode()) {
+                if executed {
+                    self.pushes_after.push(frame);
+                } else {
+                    self.pushes_before.push(frame);
+                }
+            }
         }
     }
 
+    /// Parse and run the next complete command in the buffer.
+    ///
+    /// Returns `Ok(None)` when no complete command is buffered, and
+    /// `Ok(Some(None))` when a command ran but its reply is suppressed
+    /// (CLIENT REPLY OFF / SKIP).
     async fn try_process_command(
         &mut self,
-    ) -> Result<Option<RespValue>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<Option<RespValue>>, Box<dyn std::error::Error + Send + Sync>> {
         if self.buffer.is_empty() {
             return Ok(None);
         }
 
-        match Parser::parse(&self.buffer) {
-            Ok((value, consumed)) => {
+        loop {
+            let (args, consumed) =
+                match crate::protocol::request::parse_client(&self.buffer, self.authenticated) {
+                    crate::protocol::request::Request::Incomplete => return Ok(None),
+                    crate::protocol::request::Request::Empty(n) => {
+                        // Empty line or zero-length multibulk: nothing to run.
+                        let _ = self.buffer.split_to(n);
+                        if self.buffer.is_empty() {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    crate::protocol::request::Request::Error(msg) => {
+                        // Redis replies and closes the connection: after a
+                        // protocol error the stream can't be resynchronised.
+                        self.buffer.clear();
+                        self.close_after_reply = true;
+                        return Ok(Some(Some(RespValue::error(format!(
+                            "ERR Protocol error: {}",
+                            msg
+                        )))));
+                    }
+                    crate::protocol::request::Request::Command(args, n) => (args, n),
+                };
+            {
+                // Query-buffer size while this command runs (CLIENT LIST qbuf).
+                self.report_query_buffer();
                 let _ = self.buffer.split_to(consumed);
 
-                // Extract command name for latency tracking
-                let cmd_name = match &value {
-                    RespValue::Array(items) if !items.is_empty() => match &items[0] {
-                        RespValue::BulkString(b) => String::from_utf8_lossy(b).to_uppercase(),
-                        other => other.to_string_lossy().to_uppercase(),
-                    },
-                    _ => "UNKNOWN".into(),
-                };
+                let cmd_name = args
+                    .first()
+                    .map(|b| String::from_utf8_lossy(b).to_uppercase())
+                    .unwrap_or_else(|| "UNKNOWN".into());
+                super::clients::ClientHandle::set_text(&self.handle.cmd, &command_label(&args));
+                self.handle.touch();
 
+                self.suppress_reply = false;
+                self.rejected = false;
+                self.last_exec_us = None;
                 let start = std::time::Instant::now();
-                let response = self.execute_command(value).await;
-                let elapsed_us = start.elapsed().as_micros() as u64;
+                let response = self.execute_command(args.clone()).await;
+                // CLIENT CACHING applies to the next command or transaction.
+                if self.tracking_caching && !self.in_multi && cmd_name != "CLIENT" {
+                    self.tracking_caching = false;
+                }
+                // Blocking commands report only their final, non-blocked run.
+                let elapsed_us = self
+                    .last_exec_us
+                    .unwrap_or_else(|| start.elapsed().as_micros() as u64);
                 let response = self.convert_to_resp3(response);
+                // (Un)subscribe confirmations are push messages, even in RESP2.
+                let pubsub_push = matches!(
+                    cmd_name.as_str(),
+                    "SUBSCRIBE"
+                        | "PSUBSCRIBE"
+                        | "SSUBSCRIBE"
+                        | "UNSUBSCRIBE"
+                        | "PUNSUBSCRIBE"
+                        | "SUNSUBSCRIBE"
+                ) && matches!(response, RespValue::Array(_));
+                let response = if pubsub_push {
+                    self.pubsub_frame(response)
+                } else {
+                    response
+                };
+                self.sync_handle();
 
                 // Record latency stats. Skip on auth-related rejections so an
                 // unauthenticated probe can't populate command-name histograms
@@ -293,96 +638,227 @@ impl Connection {
                     &response,
                     RespValue::Error(e) if e.starts_with("NOAUTH") || e.starts_with("WRONGPASS")
                 );
+                // Errors from commands run by scripts are counted where they
+                // happened; a script reply carrying one is not counted again.
+                let mut counted_errors: Vec<String> = Vec::new();
+                let script_stats = std::mem::take(&mut self.script_stats);
                 if !auth_rejected {
                     let mut stats = self.state.latency_stats.lock().await;
-                    let entry = stats.entry(cmd_name.to_string()).or_default();
-                    entry.count += 1;
-                    entry.total_us += elapsed_us;
-                    if entry.min_us == 0 || elapsed_us < entry.min_us {
-                        entry.min_us = elapsed_us;
+                    for (run, _) in &script_stats {
+                        for (name, c) in &run.commands {
+                            let entry = stats.entry(name.clone()).or_default();
+                            entry.count += c.calls;
+                            entry.failed += c.failed;
+                            entry.rejected += c.rejected;
+                            entry.total_us += c.usec;
+                        }
                     }
-                    if elapsed_us > entry.max_us {
-                        entry.max_us = elapsed_us;
+                    let entry = stats.entry(cmd_name.to_string()).or_default();
+                    if self.rejected {
+                        entry.rejected += 1;
+                    } else {
+                        entry.count += 1;
+                        entry.total_us += elapsed_us;
+                        if matches!(response, RespValue::Error(_)) {
+                            entry.failed += 1;
+                        }
+                        if entry.min_us == 0 || elapsed_us < entry.min_us {
+                            entry.min_us = elapsed_us;
+                        }
+                        if elapsed_us > entry.max_us {
+                            entry.max_us = elapsed_us;
+                        }
                     }
                 }
-
-                // Record to slowlog if above threshold
-                let threshold = self.state.config.slowlog_log_slower_than;
-                if threshold >= 0 && elapsed_us > threshold as u64 {
-                    let id = self.state.slowlog_next_id.fetch_add(1, Ordering::Relaxed);
-                    let timestamp = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_secs();
-                    let client_name = self.client_name.clone().unwrap_or_default();
-
-                    // Write to SharedState slowlog
-                    {
-                        let entry = super::SlowLogEntry {
-                            id,
-                            timestamp,
-                            duration_us: elapsed_us,
-                            args: vec![cmd_name.to_string()],
-                            client_addr: String::new(),
-                            client_name: client_name.clone(),
-                        };
-                        let mut slowlog = self.state.slowlog.lock().await;
-                        let max_len = self.state.config.slowlog_max_len;
-                        slowlog.push(entry);
-                        if slowlog.len() > max_len {
-                            slowlog.remove(0);
+                for (run, overflow) in script_stats {
+                    for e in &run.errors {
+                        self.state.record_error(e);
+                    }
+                    for (code, n) in overflow {
+                        for _ in 0..n {
+                            self.state.record_error(&code);
                         }
                     }
+                    counted_errors.extend(run.errors);
+                }
+                if let RespValue::Error(e) = &response
+                    && !counted_errors.iter().any(|c| e.starts_with(c.as_str()))
+                {
+                    self.state.record_error(e);
+                }
 
-                    // Also write to global slowlog accessible by SLOWLOG command
-                    if let Ok(mut global_log) = crate::command::server_cmds::GLOBAL_SLOWLOG.lock() {
-                        global_log.push(crate::command::server_cmds::SlowLogEntryGlobal {
-                            id,
-                            timestamp,
-                            duration_us: elapsed_us,
-                            args: vec![cmd_name.to_string()],
-                            client_addr: String::new(),
-                            client_name,
-                        });
-                        let max_len = self.state.config.slowlog_max_len;
-                        if global_log.len() > max_len {
-                            global_log.remove(0);
-                        }
-                    }
+                // EXEC logs the commands it runs instead of itself; AUTH and
+                // HELLO are never logged (they carry credentials).
+                if !matches!(cmd_name.as_str(), "EXEC" | "AUTH" | "HELLO") && !auth_rejected {
+                    self.slowlog_record(&args, elapsed_us);
                 }
 
                 self.state
                     .commands_processed
                     .fetch_add(1, Ordering::Relaxed);
-                Ok(Some(response))
+                return Ok(Some(self.apply_reply_mode(response, pubsub_push)));
             }
-            Err(crate::protocol::parser::ParseError::Incomplete) => Ok(None),
-            Err(crate::protocol::parser::ParseError::Invalid(msg)) => Ok(Some(RespValue::error(
-                format!("ERR protocol error: {}", msg),
-            ))),
         }
     }
 
-    async fn execute_command(&mut self, value: RespValue) -> RespValue {
-        let args = match value {
-            RespValue::Array(items) => items
-                .into_iter()
-                .map(|v| match v {
-                    RespValue::BulkString(b) => b,
-                    other => Bytes::from(other.to_string_lossy()),
-                })
-                .collect::<Vec<_>>(),
-            _ => return RespValue::error("ERR invalid command format"),
-        };
+    /// Query buffer sizing between reads, following Redis:
+    /// * drained and larger than the resize threshold: back to the base size;
+    /// * drained and smaller than the base (its front was consumed): reclaim;
+    /// * a partial command announcing a large bulk argument: reserve room for
+    ///   it up front instead of growing repeatedly.
+    fn manage_query_buffer(&mut self) {
+        let cap = self.buffer.capacity();
+        if self.buffer.is_empty() {
+            if cap > QUERY_BUF_RESIZE_THRESHOLD {
+                self.buffer = BytesMut::with_capacity(QUERY_BUF_BASE);
+            } else if cap > 0 && cap < QUERY_BUF_BASE {
+                self.buffer.reserve(QUERY_BUF_BASE);
+            }
+            return;
+        }
+        if !self.qbuf_trimmed
+            && let Some(missing) = pending_bulk_bytes(&self.buffer)
+            && missing > cap - self.buffer.len()
+        {
+            self.buffer.reserve(missing);
+        }
+    }
 
+    /// Publish the query buffer's used/free sizes (CLIENT LIST qbuf/qbuf-free).
+    fn report_query_buffer(&self) {
+        self.handle.qbuf.store(self.buffer.len(), Ordering::Relaxed);
+        self.handle.qbuf_free.store(
+            self.buffer.capacity() - self.buffer.len(),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Copy connection state into this client's registry entry.
+    fn sync_handle(&self) {
+        use super::clients::{ClientHandle, flag};
+        let h = &self.handle;
+        h.db.store(self.db_index, Ordering::Relaxed);
+        h.sub
+            .store(self.subscribed_channels.len(), Ordering::Relaxed);
+        h.psub
+            .store(self.subscribed_patterns.len(), Ordering::Relaxed);
+        h.ssub.store(self.subscribed_shard.len(), Ordering::Relaxed);
+        h.set_flag(flag::PUBSUB, self.in_pubsub_mode());
+        h.set_flag(flag::MULTI, self.in_multi);
+        h.multi.store(
+            if self.in_multi {
+                self.tx_queue.len() as i64
+            } else {
+                -1
+            },
+            Ordering::Relaxed,
+        );
+        h.set_flag(flag::MONITOR, self.monitoring);
+        h.set_flag(flag::TRACKING, self.tracking.is_some());
+        h.redir.store(
+            self.tracking.as_ref().map_or(-1, |t| t.redirect as i64),
+            Ordering::Relaxed,
+        );
+        h.resp.store(self.resp_version, Ordering::Relaxed);
+        if h.user() != self.auth_username {
+            ClientHandle::set_text(&h.user, &self.auth_username);
+        }
+    }
+
+    /// RESP3 sends (un)subscribe confirmations as push messages.
+    fn pubsub_frame(&self, v: RespValue) -> RespValue {
+        match v {
+            RespValue::Array(items) if self.resp_version >= 3 => RespValue::Push(items),
+            other => other,
+        }
+    }
+
+    /// CLIENT REPLY: decide whether this reply is sent. Push messages
+    /// (including (un)subscribe confirmations in RESP2, as in Redis 7.2) are
+    /// not replies: CLIENT REPLY OFF / SKIP doesn't silence them.
+    fn apply_reply_mode(&mut self, response: RespValue, pubsub_push: bool) -> Option<RespValue> {
+        let push = pubsub_push || matches!(response, RespValue::Push(_));
+        if self.suppress_reply {
+            // CLIENT REPLY OFF / SKIP: no reply for the command itself.
+            return push.then_some(response);
+        }
+        let send = match self.reply_mode {
+            ReplyMode::On => true,
+            ReplyMode::Off => false,
+            ReplyMode::Skip => {
+                self.reply_mode = ReplyMode::On;
+                false
+            }
+        };
+        (send || push).then_some(response)
+    }
+
+    /// Add a slowlog entry if `duration_us` reaches the threshold. Arguments
+    /// are trimmed and redacted the way Redis does.
+    fn slowlog_record(&self, args: &[Bytes], duration_us: u64) {
+        let rc = crate::runtime_config::get();
+        let threshold = rc.slowlog_log_slower_than();
+        if threshold < 0 || (duration_us as i64) < threshold || args.is_empty() {
+            return;
+        }
+        let cmd = String::from_utf8_lossy(&args[0]).to_uppercase();
+        let redacted = super::monitor::redacted_indices(&cmd, args);
+        const MAX_ARGC: usize = 32;
+        const MAX_STRING: usize = 128;
+        let shown = args.len().min(MAX_ARGC);
+        let mut logged = Vec::with_capacity(shown);
+        for (i, arg) in args.iter().enumerate().take(shown) {
+            if shown < args.len() && i == shown - 1 {
+                logged.push(format!("... ({} more arguments)", args.len() - shown + 1));
+                break;
+            }
+            if redacted.contains(&i) {
+                logged.push("(redacted)".to_string());
+            } else if arg.len() > MAX_STRING {
+                logged.push(format!(
+                    "{}... ({} more bytes)",
+                    String::from_utf8_lossy(&arg[..MAX_STRING]),
+                    arg.len() - MAX_STRING
+                ));
+            } else {
+                logged.push(String::from_utf8_lossy(arg).to_string());
+            }
+        }
+        let id = self.state.slowlog_next_id.fetch_add(1, Ordering::Relaxed);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        if let Ok(mut log) = crate::command::server_cmds::GLOBAL_SLOWLOG.lock() {
+            log.push(crate::command::server_cmds::SlowLogEntryGlobal {
+                id,
+                timestamp,
+                duration_us,
+                args: logged,
+                client_addr: self.peer_addr.clone(),
+                client_name: self.handle.name(),
+            });
+            let max_len = rc.slowlog_max_len();
+            while log.len() > max_len {
+                log.remove(0);
+            }
+        }
+    }
+
+    async fn execute_command(&mut self, args: Vec<Bytes>) -> RespValue {
         if args.is_empty() {
             return RespValue::error("ERR empty command");
         }
 
         let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
 
+        // Clients woken by the previous command are served first.
+        self.state.blocking.wait_for_served().await;
+
         // Handle QUIT
         if cmd_name == "QUIT" {
+            // Reply, then close; commands pipelined after QUIT are not run.
+            self.close_after_reply = true;
             return RespValue::ok();
         }
 
@@ -393,83 +869,101 @@ impl Connection {
             return self.handle_auth(&args).await;
         }
 
-        // Check authentication
-        if !self.authenticated {
-            // Allow HELLO before auth
-            if cmd_name != "HELLO" {
-                return RespValue::error("NOAUTH Authentication required.");
-            }
+        // Check authentication: only AUTH, HELLO, QUIT and RESET (Redis's
+        // no-auth commands) run before it.
+        if !self.authenticated && !matches!(cmd_name.as_str(), "HELLO" | "RESET") {
+            return RespValue::error("NOAUTH Authentication required.");
         }
 
-        // ACL check: verify user is allowed to execute this command. This reads
-        // the shared ACL registry that `ACL SETUSER` mutates, so runtime rule
-        // changes are enforced.
-        {
-            use crate::command::acl;
-            if !acl::is_command_allowed(&self.auth_username, &cmd_name) {
-                return RespValue::error(format!(
-                    "NOPERM this user has no permissions to run the '{}' command",
-                    cmd_name.to_lowercase()
-                ));
-            }
-            // Check key patterns against every key argument of this command.
-            if !acl::user_has_all_keys(&self.auth_username) {
-                for key in acl::command_keys(&cmd_name, &args) {
-                    let key_str = String::from_utf8_lossy(key);
-                    if !acl::is_key_allowed(&self.auth_username, &key_str) {
-                        return RespValue::error(
-                            "NOPERM this user has no permissions to access one of the keys used as arguments"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-            // Check channel patterns for pub/sub commands.
-            if !acl::user_has_all_channels(&self.auth_username) {
-                for channel in acl::command_channels(&cmd_name, &args) {
-                    let chan_str = String::from_utf8_lossy(channel);
-                    if !acl::is_channel_allowed(&self.auth_username, &chan_str) {
-                        return RespValue::error(
-                            "NOPERM this user has no permissions to access one of the channels used as arguments"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
+        // ACL check: the user's current rules (ACL SETUSER changes apply to
+        // connected clients immediately).
+        if let Err(msg) = self.acl_check(&cmd_name, &args) {
+            return self.reject(&cmd_name, msg);
         }
 
         // Feed MONITOR clients (only commands that passed auth and ACL checks).
         self.feed_monitors(&cmd_name, &args);
 
-        // ACL WHOAMI reflects the actual authenticated user (the command handler
-        // has no connection state, so it is answered here).
-        if cmd_name == "ACL"
-            && args.len() >= 2
-            && String::from_utf8_lossy(&args[1]).eq_ignore_ascii_case("WHOAMI")
-        {
-            return RespValue::bulk_string(Bytes::from(self.auth_username.clone()));
+        // A script running past busy-reply-threshold: only ALLOW_BUSY
+        // commands are served; everything else gets BUSY.
+        if let Some(reply) = self.busy_reply(&cmd_name, &args) {
+            return match reply {
+                RespValue::Error(e) => self.reject(&cmd_name, e.to_string()),
+                other => other,
+            };
         }
 
-        // Handle CLIENT TRACKING specially
-        if cmd_name == "CLIENT" && args.len() >= 3 {
-            let subcmd = String::from_utf8_lossy(&args[1]).to_uppercase();
-            if subcmd == "TRACKING" {
-                let onoff = String::from_utf8_lossy(&args[2]).to_uppercase();
-                if onoff == "ON" {
-                    self.tracking_enabled = true;
-                    if let Some(tx) = self.tracking_tx.clone() {
-                        let mut tracking = self.state.tracking.lock().await;
-                        tracking.enable(self.client_id, tx);
+        // min-replicas-to-write: write commands are refused (scripts check
+        // their own flags and calls).
+        if crate::runtime_config::too_few_replicas()
+            && crate::persistence::propagate::is_write_command(&cmd_name)
+            && !matches!(
+                cmd_name.as_str(),
+                "EVAL" | "EVALSHA" | "FCALL" | "FUNCTION" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO"
+            )
+        {
+            return self.reject(&cmd_name, crate::runtime_config::NOREPLICAS.to_string());
+        }
+
+        // Over maxmemory (after evicting what the policy allows): refuse
+        // DENYOOM commands, and anything but EXEC/DISCARD/QUIT/RESET while
+        // queuing a transaction, as Redis does.
+        if let Some(e) = self.oom_refusal(&cmd_name, &args).await {
+            return self.reject(&cmd_name, e);
+        }
+
+        // CLIENT PAUSE: like Redis, every command (ALL) or every write
+        // (WRITE) is held back until the pause ends — after argument checks,
+        // so malformed commands still get their error immediately.
+        if self.state.active_pause().is_some() {
+            if let Err(e) = self.state.registry.validate(&args) {
+                self.tx_error |= self.in_multi;
+                return e;
+            }
+            self.wait_if_paused(&cmd_name, &args).await;
+        }
+
+        // Inside MULTI only transaction control runs immediately; everything
+        // else is validated (existence, arity) and queued. A queue-time error
+        // makes EXEC fail with EXECABORT, as in Redis.
+        if self.in_multi {
+            match cmd_name.as_str() {
+                "EXEC" | "DISCARD" | "MULTI" | "QUIT" | "RESET" => {}
+                // Runs immediately and fails, without aborting the transaction.
+                "WATCH" => return RespValue::error("ERR WATCH inside MULTI is not allowed"),
+                // Commands flagged NO_MULTI in Redis's command table.
+                "SAVE" | "SHUTDOWN" | "SYNC" | "PSYNC" => {
+                    return self.reject(
+                        &cmd_name,
+                        "ERR Command not allowed inside a transaction".to_string(),
+                    );
+                }
+                _ => {
+                    if let Err(e) = self.state.registry.validate(&args) {
+                        self.tx_error = true;
+                        return e;
                     }
-                    return RespValue::ok();
-                } else if onoff == "OFF" {
-                    self.tracking_enabled = false;
-                    self.tracked_keys.clear();
-                    let mut tracking = self.state.tracking.lock().await;
-                    tracking.remove_client(self.client_id);
-                    return RespValue::ok();
+                    self.tx_queue.push(args);
+                    return RespValue::simple_string("QUEUED");
                 }
             }
+        }
+
+        if cmd_name == "CLIENT" {
+            return self.handle_client(&args).await;
+        }
+
+        if cmd_name == "INFO" {
+            return self.handle_info(&args).await;
+        }
+
+        if cmd_name == "COMMAND" {
+            return crate::command::command_info::command(&args, self.state.registry.arities());
+        }
+
+        if cmd_name == "CONFIG" && args.len() == 2 && args[1].eq_ignore_ascii_case(b"RESETSTAT") {
+            self.state.reset_stats().await;
+            return RespValue::ok();
         }
 
         // Handle NAMESPACE commands
@@ -480,30 +974,26 @@ impl Connection {
         // Handle connection-level commands that need special handling
 
         // Pub/Sub commands handled in connection layer
-        if cmd_name == "SUBSCRIBE" {
-            return self.handle_subscribe(&args).await;
-        }
-        if cmd_name == "UNSUBSCRIBE" {
-            return self.handle_unsubscribe(&args).await;
-        }
-        if cmd_name == "PSUBSCRIBE" {
-            return self.handle_psubscribe(&args).await;
-        }
-        if cmd_name == "PUNSUBSCRIBE" {
-            return self.handle_punsubscribe(&args).await;
-        }
-        if cmd_name == "PUBLISH" {
-            return self.handle_publish(&args).await;
+        if let Some((kind, subscribe)) = subscription_command(&cmd_name) {
+            return self.handle_subscription(kind, subscribe, &args).await;
         }
         if cmd_name == "PUBSUB" {
             return self.handle_pubsub_cmd(&args).await;
         }
 
-        // In pub/sub mode, only SUBSCRIBE/UNSUBSCRIBE/PSUBSCRIBE/PUNSUBSCRIBE/PING/RESET/QUIT are allowed
-        if (!self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty())
-            && cmd_name != "PING"
-            && cmd_name != "RESET"
-        {
+        let subscribed = self.in_pubsub_mode();
+
+        // RESP2 clients in subscribed mode get PING as a pub/sub-style reply.
+        if subscribed && cmd_name == "PING" && self.resp_version < 3 && args.len() <= 2 {
+            return RespValue::array(vec![
+                RespValue::bulk_string(Bytes::from_static(b"pong")),
+                RespValue::bulk_string(args.get(1).cloned().unwrap_or_default()),
+            ]);
+        }
+
+        // RESP2 clients in pub/sub mode may only (un)subscribe, PING, QUIT and
+        // RESET; RESP3 clients can run any command (pushes are distinguishable).
+        if subscribed && self.resp_version < 3 && cmd_name != "PING" && cmd_name != "RESET" {
             return RespValue::error(format!(
                 "ERR Can't execute '{}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                 cmd_name.to_lowercase()
@@ -525,12 +1015,6 @@ impl Connection {
         }
         if cmd_name == "UNWATCH" {
             return self.handle_unwatch();
-        }
-
-        // If in MULTI, queue commands (except EXEC/DISCARD/MULTI/WATCH)
-        if self.in_multi {
-            self.tx_queue.push(args);
-            return RespValue::simple_string("QUEUED");
         }
 
         if cmd_name == "MIGRATE" {
@@ -584,48 +1068,6 @@ impl Connection {
             return RespValue::ok();
         }
 
-        // Handle CLIENT SETNAME/GETNAME/ID specially
-        if cmd_name == "CLIENT" && args.len() >= 2 {
-            let subcmd = String::from_utf8_lossy(&args[1]).to_uppercase();
-            match subcmd.as_str() {
-                "SETNAME" => {
-                    if args.len() < 3 {
-                        return RespValue::wrong_arity("client|setname");
-                    }
-                    self.client_name = Some(String::from_utf8_lossy(&args[2]).to_string());
-                    return RespValue::ok();
-                }
-                "GETNAME" => {
-                    return match &self.client_name {
-                        Some(name) => RespValue::bulk_string(Bytes::from(name.clone())),
-                        None => RespValue::Null,
-                    };
-                }
-                "ID" => {
-                    return RespValue::integer(self.client_id as i64);
-                }
-                "UNBLOCK" => {
-                    let Some(id) = args
-                        .get(2)
-                        .and_then(|a| std::str::from_utf8(a).ok())
-                        .and_then(|s| s.parse::<u64>().ok())
-                    else {
-                        return RespValue::error("ERR value is not an integer or out of range");
-                    };
-                    if args.len() > 4 {
-                        return RespValue::wrong_arity("client|unblock");
-                    }
-                    let Some(reason) = super::blocking::parse_unblock_reason(args.get(3)) else {
-                        return RespValue::error(
-                            "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR",
-                        );
-                    };
-                    return RespValue::integer(i64::from(self.state.blocking.unblock(id, reason)));
-                }
-                _ => {} // fall through to registry
-            }
-        }
-
         // Handle HELLO (needs connection-level access for protocol negotiation)
         if cmd_name == "HELLO" {
             // Parse requested protocol version
@@ -644,32 +1086,51 @@ impl Connection {
                 self.resp_version
             };
 
-            // Process AUTH and SETNAME if present
+            // Parse every option first; the last AUTH and SETNAME win, and
+            // the name is only set once authenticated.
+            let mut auth: Option<(Bytes, Bytes)> = None;
+            let mut setname: Option<String> = None;
             let mut i = 2;
             while i < args.len() {
+                let more = args.len() - 1 - i;
                 let opt = String::from_utf8_lossy(&args[i]).to_uppercase();
                 match opt.as_str() {
-                    "AUTH" => {
-                        if i + 2 >= args.len() {
-                            return RespValue::error("ERR syntax error");
-                        }
-                        let auth_result = self.handle_auth_hello(&args[i + 1], &args[i + 2]).await;
-                        if let Some(err) = auth_result {
-                            return err;
-                        }
+                    "AUTH" if more >= 2 => {
+                        auth = Some((args[i + 1].clone(), args[i + 2].clone()));
                         i += 3;
                     }
-                    "SETNAME" => {
-                        if i + 1 >= args.len() {
-                            return RespValue::error("ERR syntax error");
+                    "SETNAME" if more >= 1 => {
+                        let name = String::from_utf8_lossy(&args[i + 1]).to_string();
+                        if !valid_client_name(&name) {
+                            return RespValue::error(INVALID_CLIENT_NAME);
                         }
-                        self.client_name = Some(String::from_utf8_lossy(&args[i + 1]).to_string());
+                        setname = Some(name);
                         i += 2;
                     }
                     _ => {
-                        i += 1;
+                        return RespValue::error(format!(
+                            "ERR Syntax error in HELLO option '{}'",
+                            String::from_utf8_lossy(&args[i])
+                        ));
                     }
                 }
+            }
+            if let Some((user, pass)) = auth {
+                let name = String::from_utf8_lossy(&user).into_owned();
+                match crate::command::acl::authenticate(&name, &pass) {
+                    crate::command::acl::AuthOutcome::Ok => self.auth_success(name),
+                    crate::command::acl::AuthOutcome::Denied => {
+                        return self.auth_failed(&user, &args[0]).await;
+                    }
+                }
+            }
+            if !self.authenticated {
+                return RespValue::error(
+                    "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time",
+                );
+            }
+            if let Some(name) = setname {
+                super::clients::ClientHandle::set_text(&self.handle.name, &name);
             }
 
             self.resp_version = proto;
@@ -680,31 +1141,28 @@ impl Connection {
 
         // Handle RESET
         if cmd_name == "RESET" {
+            // Back to the default user, authenticated only if it needs no
+            // password (Redis's clientSetDefaultAuth).
+            self.authenticated = crate::command::acl::default_user_open();
+            self.acl_user.set("default");
+            self.auth_username = "default".to_string();
             self.in_multi = false;
             self.tx_queue.clear();
             self.tx_error = false;
             self.watch_keys.clear();
             self.db_index = 0;
             self.resp_version = 2;
+            self.disable_tracking();
             if self.monitoring {
                 self.state.monitors.remove(self.client_id);
                 self.monitoring = false;
             }
-            // Unsubscribe from all channels and patterns with a single lock acquisition
-            {
-                let channels: Vec<Bytes> = self.subscribed_channels.iter().cloned().collect();
-                let patterns: Vec<Bytes> = self.subscribed_patterns.iter().cloned().collect();
-                if !channels.is_empty() || !patterns.is_empty() {
-                    let mut pubsub = self.state.pubsub.lock().await;
-                    for ch in &channels {
-                        pubsub.unsubscribe(self.client_id, ch);
-                    }
-                    for pat in &patterns {
-                        pubsub.punsubscribe(self.client_id, pat);
-                    }
-                }
+            // Drop every channel, pattern and shard-channel subscription.
+            if self.in_pubsub_mode() {
+                self.state.pubsub().remove_client(self.client_id);
                 self.subscribed_channels.clear();
                 self.subscribed_patterns.clear();
+                self.subscribed_shard.clear();
             }
             return RespValue::simple_string("RESET");
         }
@@ -719,36 +1177,48 @@ impl Connection {
     /// eviction, AOF logging, blocked-client wake-ups, client-side caching and
     /// RESP3 shaping.
     async fn run_command(&mut self, cmd_name: String, args: Vec<Bytes>) -> RespValue {
-        // Only clone args for AOF/tracking when this is a write command or the
-        // connection is in client-tracking mode — saves a Vec<Bytes> clone per
-        // read for every connection (P7 from the audit). cmd_name is always
-        // cloned; it's a tiny String compared to args.
-        let cmd_name_for_aof = cmd_name.clone();
+        // Only clone args for the AOF when this is a write command — saves a
+        // Vec<Bytes> clone per read for every connection (P7 from the audit).
         let is_write = crate::persistence::propagate::is_write_command(&cmd_name);
-        let need_args_copy = is_write || self.tracking_enabled;
-        let args_for_aof: Vec<Bytes> = if need_args_copy {
-            args.clone()
-        } else {
-            Vec::new()
+        let args_for_aof: Vec<Bytes> = if is_write { args.clone() } else { Vec::new() };
+
+        let args_for_busy: Vec<Bytes> = args.iter().take(2).cloned().collect();
+        // Execute command with store lock. A long-running script holds the
+        // lock; once it passes busy-reply-threshold, reply BUSY instead of
+        // waiting (as Redis does).
+        let state = Arc::clone(&self.state);
+        let mut store = loop {
+            tokio::select! {
+                guard = state.store.lock() => break guard,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                    if let Some(reply) = self.busy_reply(&cmd_name, &args_for_busy) {
+                        return reply;
+                    }
+                }
+            }
         };
 
-        // Execute command with store lock
-        let mut store = self.state.store.lock().await;
-
-        // Check memory eviction before write commands
-        if is_write {
-            let cfg = &self.state.config;
-            if store
+        // Evict before every command while maxmemory is set (as Redis does);
+        // refuse writes if still over the limit. Scripts are not refused
+        // here: they check OOM against their flags and each command they call.
+        let cfg = crate::runtime_config::get();
+        if is_write || cfg.maxmemory() > 0 {
+            let over = store
                 .check_memory_limit(
-                    cfg.maxmemory,
-                    &cfg.maxmemory_policy,
-                    cfg.maxmemory_samples,
-                    cfg.lfu_log_factor,
-                    cfg.lfu_decay_time,
+                    cfg.maxmemory(),
+                    &cfg.maxmemory_policy(),
+                    cfg.maxmemory_samples(),
+                    cfg.lfu_log_factor(),
+                    cfg.lfu_decay_time(),
                 )
-                .is_err()
-            {
-                return RespValue::error("OOM command not allowed when used memory > 'maxmemory'.");
+                .is_err();
+            // Keys evicted ahead of the command are invalidated before its
+            // reply. Refusing DENYOOM commands happens in execute_command;
+            // this covers commands that ran out of memory since then.
+            self.process_tracking(&mut store, false);
+            if over && crate::command::command_info::is_denyoom(&args) {
+                self.rejected = true;
+                return RespValue::error(OOM_ERROR);
             }
         }
 
@@ -764,12 +1234,38 @@ impl Connection {
         };
 
         let exec_db = self.db_index;
-        let result = self.state.registry.execute(&mut ctx);
+        crate::command::acl::set_current(&self.auth_username, Some(&self.handle));
+        let exec_start = std::time::Instant::now();
+        let is_script = is_script_command(&cmd_name);
+        if is_script {
+            crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
+        }
+        let track_reads = self.tracks_reads();
+        if track_reads {
+            ctx.store.set_track_reads(true);
+        }
+        let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        if track_reads {
+            ctx.store.set_track_reads(false);
+        }
+        if is_script {
+            let drained = crate::scripting_engine::stats::drain();
+            for line in &drained.0.monitor_lines {
+                self.state.monitors.broadcast(line.clone());
+            }
+            self.script_stats.push(drained);
+        }
+        self.last_exec_us = Some(exec_start.elapsed().as_micros() as u64);
+        if is_write {
+            crate::memory::used(); // record the peak
+        }
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;
 
         super::blocking::signal_ready(&self.state, &mut store);
+        crate::notification::flush(&self.state, &mut store).await;
+        self.process_tracking(&mut store, true);
 
         // Log to the AOF while still holding the store lock so AOF order
         // matches execution order across connections. Reads are included:
@@ -790,37 +1286,6 @@ impl Connection {
         }
 
         drop(store);
-
-        // Client-side caching: track read keys
-        if self.tracking_enabled && is_read_command(&cmd_name_for_aof) && args_for_aof.len() > 1 {
-            let key = args_for_aof[1].clone();
-            self.tracked_keys.insert(key.clone());
-            let mut tracking = self.state.tracking.lock().await;
-            tracking.track(self.client_id, key);
-        }
-
-        if is_write {
-            // Client-side caching: send invalidation to tracking clients.
-            // O(1) lookup via reverse index; senders are cloned out so we don't
-            // hold the tracking lock across send() (which can block on a full
-            // unbounded channel — extremely rare but the cleaner pattern).
-            if args_for_aof.len() > 1 {
-                let mutated_key = &args_for_aof[1];
-                let targets = {
-                    let tracking = self.state.tracking.lock().await;
-                    tracking.invalidation_targets(mutated_key, self.client_id)
-                };
-                if !targets.is_empty() {
-                    let invalidation = RespValue::Push(vec![
-                        RespValue::bulk_string(Bytes::from("invalidate")),
-                        RespValue::array(vec![RespValue::bulk_string(mutated_key.clone())]),
-                    ]);
-                    for sender in &targets {
-                        let _ = sender.send(invalidation.clone());
-                    }
-                }
-            }
-        }
 
         match resp3_hint {
             Some(hint) => hint.apply(result),
@@ -872,16 +1337,20 @@ impl Connection {
         if !req.copy {
             let mut deleted = Vec::new();
             {
-                let mut store = self.state.store.lock().await;
+                let state = Arc::clone(&self.state);
+                let mut store = state.store.lock().await;
                 let db = store.db_mut(self.db_index);
                 for (item, ok) in items.iter().zip(&outcome.restored) {
                     if *ok
                         && compute_key_version(db, &item.key) == item.version
                         && db.remove(&item.key).is_some()
                     {
+                        db.notify(crate::notification::GENERIC, "del", &item.key);
                         deleted.push(item.key.clone());
                     }
                 }
+                crate::notification::flush(&self.state, &mut store).await;
+                self.process_tracking(&mut store, true);
                 if self.state.aof_active {
                     let mut entries = super::aof_log::drain_removed(&mut store);
                     if !deleted.is_empty() {
@@ -896,7 +1365,6 @@ impl Connection {
                     }
                 }
             }
-            self.invalidate_keys(&deleted).await;
         }
 
         match outcome.error {
@@ -931,11 +1399,44 @@ impl Connection {
                 database.watch_blocking(key);
             }
         }
-        let waiter = self.state.blocking.register(self.client_id, db, &spec.keys);
+        let waiter =
+            self.state
+                .blocking
+                .register(self.client_id, db, &spec.keys, cmd_name == "XREADGROUP");
+        self.handle.set_flag(super::clients::flag::BLOCKED, true);
 
+        let mut first_attempt = true;
         let reply = loop {
+            // A client woken up runs the command again, so its permissions
+            // are checked again (they may have changed while it was blocked).
+            if !first_attempt && let Err(msg) = self.acl_check(&cmd_name, &args) {
+                self.state.blocking.pass_on(self.client_id, db, &spec.keys);
+                break self.reject(&cmd_name, msg);
+            }
             let result = self.run_command(cmd_name.clone(), args.clone()).await;
-            if !blocking::is_empty_reply(&result) {
+            // On a wake-up, a key that changed to another type does not
+            // release the client (Redis serves only keys of the right type);
+            // XREADGROUP is the exception and reports the error.
+            let mut wrong_type_on_retry = !first_attempt
+                && cmd_name != "XREADGROUP"
+                && matches!(&result, RespValue::Error(e) if e.starts_with("WRONGTYPE"));
+            // BLMOVE / BRPOPLPUSH: only the source decides; a list source with
+            // a wrong-type destination reports the error.
+            if wrong_type_on_retry && matches!(cmd_name.as_str(), "BLMOVE" | "BRPOPLPUSH") {
+                let store = self.state.store.lock().await;
+                if matches!(
+                    store.db(db).peek(&args[1]),
+                    Some(crate::storage::RedisObject::List(_))
+                ) {
+                    wrong_type_on_retry = false;
+                }
+            }
+            if !first_attempt {
+                // Our turn is over: let the next client in line try.
+                self.state.blocking.pass_on(self.client_id, db, &spec.keys);
+            }
+            first_attempt = false;
+            if !blocking::is_empty_reply(&result) && !wrong_type_on_retry {
                 break result;
             }
 
@@ -951,6 +1452,8 @@ impl Connection {
                 tokio::select! {
                     _ = waiter.notified() => break true,
                     _ = sleep => break false,
+                    // CLIENT KILL: give up; the reply is never delivered.
+                    _ = self.handle.killed() => break false,
                     read = self.stream.read_buf(&mut self.buffer) => {
                         if !matches!(read, Ok(n) if n > 0) {
                             break false; // disconnected: reply is never delivered
@@ -967,6 +1470,7 @@ impl Connection {
             }
         };
 
+        self.handle.set_flag(super::clients::flag::BLOCKED, false);
         self.state
             .blocking
             .unregister(self.client_id, db, &spec.keys);
@@ -977,6 +1481,596 @@ impl Connection {
         }
         drop(store);
         reply
+    }
+
+    /// CLIENT subcommands that need connection or server state.
+    async fn handle_client(&mut self, args: &[Bytes]) -> RespValue {
+        use super::clients::{ClientHandle, flag};
+        if args.len() < 2 {
+            return RespValue::wrong_arity("client");
+        }
+        let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
+        let arity = |n: usize| args.len() == n;
+        let bad_arity = || RespValue::wrong_arity(&format!("client|{}", sub.to_lowercase()));
+        match sub.as_str() {
+            "ID" if arity(2) => RespValue::integer(self.client_id as i64),
+            "GETNAME" if arity(2) => match self.handle.name() {
+                n if n.is_empty() => RespValue::Null,
+                n => RespValue::bulk_string(Bytes::from(n)),
+            },
+            "SETNAME" if arity(3) => {
+                let name = String::from_utf8_lossy(&args[2]).to_string();
+                if !valid_client_name(&name) {
+                    return RespValue::error(INVALID_CLIENT_NAME);
+                }
+                ClientHandle::set_text(&self.handle.name, &name);
+                RespValue::ok()
+            }
+            "SETINFO" if arity(4) => {
+                let attr = String::from_utf8_lossy(&args[2]).to_ascii_uppercase();
+                let value = String::from_utf8_lossy(&args[3]).to_string();
+                let field = match attr.as_str() {
+                    "LIB-NAME" => &self.handle.lib_name,
+                    "LIB-VER" => &self.handle.lib_ver,
+                    _ => {
+                        return RespValue::error(format!(
+                            "ERR Unrecognized option '{}'",
+                            String::from_utf8_lossy(&args[2])
+                        ));
+                    }
+                };
+                if !valid_client_name(&value) {
+                    return RespValue::error(format!(
+                        "ERR {} cannot contain spaces, newlines or special characters.",
+                        attr
+                    ));
+                }
+                ClientHandle::set_text(field, &value);
+                RespValue::ok()
+            }
+            "INFO" if arity(2) => self.text_reply(format!("{}\n", self.handle.info_line())),
+            "LIST" => {
+                let mut ids: Option<Vec<u64>> = None;
+                let mut kind: Option<String> = None;
+                let mut i = 2;
+                while i < args.len() {
+                    let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+                    if opt == "TYPE" && i + 1 < args.len() {
+                        let k = String::from_utf8_lossy(&args[i + 1]).to_ascii_lowercase();
+                        if !matches!(
+                            k.as_str(),
+                            "normal" | "master" | "replica" | "slave" | "pubsub"
+                        ) {
+                            return RespValue::error(format!("ERR Unknown client type '{}'", k));
+                        }
+                        kind = Some(k);
+                        i += 2;
+                    } else if opt == "ID" && i + 1 < args.len() {
+                        let mut list = Vec::new();
+                        for a in &args[i + 1..] {
+                            match std::str::from_utf8(a)
+                                .ok()
+                                .and_then(|s| s.parse::<u64>().ok())
+                            {
+                                Some(id) if id > 0 => list.push(id),
+                                _ => return RespValue::error("ERR Invalid client ID"),
+                            }
+                        }
+                        ids = Some(list);
+                        i = args.len();
+                    } else {
+                        return RespValue::error("ERR syntax error");
+                    }
+                }
+                let mut out = String::new();
+                for h in self.state.clients.all() {
+                    if ids.as_ref().is_some_and(|l| !l.contains(&h.id)) {
+                        continue;
+                    }
+                    match kind.as_deref() {
+                        Some("pubsub") if !h.is_pubsub() => continue,
+                        Some("normal") if h.is_pubsub() => continue,
+                        Some("master" | "replica" | "slave") => continue,
+                        _ => {}
+                    }
+                    out.push_str(&h.info_line());
+                    out.push('\n');
+                }
+                self.text_reply(out)
+            }
+            "KILL" => self.client_kill(args),
+            "REPLY" if arity(3) => match String::from_utf8_lossy(&args[2])
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "ON" => {
+                    self.reply_mode = ReplyMode::On;
+                    RespValue::ok()
+                }
+                "OFF" => {
+                    self.reply_mode = ReplyMode::Off;
+                    self.suppress_reply = true;
+                    RespValue::ok()
+                }
+                "SKIP" => {
+                    if self.reply_mode != ReplyMode::Off {
+                        self.reply_mode = ReplyMode::Skip;
+                    }
+                    self.suppress_reply = true;
+                    RespValue::ok()
+                }
+                _ => RespValue::error("ERR syntax error"),
+            },
+            "NO-EVICT" | "NO-TOUCH" if arity(3) => {
+                let bit = if sub == "NO-EVICT" {
+                    flag::NO_EVICT
+                } else {
+                    flag::NO_TOUCH
+                };
+                match String::from_utf8_lossy(&args[2])
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "ON" => self.handle.set_flag(bit, true),
+                    "OFF" => self.handle.set_flag(bit, false),
+                    _ => return RespValue::error("ERR syntax error"),
+                }
+                RespValue::ok()
+            }
+            "UNBLOCK" if args.len() == 3 || args.len() == 4 => {
+                let Some(id) = std::str::from_utf8(&args[2])
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    return RespValue::error("ERR value is not an integer or out of range");
+                };
+                let Some(reason) = super::blocking::parse_unblock_reason(args.get(3)) else {
+                    return RespValue::error(
+                        "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR",
+                    );
+                };
+                RespValue::integer(i64::from(self.state.blocking.unblock(id, reason)))
+            }
+            "PAUSE" => self.client_pause(args),
+            "UNPAUSE" if arity(2) => {
+                self.state.unpause();
+                RespValue::ok()
+            }
+            "TRACKING" | "CACHING" | "GETREDIR" | "TRACKINGINFO" => self.client_tracking(args),
+            "HELP" => RespValue::array(
+                [
+                    "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                    "CACHING (YES|NO)",
+                    "GETNAME",
+                    "GETREDIR",
+                    "ID",
+                    "INFO",
+                    "KILL <ip:port>",
+                    "KILL <option> <value> [<option> <value> [...]]",
+                    "LIST [options ...]",
+                    "UNPAUSE",
+                    "PAUSE <timeout> [WRITE|ALL]",
+                    "REPLY (ON|OFF|SKIP)",
+                    "SETINFO <option> <value>",
+                    "SETNAME <name>",
+                    "TRACKING (ON|OFF) [options]",
+                    "TRACKINGINFO",
+                    "UNBLOCK <clientid> [TIMEOUT|ERROR]",
+                    "NO-EVICT (ON|OFF)",
+                    "NO-TOUCH (ON|OFF)",
+                    "HELP",
+                ]
+                .iter()
+                .map(|s| RespValue::simple_string(*s))
+                .collect(),
+            ),
+            "ID" | "GETNAME" | "SETNAME" | "SETINFO" | "INFO" | "REPLY" | "NO-EVICT"
+            | "NO-TOUCH" | "UNBLOCK" | "UNPAUSE" => bad_arity(),
+            _ => RespValue::error(format!(
+                "ERR unknown subcommand or wrong number of arguments for 'client|{}' command",
+                sub.to_lowercase()
+            )),
+        }
+    }
+
+    /// INFO [section ...]
+    async fn handle_info(&self, args: &[Bytes]) -> RespValue {
+        let state = Arc::clone(&self.state);
+        let store = state.store.lock().await;
+        self.info_with_store(&store, args).await
+    }
+
+    /// INFO using an already-held store lock (also used inside EXEC, which
+    /// must not release the lock mid-transaction).
+    async fn info_with_store(&self, store: &crate::storage::Store, args: &[Bytes]) -> RespValue {
+        let sections: Vec<String> = args[1..]
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).to_string())
+            .collect();
+        let (pubsub_channels, pubsub_patterns, pubsubshard_channels) = {
+            let pubsub = self.state.pubsub();
+            (
+                pubsub.channel_count(SubKind::Channel),
+                pubsub.channel_count(SubKind::Pattern),
+                pubsub.channel_count(SubKind::Shard),
+            )
+        };
+        let extra = super::info::Extra {
+            pubsub_channels,
+            pubsub_patterns,
+            pubsubshard_channels,
+            tcp_port: crate::runtime_config::get().int("port") as u16,
+        };
+        self.text_reply(super::info::build(&self.state, store, &sections, &extra))
+    }
+
+    /// While a script has run past busy-reply-threshold, Redis serves only
+    /// commands flagged ALLOW_BUSY. Returns the reply for this command in that
+    /// state, or `None` to process it normally.
+    fn busy_reply(&self, cmd_name: &str, args: &[Bytes]) -> Option<RespValue> {
+        use crate::scripting_engine::{functions, run};
+        let threshold_ms = crate::runtime_config::get().int("lua-time-limit").max(0) as u64;
+        let is_eval = run::busy_script(std::time::Duration::from_millis(threshold_ms))?;
+        let sub = args
+            .get(1)
+            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
+        match (cmd_name, sub.as_deref()) {
+            ("SCRIPT", Some("KILL")) => Some(run::kill(true)),
+            ("FUNCTION", Some("KILL")) => Some(run::kill(false)),
+            ("FUNCTION", Some("STATS")) => Some(functions::busy_stats()),
+            (
+                "AUTH" | "HELLO" | "MULTI" | "DISCARD" | "WATCH" | "UNWATCH" | "QUIT" | "RESET"
+                | "REPLCONF" | "SHUTDOWN",
+                _,
+            ) => None,
+            _ => Some(RespValue::error(if is_eval {
+                "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
+            } else {
+                "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
+            })),
+        }
+    }
+
+    /// Plain text reply: verbatim string in RESP3, bulk string in RESP2.
+    fn text_reply(&self, text: String) -> RespValue {
+        if self.resp_version >= 3 {
+            RespValue::VerbatimString(Bytes::from(format!("txt:{}", text)))
+        } else {
+            RespValue::bulk_string(Bytes::from(text))
+        }
+    }
+
+    /// CLIENT PAUSE timeout [WRITE|ALL]
+    fn client_pause(&mut self, args: &[Bytes]) -> RespValue {
+        if args.len() != 3 && args.len() != 4 {
+            return RespValue::wrong_arity("client|pause");
+        }
+        let ms = match std::str::from_utf8(&args[2])
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            Some(v) if v >= 0 => v as u64,
+            Some(_) => return RespValue::error("ERR timeout is negative"),
+            None => return RespValue::error("ERR timeout is not an integer or out of range"),
+        };
+        let all = match args
+            .get(3)
+            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
+        {
+            None => true,
+            Some(m) if m == "ALL" => true,
+            Some(m) if m == "WRITE" => false,
+            Some(_) => return RespValue::error("ERR syntax error"),
+        };
+        self.state.pause(
+            std::time::Instant::now() + std::time::Duration::from_millis(ms),
+            all,
+        );
+        RespValue::ok()
+    }
+
+    /// Wait while a CLIENT PAUSE applies to this command. Paused clients
+    /// count as blocked (INFO blocked_clients).
+    async fn wait_if_paused(&self, cmd_name: &str, args: &[Bytes]) {
+        use super::clients::flag;
+        while let Some((until, all)) = self.state.active_pause() {
+            if !all && !pausable_on_write_pause(cmd_name, args) {
+                break;
+            }
+            self.handle.set_flag(flag::BLOCKED, true);
+            let deadline = tokio::time::Instant::from_std(until);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = self.state.pause_changed() => {}
+                _ = self.handle.killed() => {}
+            }
+            self.handle.set_flag(flag::BLOCKED, false);
+            if self.handle.is_killed() {
+                break;
+            }
+        }
+    }
+
+    /// CLIENT TRACKING / CACHING / GETREDIR / TRACKINGINFO.
+    fn client_tracking(&mut self, args: &[Bytes]) -> RespValue {
+        let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
+        match sub.as_str() {
+            "TRACKING" if args.len() >= 3 => self.client_tracking_on_off(args),
+            "CACHING" if args.len() == 3 => {
+                let Some(t) = &self.tracking else {
+                    return RespValue::error(
+                        "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled",
+                    );
+                };
+                let (optin, optout) = (t.optin, t.optout);
+                match String::from_utf8_lossy(&args[2])
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "YES" if optin => self.tracking_caching = true,
+                    "YES" => {
+                        return RespValue::error(
+                            "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode.",
+                        );
+                    }
+                    "NO" if optout => self.tracking_caching = true,
+                    "NO" => {
+                        return RespValue::error(
+                            "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode.",
+                        );
+                    }
+                    _ => return RespValue::error("ERR syntax error"),
+                }
+                RespValue::ok()
+            }
+            "GETREDIR" if args.len() == 2 => {
+                RespValue::integer(self.tracking.as_ref().map_or(-1, |t| t.redirect as i64))
+            }
+            "TRACKINGINFO" if args.len() == 2 => self.client_trackinginfo(),
+            _ => RespValue::wrong_arity(&format!("client|{}", sub.to_lowercase())),
+        }
+    }
+
+    /// CLIENT TRACKING ON|OFF [REDIRECT id] [BCAST] [PREFIX p ...] [OPTIN]
+    /// [OPTOUT] [NOLOOP]
+    fn client_tracking_on_off(&mut self, args: &[Bytes]) -> RespValue {
+        let mut opts = TrackingOptions::default();
+        let mut i = 3;
+        while i < args.len() {
+            let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+            let more = i + 1 < args.len();
+            match opt.as_str() {
+                "REDIRECT" if more => {
+                    i += 1;
+                    if opts.redirect != 0 {
+                        return RespValue::error(
+                            "ERR A client can only redirect to a single other client",
+                        );
+                    }
+                    let Some(id) = std::str::from_utf8(&args[i])
+                        .ok()
+                        .and_then(|s| s.parse::<i64>().ok())
+                    else {
+                        return RespValue::error("ERR value is not an integer or out of range");
+                    };
+                    // The target must exist now (it may disconnect later).
+                    if id <= 0 || !self.state.clients.exists(id as u64) {
+                        return RespValue::error(
+                            "ERR The client ID you want redirect to does not exist",
+                        );
+                    }
+                    opts.redirect = id as u64;
+                }
+                "BCAST" => opts.bcast = true,
+                "OPTIN" => opts.optin = true,
+                "OPTOUT" => opts.optout = true,
+                "NOLOOP" => opts.noloop = true,
+                "PREFIX" if more => {
+                    i += 1;
+                    opts.prefixes.push(args[i].clone());
+                }
+                _ => return RespValue::error("ERR syntax error"),
+            }
+            i += 1;
+        }
+
+        match String::from_utf8_lossy(&args[2])
+            .to_ascii_uppercase()
+            .as_str()
+        {
+            "ON" => {
+                if !opts.bcast && !opts.prefixes.is_empty() {
+                    return RespValue::error("ERR PREFIX option requires BCAST mode to be enabled");
+                }
+                if self
+                    .tracking
+                    .as_ref()
+                    .is_some_and(|cur| cur.bcast != opts.bcast)
+                {
+                    return RespValue::error(
+                        "ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode.",
+                    );
+                }
+                if opts.bcast && (opts.optin || opts.optout) {
+                    return RespValue::error("ERR OPTIN and OPTOUT are not compatible with BCAST");
+                }
+                if opts.optin && opts.optout {
+                    return RespValue::error(
+                        "ERR You can't specify both OPTIN mode and OPTOUT mode",
+                    );
+                }
+                if let Some(cur) = &self.tracking
+                    && ((opts.optin && cur.optout) || (opts.optout && cur.optin))
+                {
+                    return RespValue::error(
+                        "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode.",
+                    );
+                }
+                {
+                    let mut tracking = self.state.tracking();
+                    if opts.bcast
+                        && let Err(e) = tracking.check_prefixes(self.client_id, &opts.prefixes)
+                    {
+                        return RespValue::error(e);
+                    }
+                    tracking.enable(self.client_id, &opts, self.tracking_tx.clone());
+                }
+                if self.tracking.is_none() {
+                    self.tracking_caching = false;
+                }
+                opts.prefixes.clear();
+                self.tracking = Some(opts);
+            }
+            "OFF" => self.disable_tracking(),
+            _ => return RespValue::error("ERR syntax error"),
+        }
+        self.sync_handle();
+        RespValue::ok()
+    }
+
+    /// Turn tracking off for this client (CLIENT TRACKING OFF, RESET).
+    fn disable_tracking(&mut self) {
+        if self.tracking.take().is_some() {
+            self.state.tracking().disable(self.client_id);
+        }
+        self.tracking_caching = false;
+    }
+
+    /// CLIENT TRACKINGINFO: flags, redirect and BCAST prefixes.
+    fn client_trackinginfo(&self) -> RespValue {
+        let bulk = |s: &'static str| RespValue::bulk_string(Bytes::from_static(s.as_bytes()));
+        let mut flags = Vec::new();
+        let mut prefixes = Vec::new();
+        let redirect = match &self.tracking {
+            None => {
+                flags.push(bulk("off"));
+                -1
+            }
+            Some(t) => {
+                let (broken, pfx) = self
+                    .state
+                    .tracking()
+                    .client_info(self.client_id)
+                    .unwrap_or_default();
+                flags.push(bulk("on"));
+                if t.bcast {
+                    flags.push(bulk("bcast"));
+                }
+                if t.optin {
+                    flags.push(bulk("optin"));
+                    if self.tracking_caching {
+                        flags.push(bulk("caching-yes"));
+                    }
+                }
+                if t.optout {
+                    flags.push(bulk("optout"));
+                    if self.tracking_caching {
+                        flags.push(bulk("caching-no"));
+                    }
+                }
+                if t.noloop {
+                    flags.push(bulk("noloop"));
+                }
+                if broken {
+                    flags.push(bulk("broken_redirect"));
+                }
+                prefixes = pfx.into_iter().map(RespValue::bulk_string).collect();
+                t.redirect as i64
+            }
+        };
+        RespValue::Map(vec![
+            (bulk("flags"), RespValue::RespSet(flags)),
+            (bulk("redirect"), RespValue::integer(redirect)),
+            (bulk("prefixes"), RespValue::array(prefixes)),
+        ])
+    }
+
+    /// CLIENT KILL ip:port | CLIENT KILL <filter> <value> [...]
+    fn client_kill(&mut self, args: &[Bytes]) -> RespValue {
+        if args.len() < 3 {
+            return RespValue::wrong_arity("client|kill");
+        }
+        let all = self.state.clients.all();
+        // Old form: CLIENT KILL addr
+        if args.len() == 3 {
+            let addr = String::from_utf8_lossy(&args[2]).to_string();
+            return match all.iter().find(|h| h.addr == addr) {
+                Some(h) if h.id == self.client_id => {
+                    self.close_after_reply = true;
+                    RespValue::ok()
+                }
+                Some(h) => {
+                    h.kill();
+                    RespValue::ok()
+                }
+                None => RespValue::error("ERR No such client"),
+            };
+        }
+        if !args.len().is_multiple_of(2) {
+            return RespValue::error("ERR syntax error");
+        }
+        let (mut id, mut kind, mut user, mut addr, mut laddr) = (None, None, None, None, None);
+        let mut skipme = true;
+        for pair in args[2..].chunks(2) {
+            let opt = String::from_utf8_lossy(&pair[0]).to_ascii_uppercase();
+            let val = String::from_utf8_lossy(&pair[1]).to_string();
+            match opt.as_str() {
+                "ID" => match val.parse::<i64>() {
+                    Ok(v) if v > 0 => id = Some(v as u64),
+                    _ => return RespValue::error("ERR client-id should be greater than 0"),
+                },
+                "TYPE" => {
+                    let k = val.to_ascii_lowercase();
+                    if !matches!(
+                        k.as_str(),
+                        "normal" | "master" | "replica" | "slave" | "pubsub"
+                    ) {
+                        return RespValue::error(format!("ERR Unknown client type '{}'", val));
+                    }
+                    kind = Some(k);
+                }
+                "USER" => {
+                    if !crate::command::acl::user_exists(&val) {
+                        return RespValue::error(format!("ERR No such user '{}'", val));
+                    }
+                    user = Some(val);
+                }
+                "ADDR" => addr = Some(val),
+                "LADDR" => laddr = Some(val),
+                "SKIPME" => match val.to_ascii_lowercase().as_str() {
+                    "yes" => skipme = true,
+                    "no" => skipme = false,
+                    _ => return RespValue::error("ERR syntax error"),
+                },
+                _ => return RespValue::error("ERR syntax error"),
+            }
+        }
+        let mut killed = 0;
+        for h in all {
+            if id.is_some_and(|i| i != h.id)
+                || addr.as_ref().is_some_and(|a| *a != h.addr)
+                || laddr.as_ref().is_some_and(|a| *a != h.laddr)
+                || user.as_ref().is_some_and(|u| *u != h.user())
+            {
+                continue;
+            }
+            match kind.as_deref() {
+                Some("pubsub") if !h.is_pubsub() => continue,
+                Some("normal") if h.is_pubsub() => continue,
+                Some("master" | "replica" | "slave") => continue,
+                _ => {}
+            }
+            if h.id == self.client_id {
+                if skipme {
+                    continue;
+                }
+                self.close_after_reply = true;
+            } else {
+                h.kill();
+            }
+            killed += 1;
+        }
+        RespValue::integer(killed)
     }
 
     /// WAITAOF numlocal numreplicas timeout
@@ -1056,7 +2150,9 @@ impl Connection {
 
     /// Send this command to MONITOR clients, if any are connected.
     fn feed_monitors(&self, cmd_name: &str, args: &[Bytes]) {
+        // Like Redis, unknown commands and arity errors are never shown.
         if self.state.monitors.is_active()
+            && self.state.registry.validate(args).is_ok()
             && let Some(line) =
                 super::monitor::format_line(cmd_name, self.db_index, &self.peer_addr, args)
         {
@@ -1115,7 +2211,8 @@ impl Connection {
     /// `resp3::Hint::apply`.
     fn convert_to_resp3(&self, value: RespValue) -> RespValue {
         if self.resp_version < 3 {
-            return value;
+            // RESP2 clients can't parse RESP3 types: downgrade them.
+            return super::resp3::to_resp2(value);
         }
         super::resp3::nulls_to_resp3(value)
     }
@@ -1271,6 +2368,8 @@ impl Connection {
 
     fn auth_success(&mut self, username: String) {
         self.authenticated = true;
+        self.acl_user.set(&username);
+        super::clients::ClientHandle::set_text(&self.handle.user, &username);
         self.auth_username = username;
         // Clear this IP's accumulated failures on a successful auth.
         if let Some(ip) = self.peer_ip
@@ -1280,238 +2379,172 @@ impl Connection {
         }
     }
 
+    /// ACL check of a command about to run (or be queued). Refusals are
+    /// logged; `Err` is the NOPERM reply.
+    fn acl_check(&mut self, cmd_name: &str, args: &[Bytes]) -> Result<(), String> {
+        use crate::command::acl;
+        // Fast path (e.g. the default user): one atomic load and a flag.
+        if self.acl_user.get().is_some_and(|u| u.unrestricted()) {
+            return Ok(());
+        }
+        let user = self.acl_user.get().cloned();
+        // Unknown commands and wrong arity are reported as such (Redis
+        // checks them before the ACL).
+        if self.state.registry.validate(args).is_err() {
+            return Ok(());
+        }
+        let result = match &user {
+            Some(u) => acl::check(u, cmd_name, args),
+            None => Err(acl::Refusal::command(cmd_name)),
+        };
+        result.map_err(|r| {
+            let ctx = if self.in_multi {
+                acl::Context::Multi
+            } else {
+                acl::Context::Toplevel
+            };
+            r.log(&self.auth_username, ctx, self.handle.info_line());
+            format!("NOPERM {}", r.message(&self.auth_username, false))
+        })
+    }
+
+    /// EXEC-time ACL check of a queued command. `Err` is the reason text.
+    fn acl_check_exec(&mut self, cmd_name: &str, args: &[Bytes]) -> Result<(), &'static str> {
+        use crate::command::acl;
+        let user = self.acl_user.get().cloned();
+        let result = match &user {
+            Some(u) => acl::check(u, cmd_name, args),
+            None => Err(acl::Refusal::command(cmd_name)),
+        };
+        result.map_err(|r| {
+            r.log(
+                &self.auth_username,
+                acl::Context::Multi,
+                self.handle.info_line(),
+            );
+            r.exec_reason()
+        })
+    }
+
+    /// A failed AUTH / HELLO AUTH: log it (ACL LOG, INFO) and slow down
+    /// brute-force attempts.
+    async fn auth_failed(&mut self, username: &[u8], command: &[u8]) -> RespValue {
+        let ctx = if self.in_multi {
+            crate::command::acl::Context::Multi
+        } else {
+            crate::command::acl::Context::Toplevel
+        };
+        crate::command::acl::log_auth_failure(
+            &String::from_utf8_lossy(username),
+            command,
+            ctx,
+            self.handle.info_line(),
+        );
+        self.auth_backoff().await;
+        RespValue::error("WRONGPASS invalid username-password pair or user is disabled.")
+    }
+
     async fn handle_auth(&mut self, args: &[Bytes]) -> RespValue {
         if args.len() < 2 {
             return RespValue::wrong_arity("auth");
         }
-
-        let (username, password) = if args.len() >= 3 {
-            (
-                String::from_utf8_lossy(&args[1]).to_string(),
-                String::from_utf8_lossy(&args[2]).to_string(),
-            )
+        if args.len() > 3 {
+            return RespValue::error("ERR syntax error");
+        }
+        let (username, password) = if args.len() == 3 {
+            (args[1].clone(), &args[2])
         } else {
-            (
-                "default".to_string(),
-                String::from_utf8_lossy(&args[1]).to_string(),
-            )
-        };
-
-        if username == "default" {
-            if let Some(ref req_pass) = self.state.config.requirepass {
-                if crate::command::acl::verify_secret(&password, req_pass) {
-                    self.auth_success(username);
-                    return RespValue::ok();
-                }
-            } else {
+            // The one-argument form authenticates the default user, and is
+            // an error when that user has no password.
+            if crate::command::acl::default_user_nopass() {
                 return RespValue::error(
-                    "ERR Client sent AUTH, but no password is set. Did you mean ACL SETUSER with >password?",
+                    "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?",
                 );
             }
-        }
-
-        match crate::command::acl::check_password(&username, &password) {
+            (Bytes::from_static(b"default"), &args[1])
+        };
+        let name = String::from_utf8_lossy(&username).into_owned();
+        match crate::command::acl::authenticate(&name, password) {
             crate::command::acl::AuthOutcome::Ok => {
-                self.auth_success(username);
+                self.auth_success(name);
                 RespValue::ok()
             }
-            _ => {
-                self.auth_backoff().await;
-                RespValue::error("WRONGPASS invalid username-password pair or user is disabled.")
-            }
-        }
-    }
-
-    async fn handle_auth_hello(&mut self, username: &Bytes, password: &Bytes) -> Option<RespValue> {
-        let username = String::from_utf8_lossy(username).to_string();
-        let password = String::from_utf8_lossy(password).to_string();
-
-        if username == "default"
-            && let Some(ref req_pass) = self.state.config.requirepass
-            && crate::command::acl::verify_secret(&password, req_pass)
-        {
-            self.auth_success(username);
-            return None;
-        }
-
-        match crate::command::acl::check_password(&username, &password) {
-            crate::command::acl::AuthOutcome::Ok => {
-                self.auth_success(username);
-                None
-            }
-            _ => {
-                self.auth_backoff().await;
-                Some(RespValue::error(
-                    "WRONGPASS invalid username-password pair or user is disabled.",
-                ))
-            }
+            crate::command::acl::AuthOutcome::Denied => self.auth_failed(&username, &args[0]).await,
         }
     }
 
     // === Pub/Sub handlers ===
 
-    async fn handle_subscribe(&mut self, args: &[Bytes]) -> RespValue {
-        if args.len() < 2 {
-            return RespValue::error("ERR wrong number of arguments for 'subscribe' command");
-        }
-        let channels: Vec<Bytes> = args[1..].to_vec();
-        let mut responses = Vec::new();
-
-        for channel in channels {
-            self.subscribed_channels.insert(channel.clone());
-            let mut pubsub = self.state.pubsub.lock().await;
-            let tx = self.pubsub_tx.clone().unwrap();
-            pubsub.subscribe(self.client_id, channel.clone(), tx);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("subscribe")),
-                RespValue::bulk_string(channel),
-                RespValue::integer(sub_count as i64),
-            ]));
-        }
-
-        // Return the last subscribe acknowledgment (Redis sends one per channel)
-        // We need to write all of them
-        if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            // Write all but the last directly, return the last
-            for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
-                let _ = self.stream.write_all(&data).await;
-            }
-            responses.into_iter().last().unwrap()
+    fn subscription_set(&mut self, kind: SubKind) -> &mut HashSet<Bytes> {
+        match kind {
+            SubKind::Channel => &mut self.subscribed_channels,
+            SubKind::Pattern => &mut self.subscribed_patterns,
+            SubKind::Shard => &mut self.subscribed_shard,
         }
     }
 
-    async fn handle_unsubscribe(&mut self, args: &[Bytes]) -> RespValue {
-        let channels: Vec<Bytes> = if args.len() > 1 {
+    /// The count Redis reports in (un)subscribe replies: channels plus
+    /// patterns, or shard channels for the shard commands.
+    fn subscription_count(&self, kind: SubKind) -> usize {
+        match kind {
+            SubKind::Shard => self.subscribed_shard.len(),
+            _ => self.subscribed_channels.len() + self.subscribed_patterns.len(),
+        }
+    }
+
+    /// (P|S)SUBSCRIBE and (P|S)UNSUBSCRIBE: one reply per name; without
+    /// names, UNSUBSCRIBE forms drop every subscription of their kind.
+    async fn handle_subscription(
+        &mut self,
+        kind: SubKind,
+        subscribe: bool,
+        args: &[Bytes],
+    ) -> RespValue {
+        let verb = kind.verb(subscribe);
+        if subscribe && args.len() < 2 {
+            return RespValue::wrong_arity(verb);
+        }
+        let names: Vec<Bytes> = if args.len() > 1 {
             args[1..].to_vec()
         } else {
-            self.subscribed_channels.iter().cloned().collect()
+            self.subscription_set(kind).iter().cloned().collect()
         };
-
-        let mut responses = Vec::new();
-
-        for channel in channels {
-            self.subscribed_channels.remove(&channel);
-            let mut pubsub = self.state.pubsub.lock().await;
-            pubsub.unsubscribe(self.client_id, &channel);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("unsubscribe")),
-                RespValue::bulk_string(channel),
-                RespValue::integer(sub_count as i64),
-            ]));
-        }
-
-        if responses.is_empty() {
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("unsubscribe")),
+        if names.is_empty() {
+            return RespValue::array(vec![
+                RespValue::bulk_string(Bytes::from_static(verb.as_bytes())),
                 RespValue::Null,
                 RespValue::integer(0),
-            ])
-        } else if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
-                let _ = self.stream.write_all(&data).await;
+            ]);
+        }
+
+        let mut responses = Vec::with_capacity(names.len());
+        {
+            let state = Arc::clone(&self.state);
+            let mut pubsub = state.pubsub();
+            for name in names {
+                if subscribe {
+                    let tx = self.pubsub_tx.clone().expect("pub/sub sender is set");
+                    pubsub.subscribe(kind, self.client_id, name.clone(), &tx);
+                    self.subscription_set(kind).insert(name.clone());
+                } else {
+                    pubsub.unsubscribe(kind, self.client_id, &name);
+                    self.subscription_set(kind).remove(&name);
+                }
+                responses.push(RespValue::array(vec![
+                    RespValue::bulk_string(Bytes::from_static(verb.as_bytes())),
+                    RespValue::bulk_string(name),
+                    RespValue::integer(self.subscription_count(kind) as i64),
+                ]));
             }
-            responses.into_iter().last().unwrap()
-        }
-    }
-
-    async fn handle_psubscribe(&mut self, args: &[Bytes]) -> RespValue {
-        if args.len() < 2 {
-            return RespValue::error("ERR wrong number of arguments for 'psubscribe' command");
-        }
-        let patterns: Vec<Bytes> = args[1..].to_vec();
-        let mut responses = Vec::new();
-
-        for pattern in patterns {
-            self.subscribed_patterns.insert(pattern.clone());
-            let mut pubsub = self.state.pubsub.lock().await;
-            let tx = self.pubsub_tx.clone().unwrap();
-            pubsub.psubscribe(self.client_id, pattern.clone(), tx);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("psubscribe")),
-                RespValue::bulk_string(pattern),
-                RespValue::integer(sub_count as i64),
-            ]));
         }
 
-        if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
-                let _ = self.stream.write_all(&data).await;
-            }
-            responses.into_iter().last().unwrap()
+        // Every reply but the last is written here; the last is returned.
+        let last = responses.pop().expect("at least one name");
+        for resp in responses {
+            let data = self.pubsub_frame(resp).serialize();
+            let _ = self.stream.write_all(&data).await;
         }
-    }
-
-    async fn handle_punsubscribe(&mut self, args: &[Bytes]) -> RespValue {
-        let patterns: Vec<Bytes> = if args.len() > 1 {
-            args[1..].to_vec()
-        } else {
-            self.subscribed_patterns.iter().cloned().collect()
-        };
-
-        let mut responses = Vec::new();
-
-        for pattern in patterns {
-            self.subscribed_patterns.remove(&pattern);
-            let mut pubsub = self.state.pubsub.lock().await;
-            pubsub.punsubscribe(self.client_id, &pattern);
-            let sub_count = pubsub.client_channel_count(self.client_id)
-                + pubsub.client_pattern_count(self.client_id);
-            drop(pubsub);
-
-            responses.push(RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("punsubscribe")),
-                RespValue::bulk_string(pattern),
-                RespValue::integer(sub_count as i64),
-            ]));
-        }
-
-        if responses.is_empty() {
-            RespValue::array(vec![
-                RespValue::bulk_string(Bytes::from("punsubscribe")),
-                RespValue::Null,
-                RespValue::integer(0),
-            ])
-        } else if responses.len() == 1 {
-            responses.into_iter().next().unwrap()
-        } else {
-            for resp in &responses[..responses.len() - 1] {
-                let data = resp.serialize();
-                let _ = self.stream.write_all(&data).await;
-            }
-            responses.into_iter().last().unwrap()
-        }
-    }
-
-    async fn handle_publish(&self, args: &[Bytes]) -> RespValue {
-        if args.len() != 3 {
-            return RespValue::wrong_arity("publish");
-        }
-        let channel = args[1].clone();
-        let message = args[2].clone();
-        let mut pubsub = self.state.pubsub.lock().await;
-        let count = pubsub.publish(&channel, &message);
-        RespValue::integer(count)
+        last
     }
 
     async fn handle_pubsub_cmd(&self, args: &[Bytes]) -> RespValue {
@@ -1520,52 +2553,116 @@ impl Connection {
         }
 
         let subcmd = String::from_utf8_lossy(&args[1]).to_uppercase();
-        let pubsub = self.state.pubsub.lock().await;
-
-        match subcmd.as_str() {
-            "CHANNELS" => {
-                let pattern = if args.len() > 2 {
-                    Some(String::from_utf8_lossy(&args[2]).to_string())
-                } else {
-                    None
-                };
-
-                let channels: Vec<RespValue> = pubsub
-                    .channels
-                    .keys()
-                    .filter(|ch| {
-                        if let Some(ref pat) = pattern {
-                            let ch_str = String::from_utf8_lossy(ch);
-                            glob_match(pat, &ch_str)
-                        } else {
-                            true
-                        }
-                    })
-                    .map(|ch| RespValue::bulk_string(ch.clone()))
-                    .collect();
-                RespValue::array(channels)
-            }
-            "NUMSUB" => {
-                let mut result = Vec::new();
-                for ch_name in &args[2..] {
-                    result.push(RespValue::bulk_string(ch_name.clone()));
-                    let count = pubsub.channels.get(ch_name).map(|s| s.len()).unwrap_or(0);
-                    result.push(RespValue::integer(count as i64));
-                }
-                RespValue::array(result)
-            }
-            "NUMPAT" => {
-                let count: usize = pubsub.patterns.values().map(|s| s.len()).sum();
-                RespValue::integer(count as i64)
-            }
-            _ => RespValue::error(format!(
+        if subcmd == "HELP" && args.len() == 2 {
+            return crate::command::parse::help_reply(
+                "PUBSUB",
+                &[
+                    "CHANNELS [<pattern>]",
+                    "    Return the currently active channels matching a <pattern> (default: '*').",
+                    "NUMPAT",
+                    "    Return number of subscriptions to patterns.",
+                    "NUMSUB [<channel> ...]",
+                    "    Return the number of subscribers for the specified channels, excluding",
+                    "    pattern subscriptions(default: no channels).",
+                    "SHARDCHANNELS [<pattern>]",
+                    "    Return the currently active shard level channels matching a <pattern> (default: '*').",
+                    "SHARDNUMSUB [<shardchannel> ...]",
+                    "    Return the number of subscribers for the specified shard level channel(s)",
+                ],
+            );
+        }
+        let bad_arity = || {
+            RespValue::error(format!(
                 "ERR unknown subcommand or wrong number of arguments for 'pubsub|{}'",
                 subcmd.to_lowercase()
-            )),
+            ))
+        };
+        let pubsub = self.state.pubsub();
+        let channels = |kind: SubKind| {
+            let pattern = args.get(2).map(|p| String::from_utf8_lossy(p).into_owned());
+            RespValue::array(
+                pubsub
+                    .active(kind, pattern.as_deref())
+                    .into_iter()
+                    .map(RespValue::bulk_string)
+                    .collect(),
+            )
+        };
+        let numsub = |kind: SubKind| {
+            let mut out = Vec::with_capacity((args.len() - 2) * 2);
+            for name in &args[2..] {
+                out.push(RespValue::bulk_string(name.clone()));
+                out.push(RespValue::integer(pubsub.subscribers(kind, name) as i64));
+            }
+            RespValue::array(out)
+        };
+        match subcmd.as_str() {
+            "CHANNELS" if args.len() <= 3 => channels(SubKind::Channel),
+            "SHARDCHANNELS" if args.len() <= 3 => channels(SubKind::Shard),
+            "NUMSUB" => numsub(SubKind::Channel),
+            "SHARDNUMSUB" => numsub(SubKind::Shard),
+            // Unique patterns, however many clients share each.
+            "NUMPAT" if args.len() == 2 => RespValue::integer(pubsub.pattern_count() as i64),
+            _ => bad_arity(),
         }
     }
 
+    /// The OOM error if `args` must be refused for lack of memory.
+    async fn oom_refusal(&mut self, cmd_name: &str, args: &[Bytes]) -> Option<String> {
+        let cfg = crate::runtime_config::get();
+        let max = cfg.maxmemory();
+        if max == 0 || crate::memory::used() <= max {
+            return None;
+        }
+        let refused = if cmd_name == "EXEC" {
+            self.in_multi
+                && self
+                    .tx_queue
+                    .iter()
+                    .any(|q| crate::command::command_info::is_denyoom(q))
+        } else if self.in_multi {
+            !matches!(cmd_name, "DISCARD" | "QUIT" | "RESET")
+        } else {
+            crate::command::command_info::is_denyoom(args)
+        };
+        if !refused {
+            return None;
+        }
+        // Give the eviction policy a chance first.
+        let state = Arc::clone(&self.state);
+        let mut store = state.store.lock().await;
+        let over = store
+            .check_memory_limit(
+                max,
+                &cfg.maxmemory_policy(),
+                cfg.maxmemory_samples(),
+                cfg.lfu_log_factor(),
+                cfg.lfu_decay_time(),
+            )
+            .is_err();
+        self.process_tracking(&mut store, false);
+        over.then(|| OOM_ERROR.to_string())
+    }
+
     // === Transaction handlers ===
+
+    /// A command refused before running (Redis's rejectCommand): it flags an
+    /// open transaction, and a refused EXEC discards the transaction instead.
+    fn reject(&mut self, cmd_name: &str, error: String) -> RespValue {
+        if self.in_multi && cmd_name == "EXEC" {
+            self.in_multi = false;
+            self.tx_queue.clear();
+            self.tx_error = false;
+            self.watch_keys.clear();
+            return RespValue::error(format!(
+                "EXECABORT Transaction discarded because of: {}",
+                error.strip_prefix('-').unwrap_or(&error)
+            ));
+        }
+        self.tx_error |= self.in_multi;
+        self.rejected = true;
+        RespValue::error(error)
+    }
 
     fn handle_multi(&mut self) -> RespValue {
         if self.in_multi {
@@ -1591,8 +2688,25 @@ impl Connection {
             return RespValue::error("EXECABORT Transaction discarded because of previous errors.");
         }
 
-        // Acquire store lock ONCE for the entire transaction (WATCH check + all commands)
-        let mut store = self.state.store.lock().await;
+        crate::command::acl::set_current(&self.auth_username, Some(&self.handle));
+
+        // A transaction containing writes waits for CLIENT PAUSE WRITE.
+        let pausable = self
+            .tx_queue
+            .iter()
+            .find(|a| pausable_on_write_pause(&String::from_utf8_lossy(&a[0]).to_uppercase(), a));
+        if let Some(args) = pausable.cloned() {
+            let name = String::from_utf8_lossy(&args[0]).to_uppercase();
+            self.wait_if_paused(&name, &args).await;
+        } else if self.state.active_pause().is_some_and(|(_, all)| all) {
+            self.wait_if_paused("EXEC", &[]).await;
+        }
+
+        // Acquire store lock ONCE for the entire transaction (WATCH check + all
+        // commands). Locked through a cloned Arc so connection-level commands
+        // queued in the transaction (CLIENT ...) can run in between.
+        let state = Arc::clone(&self.state);
+        let mut store = state.store.lock().await;
 
         // Check WATCH keys under the same lock
         if !self.watch_keys.is_empty() {
@@ -1611,7 +2725,7 @@ impl Connection {
         // Execute all queued commands atomically under the same lock
         let queued = std::mem::take(&mut self.tx_queue);
         let mut results = Vec::with_capacity(queued.len());
-        // Keys touched by successful writes, for cache invalidation.
+        // Keys touched by successful writes (WAITAOF waits for their offset).
         let mut written_keys: Vec<Bytes> = Vec::new();
         let mut aof_entries: Vec<super::aof_log::Entry> = Vec::new();
 
@@ -1622,14 +2736,52 @@ impl Connection {
             let resp3_hint =
                 (self.resp_version == 3).then(|| super::resp3::Hint::new(&name, &args));
             let exec_db = self.db_index;
-            let mut ctx = CommandContext {
-                store: &mut store,
-                db_index: self.db_index,
-                args,
-                start_time: self.state.start_time,
+            let slow_args = args.clone();
+            let started = std::time::Instant::now();
+            let result = if let Err(reason) = self.acl_check_exec(&name, &args) {
+                RespValue::error(format!(
+                    "NOPERM ACLs rules changed between the moment the transaction was accumulated and the EXEC call. This command is no longer allowed for the following reason: {}",
+                    reason
+                ))
+            } else if name == "CLIENT" {
+                self.handle_client(&args).await
+            } else if name == "INFO" {
+                self.info_with_store(&store, &args).await
+            } else if name == "SSUBSCRIBE" {
+                // Redis denies it to clients that expect one reply per command.
+                RespValue::error("ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client")
+            } else if let Some((kind, subscribe)) = subscription_command(&name) {
+                self.handle_subscription(kind, subscribe, &args).await
+            } else {
+                let mut ctx = CommandContext {
+                    store: &mut store,
+                    db_index: self.db_index,
+                    args,
+                    start_time: self.state.start_time,
+                };
+                let is_script = is_script_command(&name);
+                if is_script {
+                    crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
+                }
+                let track_reads = self.tracks_reads();
+                if track_reads {
+                    ctx.store.set_track_reads(true);
+                }
+                let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
+                if track_reads {
+                    ctx.store.set_track_reads(false);
+                }
+                if is_script {
+                    let drained = crate::scripting_engine::stats::drain();
+                    for line in &drained.0.monitor_lines {
+                        self.state.monitors.broadcast(line.clone());
+                    }
+                    self.script_stats.push(drained);
+                }
+                self.db_index = ctx.db_index;
+                result
             };
-            let result = self.state.registry.execute(&mut ctx);
-            self.db_index = ctx.db_index;
+            self.slowlog_record(&slow_args, started.elapsed().as_micros() as u64);
             if let Some(args) = logged {
                 if self.state.aof_active {
                     aof_entries.extend(super::aof_log::command_entries(
@@ -1650,6 +2802,8 @@ impl Connection {
         }
 
         super::blocking::signal_ready(&self.state, &mut store);
+        crate::notification::flush(&self.state, &mut store).await;
+        self.process_tracking(&mut store, true);
 
         // Appended as MULTI ... EXEC while the store lock is held, so replay
         // applies the transaction atomically and in execution order.
@@ -1660,30 +2814,7 @@ impl Connection {
         }
         drop(store);
 
-        written_keys.sort();
-        written_keys.dedup();
-        self.invalidate_keys(&written_keys).await;
         RespValue::array(results)
-    }
-
-    /// Send client-side-caching invalidations for `keys`.
-    async fn invalidate_keys(&self, keys: &[Bytes]) {
-        for key in keys {
-            let targets = {
-                let tracking = self.state.tracking.lock().await;
-                tracking.invalidation_targets(key, self.client_id)
-            };
-            if targets.is_empty() {
-                continue;
-            }
-            let invalidation = RespValue::Push(vec![
-                RespValue::bulk_string(Bytes::from("invalidate")),
-                RespValue::array(vec![RespValue::bulk_string(key.clone())]),
-            ]);
-            for sender in &targets {
-                let _ = sender.send(invalidation.clone());
-            }
-        }
     }
 
     fn handle_discard(&mut self) -> RespValue {
@@ -1796,39 +2927,45 @@ fn compute_key_version(db: &mut crate::storage::Database, key: &Bytes) -> Option
     Some(hasher.finish())
 }
 
-/// Determine if a command is a read command (for client-side caching tracking).
-fn is_read_command(cmd: &str) -> bool {
+/// Run a command through the registry. Scripts can run for a long time
+/// (until SCRIPT KILL), so they run under `block_in_place`: otherwise tasks
+/// queued on this worker thread (including the clients that would send SCRIPT
+/// KILL) could not be scheduled until the script ends.
+fn execute_maybe_long(
+    registry: &crate::command::CommandRegistry,
+    cmd_name: &str,
+    ctx: &mut CommandContext,
+) -> RespValue {
+    if is_script_command(cmd_name)
+        && tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| registry.execute(ctx))
+    } else {
+        registry.execute(ctx)
+    }
+}
+
+/// Commands that run Lua scripts or functions.
+fn is_script_command(cmd_name: &str) -> bool {
     matches!(
-        cmd,
-        "GET"
-            | "MGET"
-            | "HGET"
-            | "HMGET"
-            | "HGETALL"
-            | "HKEYS"
-            | "HVALS"
-            | "LRANGE"
-            | "LINDEX"
-            | "LLEN"
-            | "SISMEMBER"
-            | "SMEMBERS"
-            | "SCARD"
-            | "SMISMEMBER"
-            | "ZSCORE"
-            | "ZRANGE"
-            | "ZRANK"
-            | "ZCARD"
-            | "ZRANGEBYSCORE"
-            | "XRANGE"
-            | "XREVRANGE"
-            | "XLEN"
-            | "JSON.GET"
-            | "JSON.TYPE"
-            | "STRLEN"
-            | "GETRANGE"
-            | "EXISTS"
-            | "TYPE"
-            | "TTL"
-            | "PTTL"
+        cmd_name,
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
     )
 }
+
+/// The pub/sub (un)subscribe commands: their namespace and whether they
+/// subscribe.
+fn subscription_command(cmd: &str) -> Option<(SubKind, bool)> {
+    Some(match cmd {
+        "SUBSCRIBE" => (SubKind::Channel, true),
+        "UNSUBSCRIBE" => (SubKind::Channel, false),
+        "PSUBSCRIBE" => (SubKind::Pattern, true),
+        "PUNSUBSCRIBE" => (SubKind::Pattern, false),
+        "SSUBSCRIBE" => (SubKind::Shard, true),
+        "SUNSUBSCRIBE" => (SubKind::Shard, false),
+        _ => return None,
+    })
+}
+
+const OOM_ERROR: &str = "OOM command not allowed when used memory > 'maxmemory'.";
