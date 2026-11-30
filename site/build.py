@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 BASE_URL = "https://zerosandonesllc.github.io/rCache/"
 REPO_URL = "https://github.com/ZerosAndOnesLLC/rCache"
+DISCORD_URL = "https://discord.gg/VXCQvUSk4Q"
 
 # Handler module -> group shown in the reference.
 MODULE_GROUPS = {
@@ -249,6 +250,7 @@ def main() -> None:
         "BUILD_DATE": today,
         "BASE_URL": BASE_URL,
         "REPO_URL": REPO_URL,
+        "DISCORD_URL": DISCORD_URL,
     }
 
     for name in ("index.html", "404.html", "llms.txt"):
