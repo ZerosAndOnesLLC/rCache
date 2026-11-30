@@ -64,14 +64,20 @@ pub fn cmd_quit_stub(_ctx: &mut CommandContext) -> RespValue {
 // Group 4: Other missing command stubs
 // ============================================================
 
-/// MONITOR - stub that returns OK then does nothing
-pub fn cmd_monitor(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::ok()
+/// MIGRATE - handled at connection level (needs network I/O). Reached only
+/// when queued inside MULTI, where blocking network I/O is not supported.
+pub fn cmd_migrate_stub(_ctx: &mut CommandContext) -> RespValue {
+    RespValue::error("ERR MIGRATE is not supported inside MULTI")
 }
 
-/// WAITAOF - stub returning [0, 0]
+/// MONITOR - handled at connection level. Reached only when queued inside MULTI.
+pub fn cmd_monitor(_ctx: &mut CommandContext) -> RespValue {
+    RespValue::error("ERR MONITOR is not allowed inside MULTI")
+}
+
+/// WAITAOF - handled at connection level (blocks). Reached only inside MULTI.
 pub fn cmd_waitaof(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::array(vec![RespValue::integer(0), RespValue::integer(0)])
+    RespValue::error("ERR WAITAOF is not allowed inside MULTI")
 }
 
 /// SPUBLISH channel message - sharded pub/sub stub

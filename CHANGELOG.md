@@ -1,5 +1,81 @@
 # Changelog
 
+## Unreleased
+
+### Features
+- **DUMP / RESTORE / RESTORE-ASKING** — serialize and restore keys of every type.
+  Supports `REPLACE`, `ABSTTL`, `IDLETIME`, `FREQ`. Payloads carry a version and
+  CRC64 and are portable between rCache instances (not to/from Redis).
+- **MIGRATE** — transfer keys to another rCache instance. Supports `COPY`,
+  `REPLACE`, `AUTH`, `AUTH2`, `KEYS`, destination db and timeout. The store lock
+  is not held during network I/O; source keys modified mid-transfer are kept.
+- **MONITOR** — streams every processed command in Redis format
+  (`<ts> [<db> <ip:port>] "cmd" "arg" ...`). Admin commands are skipped and
+  AUTH / HELLO AUTH / MIGRATE AUTH secrets are redacted. Zero cost when no
+  monitor is connected beyond one atomic load. `RESET` leaves monitor mode.
+- **WAITAOF** — blocks until the client's prior writes are fsynced to the local
+  AOF. Replica acknowledgements are always 0 (no replication yet); with
+  `numreplicas > 0` the call waits out its timeout, as Redis does.
+
+### Bug Fixes
+- `RENAME` and `COPY` now bump the destination key's version, so `WATCH`
+  detects them.
+- `ZMPOP` / `BZMPOP` now reply with `[member, score]` pairs instead of a flat
+  member/score list, matching Redis.
+- `SINTERSTORE`, `SDIFFSTORE`, `SUNIONSTORE`, `ZUNIONSTORE`, `ZINTERSTORE`,
+  `ZDIFFSTORE`, `SORT ... STORE` and `BITOP` now delete the destination when the
+  result is empty instead of storing an empty collection/string.
+- `SORT` on a missing key now honours `STORE` (returns 0, deletes destination).
+- **AOF persistence reworked** — restarting from the AOF now reproduces the
+  pre-restart dataset:
+  - Replay runs every logged command through the normal command handlers
+    (previously a hand-written interpreter that silently skipped ~50 write
+    commands such as INCR, APPEND, LPOP, HDEL, SREM, ZREM, RENAME).
+  - The writer emits `SELECT` when the database changes; writes to databases
+    other than 0 were previously replayed into database 0.
+  - Expiries are logged as absolute `PEXPIREAT` times, so restarts no longer
+    extend TTLs. `SPOP` is logged as `SREM` of the popped members,
+    time-dependent `RATELIMIT.*` as a state snapshot, `EVALSHA` as `EVAL`.
+  - Keys removed by lazy/active expiry or eviction are logged as `DEL`, and
+    lazy expiry is disabled during replay (as in Redis), so replay sees the
+    same key state the commands saw at runtime.
+  - Entries are appended while the store lock is held, so AOF order matches
+    execution order across connections.
+  - `MULTI`/`EXEC` blocks are applied only when complete; a truncated final
+    command is dropped with a warning instead of failing the load.
+  - Writes through the HTTP API (`PUT`, `DELETE`, `POST /api/v1/command`) are
+    now logged; previously they were lost on restart.
+  - `FUNCTION LOAD/DELETE/FLUSH` are logged, so functions survive restarts.
+- **BGREWRITEAOF** now rewrites the configured AOF file (it was hardcoded to
+  `appendonly.aof`) and reopens it, so later writes are no longer appended to
+  the replaced, unlinked file. The rewrite stores one `RESTORE` per key plus an
+  absolute `PEXPIREAT`. It now returns an error when AOF is disabled.
+- Commands executed by `EXEC` are now written to the AOF (wrapped in
+  `MULTI`/`EXEC`) and invalidate client-side caches. Previously transactional
+  writes were never logged, so they were lost on restart from AOF.
+- `appendfsync everysec` now fsyncs pending AOF data from a 1-second background
+  task. Previously fsync happened only on the next write after a second had
+  passed, so the final writes before a quiet period could stay unsynced.
+
+- **RESP3 reply shapes** — for `HELLO 3` clients, replies now follow Redis 7:
+  maps (HGETALL, CONFIG GET, XREAD/XREADGROUP, XINFO, ACL GETUSER), sets
+  (SMEMBERS, SINTER, SUNION, SDIFF), doubles (ZSCORE, ZINCRBY, ZADD INCR,
+  ZMSCORE), `[member, score]` pairs for WITHSCORES / ZPOPMIN / ZPOPMAX /
+  ZMPOP / BZPOP*, HRANDFIELD WITHVALUES pairs, verbatim INFO, and RESP3 nulls
+  at any depth. Applies inside EXEC too. RESP2 replies are unchanged.
+
+- **Blocking commands** — BLPOP, BRPOP, BLMOVE, BRPOPLPUSH, BLMPOP, BZPOPMIN,
+  BZPOPMAX, BZMPOP, XREAD BLOCK and XREADGROUP BLOCK now block until data
+  arrives, the timeout expires (0 = forever), or `CLIENT UNBLOCK
+  id [TIMEOUT|ERROR]` releases them. Any change to a watched key (push, ZADD,
+  XADD, RENAME, COPY, SWAPDB, scripts, HTTP API) wakes its waiters; each element
+  goes to exactly one client. `XREAD ... $` is pinned when the client blocks.
+  Inside MULTI they keep their non-blocking behaviour, as in Redis.
+
+### Maintenance
+- Dependencies updated to latest compatible releases; removed unused `thiserror`.
+- RDB value encoding factored into reusable `write_value` / `read_value` (no format change).
+
 ## 0.10.3 (2026-04-07)
 
 ### Bug Fixes

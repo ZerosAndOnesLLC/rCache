@@ -528,8 +528,8 @@ pub fn cmd_xdel(ctx: &mut CommandContext) -> RespValue {
 
     // Parse all IDs first
     let mut ids: Vec<StreamId> = Vec::new();
-    for i in 2..ctx.args.len() {
-        let id_str = String::from_utf8_lossy(&ctx.args[i]).to_string();
+    for arg in ctx.args.iter().skip(2) {
+        let id_str = String::from_utf8_lossy(arg).to_string();
         match parse_stream_id(&id_str) {
             Ok(id) => ids.push(id),
             Err(e) => return e,
@@ -1279,8 +1279,8 @@ pub fn cmd_xack(ctx: &mut CommandContext) -> RespValue {
     let group_name = ctx.args[2].clone();
 
     let mut ids: Vec<StreamId> = Vec::new();
-    for i in 3..ctx.args.len() {
-        let id_str = String::from_utf8_lossy(&ctx.args[i]).to_string();
+    for arg in ctx.args.iter().skip(3) {
+        let id_str = String::from_utf8_lossy(arg).to_string();
         match parse_stream_id(&id_str) {
             Ok(id) => ids.push(id),
             Err(e) => return e,
@@ -1486,8 +1486,8 @@ pub fn cmd_xclaim(ctx: &mut CommandContext) -> RespValue {
     };
 
     let mut ids: Vec<StreamId> = Vec::new();
-    for i in 5..ctx.args.len() {
-        let arg_str = String::from_utf8_lossy(&ctx.args[i]).to_uppercase();
+    for arg in ctx.args.iter().skip(5) {
+        let arg_str = String::from_utf8_lossy(arg).to_uppercase();
         // Stop at option flags
         if arg_str == "IDLE"
             || arg_str == "TIME"
@@ -1497,7 +1497,7 @@ pub fn cmd_xclaim(ctx: &mut CommandContext) -> RespValue {
         {
             break;
         }
-        let id_str = String::from_utf8_lossy(&ctx.args[i]).to_string();
+        let id_str = String::from_utf8_lossy(arg).to_string();
         match parse_stream_id(&id_str) {
             Ok(id) => ids.push(id),
             Err(e) => return e,

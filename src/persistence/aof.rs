@@ -1,11 +1,12 @@
 use bytes::Bytes;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
+use crate::protocol::RespValue;
 use crate::storage::Store;
-use crate::storage::types::RedisObject;
 
 /// Maximum multibulk element count accepted from an AOF entry (mirrors the
 /// RESP parser's limit). Guards replay of a tampered/corrupt AOF against
@@ -20,6 +21,14 @@ pub struct AofWriter {
     writer: BufWriter<File>,
     fsync_mode: FsyncMode,
     last_fsync: Instant,
+    /// Logical byte offset of everything appended since open (monotonic,
+    /// unaffected by rewrites).
+    write_offset: u64,
+    /// Database the AOF stream is positioned in (None = unknown, emit SELECT).
+    current_db: Option<usize>,
+    /// Highest `write_offset` known to be durable on disk. Published to
+    /// WAITAOF waiters on every fsync.
+    fsynced: watch::Sender<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,179 +62,201 @@ impl AofWriter {
             writer: BufWriter::new(file),
             fsync_mode,
             last_fsync: Instant::now(),
+            write_offset: 0,
+            current_db: None,
+            fsynced: watch::Sender::new(0),
         })
     }
 
-    /// Append a command (as RESP array of bulk strings) to the AOF.
-    pub fn append(&mut self, args: &[Bytes]) -> io::Result<()> {
-        // Write as RESP array
-        write!(self.writer, "*{}\r\n", args.len())?;
-        for arg in args {
-            write!(self.writer, "${}\r\n", arg.len())?;
-            self.writer.write_all(arg)?;
-            self.writer.write_all(b"\r\n")?;
-        }
+    pub fn fsync_mode(&self) -> FsyncMode {
+        self.fsync_mode
+    }
 
-        match self.fsync_mode {
-            FsyncMode::Always => {
-                self.writer.flush()?;
-                self.writer.get_ref().sync_data()?;
-            }
-            FsyncMode::Everysec => {
-                self.writer.flush()?;
-                if self.last_fsync.elapsed() >= Duration::from_secs(1) {
-                    self.writer.get_ref().sync_data()?;
-                    self.last_fsync = Instant::now();
-                }
-            }
-            FsyncMode::No => {
-                // Let the OS handle flushing
-                self.writer.flush()?;
-            }
-        }
+    /// Offset just past the last appended command.
+    pub fn write_offset(&self) -> u64 {
+        self.write_offset
+    }
 
+    /// Subscribe to the durable (fsynced) offset.
+    pub fn subscribe_fsynced(&self) -> watch::Receiver<u64> {
+        self.fsynced.subscribe()
+    }
+
+    /// True when appended data has not yet been fsynced.
+    pub fn has_unsynced(&self) -> bool {
+        *self.fsynced.borrow() < self.write_offset
+    }
+
+    /// Flush and fsync now, then publish the new durable offset.
+    pub fn fsync_now(&mut self) -> io::Result<()> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
+        self.last_fsync = Instant::now();
+        self.mark_synced();
         Ok(())
     }
 
-    /// Rewrite the AOF from the current store state.
-    /// Creates a new temp file, writes all current data, then replaces the old file.
+    fn mark_synced(&self) {
+        let off = self.write_offset;
+        self.fsynced.send_if_modified(|cur| {
+            if *cur < off {
+                *cur = off;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Append a single command in the current database context.
+    /// Used for transaction markers (`MULTI`/`EXEC`), which carry no db.
+    pub fn append(&mut self, args: &[Bytes]) -> io::Result<()> {
+        self.write_command(args)?;
+        self.apply_fsync_policy()
+    }
+
+    /// Append commands that executed in `db`, emitting `SELECT` when the AOF
+    /// stream's current database differs. Optionally wraps them in
+    /// `MULTI`/`EXEC` so replay applies them atomically. One fsync-policy
+    /// application covers the whole batch.
+    pub fn append_batch(
+        &mut self,
+        entries: &[(usize, Vec<Bytes>)],
+        atomic: bool,
+    ) -> io::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // Emit the SELECT for the first entry outside MULTI so the block
+        // itself starts in the right database.
+        let atomic = atomic && entries.len() > 1;
+        if atomic {
+            self.select_db(entries[0].0)?;
+            self.write_command(&[Bytes::from_static(b"MULTI")])?;
+        }
+        for (db, args) in entries {
+            self.select_db(*db)?;
+            self.write_command(args)?;
+        }
+        if atomic {
+            self.write_command(&[Bytes::from_static(b"EXEC")])?;
+        }
+        self.apply_fsync_policy()
+    }
+
+    fn select_db(&mut self, db: usize) -> io::Result<()> {
+        if self.current_db != Some(db) {
+            self.write_command(&[Bytes::from_static(b"SELECT"), Bytes::from(db.to_string())])?;
+            self.current_db = Some(db);
+        }
+        Ok(())
+    }
+
+    fn write_command(&mut self, args: &[Bytes]) -> io::Result<()> {
+        let mut written = 0u64;
+        let header = format!("*{}\r\n", args.len());
+        self.writer.write_all(header.as_bytes())?;
+        written += header.len() as u64;
+        for arg in args {
+            let len_line = format!("${}\r\n", arg.len());
+            self.writer.write_all(len_line.as_bytes())?;
+            self.writer.write_all(arg)?;
+            self.writer.write_all(b"\r\n")?;
+            written += (len_line.len() + arg.len() + 2) as u64;
+        }
+        self.write_offset += written;
+        Ok(())
+    }
+
+    fn apply_fsync_policy(&mut self) -> io::Result<()> {
+        match self.fsync_mode {
+            FsyncMode::Always => self.fsync_now(),
+            FsyncMode::Everysec => {
+                self.writer.flush()?;
+                if self.last_fsync.elapsed() >= Duration::from_secs(1) {
+                    self.fsync_now()?;
+                }
+                Ok(())
+            }
+            // Let the OS decide when to write back.
+            FsyncMode::No => self.writer.flush(),
+        }
+    }
+
+    /// Rewrite the AOF as the minimal command set reproducing `store`:
+    /// `SELECT` per non-empty database, then `RESTORE key 0 <payload>` and an
+    /// absolute `PEXPIREAT` for keys with a TTL. Written to a temp file,
+    /// fsynced, then atomically renamed over the live AOF; this writer then
+    /// reopens the new file, so later appends land in it.
     pub fn rewrite(&mut self, store: &Store) -> io::Result<()> {
+        // Flush anything buffered for the old file first.
+        self.writer.flush()?;
+
         let (file, temp_path) = crate::persistence::util::create_temp_file(&self.path)?;
-        {
-            let mut writer = BufWriter::new(file);
-
-            let now = Instant::now();
-
+        let result = (|| -> io::Result<()> {
+            let mut w = BufWriter::new(file);
             for db_index in 0..store.db_count() {
                 let db = store.db(db_index);
                 if db.is_empty() {
                     continue;
                 }
-
-                // SELECT db
-                if db_index > 0 {
-                    write_resp_command(
-                        &mut writer,
-                        &[Bytes::from("SELECT"), Bytes::from(db_index.to_string())],
-                    )?;
-                }
-
-                // Compute the wall-clock baseline once per database. Inside the
-                // entry loop we use db.get_expire() — keeping the lookups in the
-                // original structure avoids the full clone of every TTL entry
-                // that the previous implementation performed up front.
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-
+                write_resp_command(
+                    &mut w,
+                    &[
+                        Bytes::from_static(b"SELECT"),
+                        Bytes::from(db_index.to_string()),
+                    ],
+                )?;
+                let now = Instant::now();
                 for (key, value) in db.iter() {
-                    match value {
-                        RedisObject::String(s) => {
-                            write_resp_command(
-                                &mut writer,
-                                &[Bytes::from("SET"), key.clone(), s.clone()],
-                            )?;
-                        }
-                        RedisObject::List(list) => {
-                            if !list.is_empty() {
-                                let mut args = vec![Bytes::from("RPUSH"), key.clone()];
-                                for item in list {
-                                    args.push(item.clone());
-                                }
-                                write_resp_command(&mut writer, &args)?;
-                            }
-                        }
-                        RedisObject::Set(set) => {
-                            if !set.is_empty() {
-                                let mut args = vec![Bytes::from("SADD"), key.clone()];
-                                for member in set {
-                                    args.push(member.clone());
-                                }
-                                write_resp_command(&mut writer, &args)?;
-                            }
-                        }
-                        RedisObject::Hash(hash) => {
-                            if !hash.is_empty() {
-                                let mut args = vec![Bytes::from("HSET"), key.clone()];
-                                for (field, val) in hash {
-                                    args.push(field.clone());
-                                    args.push(val.clone());
-                                }
-                                write_resp_command(&mut writer, &args)?;
-                            }
-                        }
-                        RedisObject::SortedSet(zset) => {
-                            if !zset.members.is_empty() {
-                                let mut args = vec![Bytes::from("ZADD"), key.clone()];
-                                for (member, score) in &zset.members {
-                                    args.push(Bytes::from(score.to_string()));
-                                    args.push(member.clone());
-                                }
-                                write_resp_command(&mut writer, &args)?;
-                            }
-                        }
-                        RedisObject::Stream(stream) => {
-                            for (id, fields) in &stream.entries {
-                                let mut args = vec![
-                                    Bytes::from("XADD"),
-                                    key.clone(),
-                                    Bytes::from(id.to_string()),
-                                ];
-                                for (k, v) in fields {
-                                    args.push(k.clone());
-                                    args.push(v.clone());
-                                }
-                                write_resp_command(&mut writer, &args)?;
-                            }
-                        }
-                        RedisObject::Json(value) => {
-                            let json_str =
-                                serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
-                            write_resp_command(
-                                &mut writer,
-                                &[
-                                    Bytes::from("JSON.SET"),
-                                    key.clone(),
-                                    Bytes::from("$"),
-                                    Bytes::from(json_str),
-                                ],
-                            )?;
-                        }
+                    let expire = db.get_expire(key);
+                    if expire.is_some_and(|at| at <= now) {
+                        continue; // already expired; don't resurrect
                     }
-
-                    // Write PEXPIREAT if the key has an expiry
-                    if let Some(expire_at) = db.get_expire(key)
-                        && expire_at > now
-                    {
-                        let remaining = expire_at - now;
-                        let expire_ms = now_ms + remaining.as_millis() as u64;
+                    let payload = crate::persistence::dump::serialize(value)?;
+                    write_resp_command(
+                        &mut w,
+                        &[
+                            Bytes::from_static(b"RESTORE"),
+                            key.clone(),
+                            Bytes::from_static(b"0"),
+                            Bytes::from(payload),
+                        ],
+                    )?;
+                    if let Some(at) = expire {
+                        let ms = crate::persistence::propagate::instant_to_unix_ms(at);
                         write_resp_command(
-                            &mut writer,
+                            &mut w,
                             &[
-                                Bytes::from("PEXPIREAT"),
+                                Bytes::from_static(b"PEXPIREAT"),
                                 key.clone(),
-                                Bytes::from(expire_ms.to_string()),
+                                Bytes::from(ms.to_string()),
                             ],
                         )?;
                     }
                 }
             }
-
-            writer.flush()?;
-            writer.get_ref().sync_data()?;
+            w.flush()?;
+            w.get_ref().sync_data()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(e);
         }
 
-        // Replace the old AOF with the new one
         std::fs::rename(&temp_path, &self.path)?;
 
-        // Re-open the file for appending
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
         crate::persistence::util::with_secure_mode(&mut opts);
-        let file = opts.open(&self.path)?;
-        self.writer = BufWriter::new(file);
-
+        self.writer = BufWriter::new(opts.open(&self.path)?);
+        // The rewritten file ends in the last database it selected; force an
+        // explicit SELECT before the next append.
+        self.current_db = None;
+        // The rewritten file is fsynced and reflects every prior write.
+        self.last_fsync = Instant::now();
+        self.mark_synced();
         Ok(())
     }
 
@@ -235,7 +266,7 @@ impl AofWriter {
     }
 }
 
-/// Write a RESP command (array of bulk strings) to a writer.
+/// Write a single RESP command (array of bulk strings) to a writer.
 fn write_resp_command(w: &mut impl Write, args: &[Bytes]) -> io::Result<()> {
     write!(w, "*{}\r\n", args.len())?;
     for arg in args {
@@ -246,412 +277,175 @@ fn write_resp_command(w: &mut impl Write, args: &[Bytes]) -> io::Result<()> {
     Ok(())
 }
 
-/// Replay an AOF file into a store using the command registry.
-/// This is a simplified replay that directly applies commands to the store.
+/// Replay an AOF file into `store` through the normal command handlers.
+///
+/// * Lazy expiry is disabled while loading so every command sees the key
+///   state it saw at runtime; expired keys are reaped by active expiry later.
+/// * `MULTI` ... `EXEC` blocks are applied only when complete.
+/// * A truncated final command (e.g. a crash mid-write) is dropped with a
+///   warning instead of failing the whole load, like Redis's
+///   `aof-load-truncated yes`.
+///
+/// Returns the number of commands applied.
 pub fn replay(path: &Path, store: &mut Store) -> io::Result<usize> {
     if !path.exists() {
         return Ok(0);
     }
+    let registry = crate::command::CommandRegistry::new();
+    let mut reader = BufReader::new(File::open(path)?);
+    let start_time = Instant::now();
 
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let mut commands_replayed = 0;
-    let mut current_db: usize = 0;
+    store.set_loading(true);
+    let mut db_index = 0usize;
+    let mut applied = 0usize;
+    let mut failed = 0usize;
+    let mut tx: Option<Vec<Vec<Bytes>>> = None;
 
-    while let Some(args) = read_resp_command(&mut reader)? {
+    let mut run = |store: &mut Store, db_index: &mut usize, args: Vec<Bytes>| {
+        let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+        let mut ctx = crate::command::CommandContext {
+            store,
+            db_index: *db_index,
+            args,
+            start_time,
+        };
+        let result = registry.execute(&mut ctx);
+        *db_index = ctx.db_index;
+        if let RespValue::Error(e) = result {
+            failed += 1;
+            tracing::warn!("AOF replay: '{}' failed: {}", name, e);
+        }
+    };
+
+    let outcome = loop {
+        let args = match read_resp_command(&mut reader) {
+            Ok(Some(args)) => args,
+            Ok(None) => break Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                tracing::warn!("AOF replay: truncated final command ignored");
+                break Ok(());
+            }
+            Err(e) => break Err(e),
+        };
         if args.is_empty() {
             continue;
         }
-
-        let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
-
-        match cmd_name.as_str() {
-            "SELECT" => {
-                if args.len() >= 2
-                    && let Ok(idx) = String::from_utf8_lossy(&args[1]).parse::<usize>()
-                    && idx < store.db_count()
-                {
-                    current_db = idx;
+        if args[0].eq_ignore_ascii_case(b"MULTI") {
+            tx = Some(Vec::new());
+            continue;
+        }
+        if args[0].eq_ignore_ascii_case(b"EXEC") {
+            if let Some(queued) = tx.take() {
+                for cmd in queued {
+                    run(store, &mut db_index, cmd);
+                    applied += 1;
                 }
             }
-            "SET" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    let value = args[2].clone();
-                    store
-                        .db_mut(current_db)
-                        .set_raw(key, RedisObject::String(value));
-                }
-                // Handle SET with EX/PX/EXAT/PXAT options
-                if args.len() >= 5 {
-                    let key = args[1].clone();
-                    let opt = String::from_utf8_lossy(&args[3]).to_uppercase();
-                    match opt.as_str() {
-                        "EX" => {
-                            if let Ok(secs) = String::from_utf8_lossy(&args[4]).parse::<u64>() {
-                                store.db_mut(current_db).set_expire_raw(
-                                    key,
-                                    Instant::now() + Duration::from_secs(secs),
-                                );
-                            }
-                        }
-                        "PX" => {
-                            if let Ok(ms) = String::from_utf8_lossy(&args[4]).parse::<u64>() {
-                                store.db_mut(current_db).set_expire_raw(
-                                    key,
-                                    Instant::now() + Duration::from_millis(ms),
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            "DEL" | "UNLINK" => {
-                for arg in &args[1..] {
-                    store.db_mut(current_db).remove(arg);
-                }
-            }
-            "RPUSH" | "LPUSH" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    let db = store.db_mut(current_db);
-                    let list = match db.get_mut(&key) {
-                        Some(RedisObject::List(l)) => l,
-                        _ => {
-                            db.set_raw(
-                                key.clone(),
-                                RedisObject::List(std::collections::VecDeque::new()),
-                            );
-                            match db.get_mut(&key) {
-                                Some(RedisObject::List(l)) => l,
-                                _ => continue,
-                            }
-                        }
-                    };
-                    for item in &args[2..] {
-                        if cmd_name == "RPUSH" {
-                            list.push_back(item.clone());
-                        } else {
-                            list.push_front(item.clone());
-                        }
-                    }
-                }
-            }
-            "SADD" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    let db = store.db_mut(current_db);
-                    let set = match db.get_mut(&key) {
-                        Some(RedisObject::Set(s)) => s,
-                        _ => {
-                            db.set_raw(
-                                key.clone(),
-                                RedisObject::Set(std::collections::HashSet::new()),
-                            );
-                            match db.get_mut(&key) {
-                                Some(RedisObject::Set(s)) => s,
-                                _ => continue,
-                            }
-                        }
-                    };
-                    for member in &args[2..] {
-                        set.insert(member.clone());
-                    }
-                }
-            }
-            "HSET" => {
-                if args.len() >= 4 && (args.len() - 2) % 2 == 0 {
-                    let key = args[1].clone();
-                    let db = store.db_mut(current_db);
-                    let hash = match db.get_mut(&key) {
-                        Some(RedisObject::Hash(h)) => h,
-                        _ => {
-                            db.set_raw(
-                                key.clone(),
-                                RedisObject::Hash(std::collections::HashMap::new()),
-                            );
-                            match db.get_mut(&key) {
-                                Some(RedisObject::Hash(h)) => h,
-                                _ => continue,
-                            }
-                        }
-                    };
-                    for chunk in args[2..].chunks(2) {
-                        if chunk.len() == 2 {
-                            hash.insert(chunk[0].clone(), chunk[1].clone());
-                        }
-                    }
-                }
-            }
-            "ZADD" => {
-                if args.len() >= 4 && (args.len() - 2) % 2 == 0 {
-                    let key = args[1].clone();
-                    let db = store.db_mut(current_db);
-                    let zset = match db.get_mut(&key) {
-                        Some(RedisObject::SortedSet(z)) => z,
-                        _ => {
-                            db.set_raw(
-                                key.clone(),
-                                RedisObject::SortedSet(crate::storage::types::SortedSetData::new()),
-                            );
-                            match db.get_mut(&key) {
-                                Some(RedisObject::SortedSet(z)) => z,
-                                _ => continue,
-                            }
-                        }
-                    };
-                    for chunk in args[2..].chunks(2) {
-                        if chunk.len() == 2
-                            && let Ok(score) = String::from_utf8_lossy(&chunk[0]).parse::<f64>()
-                        {
-                            zset.insert(chunk[1].clone(), score);
-                        }
-                    }
-                }
-            }
-            "EXPIRE" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    if let Ok(secs) = String::from_utf8_lossy(&args[2]).parse::<u64>() {
-                        let db = store.db_mut(current_db);
-                        if db.exists(&key) {
-                            db.set_expire_raw(key, Instant::now() + Duration::from_secs(secs));
-                        }
-                    }
-                }
-            }
-            "PEXPIRE" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    if let Ok(ms) = String::from_utf8_lossy(&args[2]).parse::<u64>() {
-                        let db = store.db_mut(current_db);
-                        if db.exists(&key) {
-                            db.set_expire_raw(key, Instant::now() + Duration::from_millis(ms));
-                        }
-                    }
-                }
-            }
-            "EXPIREAT" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    if let Ok(ts) = String::from_utf8_lossy(&args[2]).parse::<u64>() {
-                        let now_secs = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        if ts > now_secs {
-                            let db = store.db_mut(current_db);
-                            if db.exists(&key) {
-                                db.set_expire_raw(
-                                    key,
-                                    Instant::now() + Duration::from_secs(ts - now_secs),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            "PEXPIREAT" => {
-                if args.len() >= 3 {
-                    let key = args[1].clone();
-                    if let Ok(ts_ms) = String::from_utf8_lossy(&args[2]).parse::<u64>() {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        if ts_ms > now_ms {
-                            let db = store.db_mut(current_db);
-                            if db.exists(&key) {
-                                db.set_expire_raw(
-                                    key,
-                                    Instant::now() + Duration::from_millis(ts_ms - now_ms),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            "PERSIST" => {
-                if args.len() >= 2 {
-                    store.db_mut(current_db).persist(&args[1]);
-                }
-            }
-            "FLUSHDB" => {
-                store.db_mut(current_db).flush();
-            }
-            "FLUSHALL" => {
-                store.flush_all();
-            }
-            "JSON.SET" => {
-                if args.len() >= 4 {
-                    let key = args[1].clone();
-                    let json_str = String::from_utf8_lossy(&args[3]);
-                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_str) {
-                        store
-                            .db_mut(current_db)
-                            .set_raw(key, RedisObject::Json(value));
-                    }
-                }
-            }
-            _ => {
-                // Skip unknown commands during replay
-                tracing::debug!("AOF replay: skipping unknown command '{}'", cmd_name);
+            continue;
+        }
+        match tx.as_mut() {
+            Some(queued) => queued.push(args),
+            None => {
+                run(store, &mut db_index, args);
+                applied += 1;
             }
         }
-
-        commands_replayed += 1;
-    }
-
-    Ok(commands_replayed)
-}
-
-/// Read a single RESP array command from the reader.
-/// Returns None at EOF.
-fn read_resp_command(reader: &mut BufReader<File>) -> io::Result<Option<Vec<Bytes>>> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 {
-        return Ok(None);
-    }
-
-    let line = line.trim_end_matches('\n').trim_end_matches('\r');
-
-    if !line.starts_with('*') {
-        // Not a RESP array, skip
-        return Ok(Some(vec![]));
-    }
-
-    let count: usize = match line[1..].parse() {
-        Ok(c) => c,
-        Err(_) => return Ok(Some(vec![])),
     };
 
-    // Bound the multibulk count from a possibly-tampered AOF so a huge `*N`
-    // header can't force a giant reservation (OOM / capacity-overflow panic).
+    if let Some(queued) = tx {
+        tracing::warn!(
+            "AOF replay: discarded incomplete MULTI block ({} commands)",
+            queued.len()
+        );
+    }
+    if failed > 0 {
+        tracing::warn!("AOF replay: {} commands returned errors", failed);
+    }
+    store.set_loading(false);
+    outcome.map(|()| applied)
+}
+
+/// Read one RESP array command. Returns `Ok(None)` at a clean EOF and an
+/// `UnexpectedEof` error when the file ends mid-command.
+fn read_resp_command(reader: &mut impl BufRead) -> io::Result<Option<Vec<Bytes>>> {
+    let truncated = || io::Error::new(io::ErrorKind::UnexpectedEof, "truncated AOF command");
+    let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+
+    let mut line = Vec::new();
+    if reader.read_until(b'\n', &mut line)? == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with(b"\r\n") {
+        return Err(truncated());
+    }
+    let header = &line[..line.len() - 2];
+    let count: usize = header
+        .strip_prefix(b"*")
+        .and_then(|n| std::str::from_utf8(n).ok())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| invalid("expected AOF multibulk header"))?;
+    // Bound the count from a possibly-tampered AOF so a huge `*N` header
+    // can't force a giant reservation.
     if count > AOF_MAX_MULTIBULK {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "AOF multibulk count exceeds limit",
-        ));
+        return Err(invalid("AOF multibulk count exceeds limit"));
     }
 
     let mut args = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        // Read $N\r\n
-        let mut size_line = String::new();
-        reader.read_line(&mut size_line)?;
-        let size_line = size_line.trim_end_matches('\n').trim_end_matches('\r');
-
-        if !size_line.starts_with('$') {
-            continue;
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\r\n") {
+            return Err(truncated());
         }
-
-        let size: usize = match size_line[1..].parse() {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        // Bound the bulk length so a huge `$N` header can't pre-allocate
-        // gigabytes before any data is read (and `size + 2` can't overflow).
+        let size: usize = line[..line.len() - 2]
+            .strip_prefix(b"$")
+            .and_then(|n| std::str::from_utf8(n).ok())
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| invalid("expected AOF bulk length"))?;
+        // Bound the bulk length so a huge `$N` can't pre-allocate gigabytes.
         if size > AOF_MAX_BULK {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "AOF bulk length exceeds limit",
-            ));
+            return Err(invalid("AOF bulk length exceeds limit"));
         }
-
-        // Read exactly `size` bytes + \r\n
         let mut buf = vec![0u8; size + 2];
-        reader.read_exact(&mut buf)?;
-        buf.truncate(size); // Remove the \r\n
+        reader.read_exact(&mut buf)?; // UnexpectedEof on truncation
+        if &buf[size..] != b"\r\n" {
+            return Err(invalid("AOF bulk not terminated by CRLF"));
+        }
+        buf.truncate(size);
         args.push(Bytes::from(buf));
     }
-
     Ok(Some(args))
-}
-
-/// Set of write commands that should be logged to AOF.
-pub fn is_write_command(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "SET"
-            | "SETNX"
-            | "SETEX"
-            | "PSETEX"
-            | "MSET"
-            | "MSETNX"
-            | "APPEND"
-            | "SETRANGE"
-            | "INCR"
-            | "DECR"
-            | "INCRBY"
-            | "DECRBY"
-            | "INCRBYFLOAT"
-            | "GETSET"
-            | "GETDEL"
-            | "GETEX"
-            | "DEL"
-            | "UNLINK"
-            | "EXPIRE"
-            | "PEXPIRE"
-            | "EXPIREAT"
-            | "PEXPIREAT"
-            | "PERSIST"
-            | "RENAME"
-            | "RENAMENX"
-            | "COPY"
-            | "LPUSH"
-            | "RPUSH"
-            | "LPUSHX"
-            | "RPUSHX"
-            | "LPOP"
-            | "RPOP"
-            | "LSET"
-            | "LINSERT"
-            | "LREM"
-            | "LTRIM"
-            | "LMOVE"
-            | "LMPOP"
-            | "SADD"
-            | "SREM"
-            | "SPOP"
-            | "SMOVE"
-            | "SDIFFSTORE"
-            | "SINTERSTORE"
-            | "SUNIONSTORE"
-            | "HSET"
-            | "HSETNX"
-            | "HDEL"
-            | "HINCRBY"
-            | "HINCRBYFLOAT"
-            | "ZADD"
-            | "ZREM"
-            | "ZINCRBY"
-            | "ZPOPMIN"
-            | "ZPOPMAX"
-            | "ZUNIONSTORE"
-            | "ZINTERSTORE"
-            | "ZDIFFSTORE"
-            | "FLUSHDB"
-            | "FLUSHALL"
-            | "SWAPDB"
-            | "SELECT"
-            | "JSON.SET"
-            | "JSON.DEL"
-            | "JSON.NUMINCRBY"
-            | "JSON.STRAPPEND"
-            | "JSON.ARRAPPEND"
-            | "JSON.ARRPOP"
-            | "JSON.TOGGLE"
-            | "JSON.NUMMULTBY"
-            | "JSON.CLEAR"
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_offsets_track_bytes_and_fsync() {
+        let dir = std::env::temp_dir().join("rcache_test_aof_offsets");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("offsets.aof");
+        let _ = std::fs::remove_file(&path);
+
+        let mut writer = AofWriter::open(&path, FsyncMode::No).unwrap();
+        let rx = writer.subscribe_fsynced();
+        writer
+            .append(&[Bytes::from("SET"), Bytes::from("k"), Bytes::from("v")])
+            .unwrap();
+        // *3\r\n $3\r\nSET\r\n $1\r\nk\r\n $1\r\nv\r\n
+        assert_eq!(writer.write_offset(), 4 + 9 + 7 + 7);
+        assert!(writer.has_unsynced());
+        assert_eq!(*rx.borrow(), 0);
+
+        writer.fsync_now().unwrap();
+        assert!(!writer.has_unsynced());
+        assert_eq!(*rx.borrow(), writer.write_offset());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            writer.write_offset()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn test_aof_write_and_replay() {
@@ -718,27 +512,22 @@ mod tests {
             let mut store = Store::new(16);
             store.db_mut(0).set_raw(
                 Bytes::from("counter"),
-                RedisObject::String(Bytes::from("99")),
+                crate::storage::RedisObject::String(Bytes::from("99")),
             );
             writer.rewrite(&store).unwrap();
         }
 
         // Replay the rewritten AOF should give us just the final state
         let mut store = Store::new(16);
-        let count = replay(&path, &mut store).unwrap();
-        assert_eq!(count, 1);
+        replay(&path, &mut store).unwrap();
         assert_eq!(store.db(0).len(), 1);
+        match store.db_mut(0).get(&Bytes::from("counter")) {
+            Some(crate::storage::types::RedisObject::String(v)) => {
+                assert_eq!(v, &Bytes::from("99"))
+            }
+            _ => panic!("counter not restored"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn test_is_write_command() {
-        assert!(is_write_command("SET"));
-        assert!(is_write_command("DEL"));
-        assert!(is_write_command("ZADD"));
-        assert!(!is_write_command("GET"));
-        assert!(!is_write_command("PING"));
-        assert!(!is_write_command("INFO"));
     }
 }

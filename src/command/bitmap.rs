@@ -307,8 +307,13 @@ pub fn cmd_bitop(ctx: &mut CommandContext) -> RespValue {
         };
         let result: Vec<u8> = src.iter().map(|b| !b).collect();
         let len = result.len() as i64;
-        ctx.db()
-            .set(destkey, RedisObject::String(Bytes::from(result)));
+        // A zero-length result deletes the destination, as in Redis.
+        if result.is_empty() {
+            ctx.db().remove(&destkey);
+        } else {
+            ctx.db()
+                .set(destkey, RedisObject::String(Bytes::from(result)));
+        }
         return RespValue::integer(len);
     }
 
@@ -351,8 +356,12 @@ pub fn cmd_bitop(ctx: &mut CommandContext) -> RespValue {
     }
 
     let len = result.len() as i64;
-    ctx.db()
-        .set(destkey, RedisObject::String(Bytes::from(result)));
+    if result.is_empty() {
+        ctx.db().remove(&destkey);
+    } else {
+        ctx.db()
+            .set(destkey, RedisObject::String(Bytes::from(result)));
+    }
     RespValue::integer(len)
 }
 

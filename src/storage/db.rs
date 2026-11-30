@@ -49,6 +49,20 @@ pub struct Database {
     /// instead of rehashing the entire value.
     pub(crate) versions: HashMap<Bytes, u64>,
     pub(crate) version_clock: u64,
+    /// While loading (AOF replay), keys never expire lazily: a logged command
+    /// must see the same key state it saw at runtime. Expired keys are removed
+    /// by the active expiry cycle once loading completes.
+    loading: bool,
+    /// When enabled, keys removed by expiry or eviction are recorded so the
+    /// server can propagate them as DELs (AOF). Off unless AOF is enabled, so
+    /// the log never grows without a consumer.
+    log_removals: bool,
+    removed_log: Vec<Bytes>,
+    /// Keys that blocked clients wait on (refcounted), and those among them
+    /// modified since the last drain. Checked on every version bump; empty
+    /// (one branch) when no client is blocked.
+    watched: HashMap<Bytes, u32>,
+    ready: Vec<Bytes>,
 }
 
 impl Database {
@@ -62,12 +76,71 @@ impl Database {
             used_memory: 0,
             versions: HashMap::new(),
             version_clock: 0,
+            loading: false,
+            log_removals: false,
+            removed_log: Vec::new(),
+            watched: HashMap::new(),
+            ready: Vec::new(),
         }
+    }
+
+    /// Register interest in `key` for a blocked client.
+    pub fn watch_blocking(&mut self, key: &Bytes) {
+        *self.watched.entry(key.clone()).or_insert(0) += 1;
+    }
+
+    /// Drop one blocked client's interest in `key`.
+    pub fn unwatch_blocking(&mut self, key: &Bytes) {
+        if let Some(n) = self.watched.get_mut(key) {
+            *n -= 1;
+            if *n == 0 {
+                self.watched.remove(key);
+            }
+        }
+    }
+
+    /// Take watched keys modified since the last call.
+    pub fn take_ready(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.ready)
+    }
+
+    pub(crate) fn set_loading(&mut self, loading: bool) {
+        self.loading = loading;
+    }
+
+    pub(crate) fn set_log_removals(&mut self, enabled: bool) {
+        self.log_removals = enabled;
+        if !enabled {
+            self.removed_log.clear();
+        }
+    }
+
+    /// Look up a key without lazy expiry, LRU/LFU touches, or version bumps.
+    pub fn peek(&self, key: &Bytes) -> Option<&RedisObject> {
+        self.data.get(key)
+    }
+
+    /// Take the keys removed by expiry/eviction since the last call.
+    pub fn take_removed(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.removed_log)
+    }
+
+    /// Remove a key because it expired or was evicted (not by a client
+    /// command), recording it for propagation.
+    pub fn remove_implicit(&mut self, key: &Bytes) -> Option<RedisObject> {
+        let removed = self.remove(key);
+        if removed.is_some() && self.log_removals {
+            self.removed_log.push(key.clone());
+        }
+        removed
     }
 
     fn bump_version(&mut self, key: &Bytes) {
         self.version_clock = self.version_clock.wrapping_add(1);
         self.versions.insert(key.clone(), self.version_clock);
+        if !self.watched.is_empty() && self.watched.contains_key(key) {
+            self.ready.push(key.clone());
+        }
     }
 
     /// Monotonic key version. Returns None if the key doesn't exist.
@@ -82,7 +155,7 @@ impl Database {
     /// Get a value, performing lazy expiration check.
     pub fn get(&mut self, key: &Bytes) -> Option<&RedisObject> {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return None;
         }
         self.touch_lru(key);
@@ -94,7 +167,7 @@ impl Database {
     /// callers obtain &mut to mutate; WATCH semantics treat this as a change.
     pub fn get_mut(&mut self, key: &Bytes) -> Option<&mut RedisObject> {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return None;
         }
         self.touch_lru(key);
@@ -114,13 +187,11 @@ impl Database {
         default: F,
     ) -> &mut RedisObject {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
         }
         self.touch_lru(key);
         self.touch_lfu(key);
-
-        self.version_clock = self.version_clock.wrapping_add(1);
-        self.versions.insert(key.clone(), self.version_clock);
+        self.bump_version(key);
 
         use std::collections::hash_map::Entry;
         match self.data.entry(key.clone()) {
@@ -150,6 +221,23 @@ impl Database {
         self.data.insert(key, value);
     }
 
+    /// Store the result of a `*STORE` command at `key`: an empty collection
+    /// deletes the destination instead (Redis never keeps empty collections).
+    pub fn store_result(&mut self, key: Bytes, value: RedisObject) {
+        let empty = match &value {
+            RedisObject::List(l) => l.is_empty(),
+            RedisObject::Set(s) => s.is_empty(),
+            RedisObject::Hash(h) => h.is_empty(),
+            RedisObject::SortedSet(z) => z.members.is_empty(),
+            _ => false,
+        };
+        if empty {
+            self.remove(&key);
+        } else {
+            self.set(key, value);
+        }
+    }
+
     /// Set a value, keeping the existing expiration if any.
     pub fn set_keep_ttl(&mut self, key: Bytes, value: RedisObject) {
         self.touch_lru(&key);
@@ -168,7 +256,7 @@ impl Database {
     /// Check if a key exists (with lazy expiration).
     pub fn exists(&mut self, key: &Bytes) -> bool {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return false;
         }
         self.data.contains_key(key)
@@ -211,6 +299,9 @@ impl Database {
 
     /// Check if a key has expired.
     fn is_expired(&self, key: &Bytes) -> bool {
+        if self.loading {
+            return false;
+        }
         if let Some(expire) = self.expires.get(key) {
             Instant::now() >= *expire
         } else {
@@ -221,7 +312,7 @@ impl Database {
     /// Get the TTL remaining in milliseconds, or None if no expiry.
     pub fn ttl_ms(&mut self, key: &Bytes) -> Option<i64> {
         if self.is_expired(key) {
-            self.remove(key);
+            self.remove_implicit(key);
             return Some(-2); // Key doesn't exist
         }
         if !self.data.contains_key(key) {
@@ -280,14 +371,9 @@ impl Database {
             .collect();
 
         for key in expired_keys {
-            if let Some(obj) = self.data.remove(&key) {
-                let size = key.len() + obj.estimate_memory() + 64;
-                self.used_memory = self.used_memory.saturating_sub(size);
+            if self.remove_implicit(&key).is_some() {
+                deleted += 1;
             }
-            self.expires.remove(&key);
-            self.lru_map.remove(&key);
-            self.lfu_map.remove(&key);
-            deleted += 1;
         }
 
         deleted
@@ -310,7 +396,7 @@ impl Database {
             })
             .collect();
         for k in expired_keys {
-            self.remove(&k);
+            self.remove_implicit(&k);
         }
         result
     }
@@ -322,7 +408,7 @@ impl Database {
         loop {
             let key = self.data.keys().choose(&mut rng)?.clone();
             if self.is_expired(&key) {
-                self.remove(&key);
+                self.remove_implicit(&key);
                 if self.data.is_empty() {
                     return None;
                 }
@@ -335,7 +421,7 @@ impl Database {
     /// Rename a key. Returns false if source doesn't exist.
     pub fn rename(&mut self, from: &Bytes, to: Bytes) -> bool {
         if self.is_expired(from) {
-            self.remove(from);
+            self.remove_implicit(from);
             return false;
         }
         if let Some(value) = self.data.remove(from) {
@@ -359,6 +445,9 @@ impl Database {
             // [C1] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
+            // The destination changed: WATCH and blocked clients must see it.
+            self.versions.remove(from);
+            self.bump_version(&to);
             true
         } else {
             false
@@ -381,12 +470,15 @@ impl Database {
         std::mem::swap(&mut self.lfu_map, &mut other.lfu_map);
         // [M4] Also swap used_memory
         std::mem::swap(&mut self.used_memory, &mut other.used_memory);
+        // Every watched key may now hold different data.
+        self.ready.extend(self.watched.keys().cloned());
+        other.ready.extend(other.watched.keys().cloned());
     }
 
     /// Copy a key to a destination. Returns false if source doesn't exist.
     pub fn copy_key(&mut self, from: &Bytes, to: Bytes, replace: bool) -> bool {
         if self.is_expired(from) {
-            self.remove(from);
+            self.remove_implicit(from);
             return false;
         }
         if !replace && self.data.contains_key(&to) {
@@ -412,6 +504,7 @@ impl Database {
             // [C4] Add destination to lru/lfu maps
             self.touch_lru(&to);
             self.touch_lfu(&to);
+            self.bump_version(&to);
             true
         } else {
             false
@@ -512,6 +605,19 @@ impl Database {
             if r < p {
                 entry.counter = entry.counter.saturating_add(1);
             }
+        }
+    }
+
+    /// Set the LFU counter for an existing key (RESTORE ... FREQ).
+    pub fn set_lfu(&mut self, key: &Bytes, counter: u8) {
+        if self.data.contains_key(key) {
+            self.lfu_map.insert(
+                key.clone(),
+                LfuCounter {
+                    counter,
+                    decr_time: current_minutes(),
+                },
+            );
         }
     }
 

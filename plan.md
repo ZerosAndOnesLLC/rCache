@@ -93,12 +93,12 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count]`
 
 ### 2.2 Blocking List Operations
-- [ ] Blocking waitlist: per-key queue of waiting clients
+- [x] Blocking waitlist: per-key queue of waiting clients — *BlockingRegistry keyed by (db, key); wake-ups via Database ready-key signalling*
 - [x] `BLPOP key [key ...] timeout`
 - [x] `BRPOP key [key ...] timeout`
 - [x] `BLMOVE source destination LEFT|RIGHT LEFT|RIGHT timeout`
 - [x] `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]`
-- [ ] Wake blocked clients on LPUSH/RPUSH to watched keys
+- [x] Wake blocked clients on LPUSH/RPUSH to watched keys — *any modification of a watched key wakes its waiters*
 
 ### 2.3 Sets
 - [x] Internal representation: `HashSet<Bytes>`
@@ -141,7 +141,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `TYPE key`
 - [x] `OBJECT ENCODING key`, `OBJECT REFCOUNT key`, `OBJECT IDLETIME key`, `OBJECT FREQ key`, `OBJECT HELP`
 - [x] `COPY source destination [DB destination-db] [REPLACE]`
-- [ ] `DUMP key`, `RESTORE key ttl serialized-value [REPLACE] [ABSTTL]`
+- [x] `DUMP key`, `RESTORE key ttl serialized-value [REPLACE] [ABSTTL]` — *rCache-native payload (not Redis-portable); IDLETIME accepted but not applied*
 - [x] `TOUCH key [key ...]`
 - [x] `SORT key [BY pattern] [LIMIT offset count] [GET pattern ...] [ASC|DESC] [ALPHA] [STORE dest]`
 - [x] `SORT_RO`
@@ -205,17 +205,17 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `GEOHASH key [member ...]`
 
 ### 4.4 RESP3 Protocol
-- [ ] New types: Null, Double, Boolean, Blob Error, Verbatim String, Big Number, Map, Set, Push
+- [x] New types: Null, Double, Boolean, Blob Error, Verbatim String, Big Number, Map, Set, Push
 - [x] `HELLO [protover [AUTH username password] [SETNAME clientname]]`
-- [ ] Per-connection protocol version tracking (default RESP2, upgrade to RESP3)
-- [ ] Push messages (`>` type) for pub/sub in RESP3 mode
+- [x] Per-connection protocol version tracking (default RESP2, upgrade to RESP3)
+- [x] Push messages (`>` type) for pub/sub in RESP3 mode
 
 ### 4.5 Server Commands Expansion
 - [x] Full `INFO` sections: server, clients, memory, persistence, stats, replication, cpu, keyspace, commandstats
 - [x] `CONFIG GET pattern`, `CONFIG SET param value [...]`, `CONFIG REWRITE`, `CONFIG RESETSTAT`
 - [x] `CLIENT LIST [TYPE type]`, `CLIENT GETNAME`, `CLIENT SETNAME name`
 - [x] `CLIENT ID`, `CLIENT INFO`, `CLIENT KILL [filters]`
-- [ ] `CLIENT PAUSE timeout [WRITE|ALL]`, `CLIENT UNPAUSE`
+- [ ] `CLIENT PAUSE timeout [WRITE|ALL]`, `CLIENT UNPAUSE` — *not implemented*
 - [x] `SLOWLOG GET [count]`, `SLOWLOG LEN`, `SLOWLOG RESET`
 - [x] `LATENCY LATEST`, `LATENCY HISTORY event`, `LATENCY RESET`
 - [x] `MEMORY USAGE key [SAMPLES count]`
@@ -232,14 +232,14 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] Include expiry timestamps in serialized entries
 - [x] `SAVE` (blocking, foreground)
 - [x] `BGSAVE` — snapshot current state in background task (clone/fork approach)
-- [ ] `save` config directive: periodic auto-save based on changes + time thresholds
-- [ ] Save on graceful shutdown
+- [ ] `save` config directive: periodic auto-save based on changes + time thresholds — *not implemented*
+- [ ] Save on graceful shutdown — *SHUTDOWN command saves; no SIGTERM/SIGINT handler*
 
 ### 5.2 RDB Snapshots — Load
 - [x] Parse RDB file on startup
 - [x] Reconstruct all data types from binary format
 - [x] Skip expired keys during load
-- [ ] CRC64 checksum verification
+- [x] CRC64 checksum verification
 - [x] `LASTSAVE` (timestamp of last successful save)
 
 ### 5.3 AOF — Append Only File
@@ -248,12 +248,12 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] Background fsync task for `everysec` mode
 - [x] AOF replay on startup (after RDB load if both exist)
 - [x] `BGREWRITEAOF` — compact AOF by writing minimal commands from current state
-- [ ] Multi-Part AOF (MP-AOF): base file (RDB format) + incremental files + manifest
+- [ ] Multi-Part AOF (MP-AOF): base file (RDB format) + incremental files + manifest — *not implemented*
 
 ### 5.4 Hybrid Persistence
-- [ ] `aof-use-rdb-preamble yes` — AOF base is RDB format (faster loads)
+- [ ] `aof-use-rdb-preamble yes` — AOF base is RDB format (faster loads) — *not implemented*
 - [x] Startup loading priority: AOF preferred over RDB if AOF enabled
-- [ ] `WAITAOF numlocal numreplicas timeout`
+- [x] `WAITAOF numlocal numreplicas timeout` — *local fsync acks; replica acks always 0 until replication exists*
 
 ---
 
@@ -271,15 +271,15 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `volatile-lru` — approximate LRU among keys with TTL
 - [x] `allkeys-random`, `volatile-random`
 - [x] `volatile-ttl` — evict shortest TTL
-- [ ] Eviction pool (16 best candidates across sampling rounds)
+- [x] Eviction pool (16 best candidates across sampling rounds)
 - [x] Run eviction check before every write command when at memory limit
 
 ### 6.3 LFU Eviction
-- [ ] LFU counter: 8-bit logarithmic counter + 16-bit decay timestamp (reuses LRU field)
-- [ ] Probabilistic increment: `1 / (counter * lfu-log-factor + 1)`
-- [ ] Time-based decay: decrement based on `lfu-decay-time`
-- [ ] `allkeys-lfu`, `volatile-lfu` policies
-- [ ] `OBJECT FREQ key`
+- [x] LFU counter: 8-bit logarithmic counter + 16-bit decay timestamp (reuses LRU field)
+- [x] Probabilistic increment: `1 / (counter * lfu-log-factor + 1)`
+- [x] Time-based decay: decrement based on `lfu-decay-time`
+- [x] `allkeys-lfu`, `volatile-lfu` policies
+- [x] `OBJECT FREQ key`
 
 ---
 
@@ -287,26 +287,26 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 
 ### 7.1 ACL System
 - [x] User registry with default user
-- [ ] Per-user: enabled/disabled, passwords, allowed commands, allowed keys, allowed channels
-- [ ] Command categories (`@read`, `@write`, `@admin`, `@dangerous`, etc.) with bitmask checks
-- [ ] Key pattern matching (`~pattern`, `%R~pattern`, `%W~pattern`)
+- [x] Per-user: enabled/disabled, passwords, allowed commands, allowed keys, allowed channels
+- [x] Command categories (`@read`, `@write`, `@admin`, `@dangerous`, etc.) with bitmask checks — *category lists, not bitmasks*
+- [ ] Key pattern matching (`~pattern`, `%R~pattern`, `%W~pattern`) — *`~pattern` done; `%R~`/`%W~` missing*
 - [x] `ACL SETUSER`, `ACL GETUSER`, `ACL DELUSER`, `ACL LIST`, `ACL USERS`
 - [x] `ACL WHOAMI`, `ACL CAT [category]`
 - [x] `ACL LOG [count|RESET]`
-- [ ] `ACL SAVE`, `ACL LOAD` (persist to file)
+- [ ] `ACL SAVE`, `ACL LOAD` (persist to file) — *not implemented*
 - [x] `AUTH username password` (RESP2 + RESP3)
-- [ ] ACL check on every command dispatch (fast path with bitmasks)
+- [x] ACL check on every command dispatch (fast path with bitmasks)
 
 ### 7.2 Lua Scripting
-- [ ] Embed Lua runtime (`mlua` crate)
+- [x] Embed Lua runtime (`mlua` crate)
 - [x] `EVAL script numkeys key [key ...] arg [arg ...]`
 - [x] `EVALSHA sha1 numkeys key [key ...] arg [arg ...]`
-- [ ] `redis.call()` and `redis.pcall()` callbacks into command engine
-- [ ] SHA1-based script cache
+- [x] `redis.call()` and `redis.pcall()` callbacks into command engine
+- [x] SHA1-based script cache
 - [x] `SCRIPT LOAD`, `SCRIPT EXISTS`, `SCRIPT FLUSH`
-- [ ] Atomic execution (block other commands during script)
-- [ ] `lua-time-limit` config, `SCRIPT KILL` for read-only scripts
-- [ ] `redis.log()`, `redis.error_reply()`, `redis.status_reply()` helpers
+- [x] Atomic execution (block other commands during script)
+- [ ] `lua-time-limit` config, `SCRIPT KILL` for read-only scripts — *SCRIPT KILL is a no-op OK; no time limit*
+- [x] `redis.log()`, `redis.error_reply()`, `redis.status_reply()` helpers
 
 ### 7.3 Redis Functions
 - [x] `FUNCTION LOAD [REPLACE] library-code`
@@ -314,7 +314,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [x] `FCALL_RO` (read-only variant)
 - [x] `FUNCTION LIST`, `FUNCTION DELETE`, `FUNCTION DUMP`, `FUNCTION RESTORE`
 - [x] `FUNCTION STATS`, `FUNCTION FLUSH`
-- [ ] Persist functions in RDB/AOF
+- [ ] Persist functions in RDB/AOF — *AOF done (FUNCTION LOAD/DELETE/FLUSH logged); RDB missing*
 
 ---
 
@@ -363,7 +363,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 ### 9.2 Stream Reading
 - [x] `XREAD [COUNT count] [BLOCK ms] STREAMS key [key ...] id [id ...]`
 - [x] Special ID `$` (new entries only)
-- [ ] Blocking XREAD with wake-on-XADD
+- [x] Blocking XREAD with wake-on-XADD — *`$` pinned at block time*
 
 ### 9.3 Consumer Groups
 - [x] Per-group state: last delivered ID, PEL (pending entries list)
@@ -405,7 +405,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 
 ### 10.4 Slot Migration
 - [ ] `CLUSTER SETSLOT slot MIGRATING node-id` / `IMPORTING node-id` / `NODE node-id` / `STABLE`
-- [ ] `MIGRATE host port key|"" dest-db timeout [COPY] [REPLACE] [AUTH pw] [KEYS key ...]`
+- [x] `MIGRATE host port key|"" dest-db timeout [COPY] [REPLACE] [AUTH pw] [KEYS key ...]` — *rCache→rCache only; not available inside MULTI*
 - [ ] Atomic key transfer during migration
 - [ ] `CLUSTER ADDSLOTS`, `CLUSTER DELSLOTS`, `CLUSTER ADDSLOTSRANGE`, `CLUSTER DELSLOTSRANGE`
 
@@ -419,7 +419,7 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [ ] Automatic failover when master is detected as FAIL
 
 ### 10.6 Sharded Pub/Sub
-- [ ] `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`
+- [ ] `SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH` — *registered as stubs only*
 - [ ] Route messages to node owning the channel's hash slot
 - [ ] `PUBSUB SHARDCHANNELS`, `PUBSUB SHARDNUMSUB`
 
@@ -428,15 +428,15 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 ## Phase 11: Advanced & Ecosystem
 
 ### 11.1 Keyspace Notifications
-- [ ] `notify-keyspace-events` config (K, E, g, $, l, s, h, z, x, e, t, m flags)
-- [ ] Publish on `__keyevent@<db>__:<event>` and `__keyspace@<db>__:<key>` channels
-- [ ] Integrate with Pub/Sub system
+- [ ] `notify-keyspace-events` config (K, E, g, $, l, s, h, z, x, e, t, m flags) — *config parsed, but see below*
+- [ ] Publish on `__keyevent@<db>__:<event>` and `__keyspace@<db>__:<key>` channels — *notify() in src/notification.rs has no call sites*
+- [ ] Integrate with Pub/Sub system — *not wired into command execution*
 
 ### 11.2 Client-Side Caching
 - [x] `CLIENT TRACKING ON|OFF [REDIRECT id] [PREFIX prefix] [BCAST] [OPTIN] [OPTOUT] [NOLOOP]`
-- [ ] Track keys read by each client
-- [ ] Send invalidation messages on key mutation
-- [ ] Broadcasting mode with prefix matching
+- [x] Track keys read by each client
+- [x] Send invalidation messages on key mutation
+- [ ] Broadcasting mode with prefix matching — *only CLIENT TRACKING ON|OFF supported*
 - [x] `CLIENT CACHING YES|NO` (per-command opt-in/out)
 - [x] `CLIENT NO-TOUCH ON|OFF`
 
@@ -454,10 +454,10 @@ A high-performance, Redis/Valkey-compatible in-memory data store written in Rust
 - [ ] Timer and event hook APIs for modules
 
 ### 11.5 Per-Field Hash Expiration
-- [ ] Per-field TTL tracking within hash data structure
+- [ ] Per-field TTL tracking within hash data structure — *HEXPIRE family registered as stubs*
 - [x] `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`
 - [x] `HPERSIST`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`
-- [ ] Active + lazy expiration for hash fields
+- [ ] Active + lazy expiration for hash fields — *not implemented*
 
 ### 11.6 LCS & Advanced String Operations
 - [x] `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]`

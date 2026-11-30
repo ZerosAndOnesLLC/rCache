@@ -1,4 +1,9 @@
+pub(crate) mod aof_log;
+pub(crate) mod blocking;
 mod connection;
+pub(crate) mod migrate;
+mod monitor;
+mod resp3;
 
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
@@ -192,6 +197,8 @@ pub struct SharedState {
     pub pubsub: Mutex<PubSubManager>,
     pub next_client_id: AtomicU64,
     pub aof_writer: Mutex<Option<AofWriter>>,
+    /// True when an AOF writer is open (fixed at startup).
+    pub aof_active: bool,
     /// Total commands processed (all connections).
     pub commands_processed: AtomicU64,
     /// Total connections accepted since startup.
@@ -223,6 +230,10 @@ pub struct SharedState {
     /// eliminates lock-ordering hazards and lets writes consult the reverse
     /// index in O(1) instead of iterating every tracked client.
     pub tracking: Mutex<TrackingState>,
+    /// Clients in MONITOR mode.
+    pub monitors: monitor::MonitorRegistry,
+    /// Clients blocked in BLPOP, XREAD BLOCK, etc.
+    pub blocking: blocking::BlockingRegistry,
 }
 
 #[derive(Default)]
@@ -321,13 +332,19 @@ impl Server {
         // truth read by both the RESP and HTTP enforcement paths).
         crate::command::acl::init_default_password(self.config.requirepass.as_deref());
 
+        // Expired/evicted keys are propagated to the AOF as DELs.
+        let aof_active = aof_writer.is_some();
+        let mut store = self.store;
+        store.set_log_removals(aof_active);
+
         let state = Arc::new(SharedState {
-            store: Mutex::new(self.store),
+            store: Mutex::new(store),
             config: self.config.clone(),
             registry: CommandRegistry::new(),
             start_time: Instant::now(),
             pubsub: Mutex::new(PubSubManager::new()),
             next_client_id: AtomicU64::new(1),
+            aof_active,
             aof_writer: Mutex::new(aof_writer),
             commands_processed: AtomicU64::new(0),
             connections_total: AtomicU64::new(0),
@@ -341,6 +358,8 @@ impl Server {
             slowlog_next_id: AtomicU64::new(0),
             namespaces: Mutex::new(HashMap::new()),
             tracking: Mutex::new(TrackingState::default()),
+            monitors: monitor::MonitorRegistry::default(),
+            blocking: blocking::BlockingRegistry::default(),
             auth_failures: Mutex::new(HashMap::new()),
         });
 
@@ -350,6 +369,29 @@ impl Server {
             tokio::spawn(async move {
                 if let Err(e) = crate::http::run_http_server(http_state, http_port).await {
                     tracing::error!("HTTP server error: {}", e);
+                }
+            });
+        }
+
+        // appendfsync everysec: fsync pending AOF data once per second even
+        // when no further writes arrive (append only fsyncs opportunistically),
+        // which also wakes WAITAOF waiters.
+        if self.config.aof_enabled
+            && FsyncMode::from(self.config.appendfsync.as_str()) == FsyncMode::Everysec
+        {
+            let fsync_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let mut aof = fsync_state.aof_writer.lock().await;
+                    if let Some(writer) = aof.as_mut()
+                        && writer.has_unsynced()
+                        && let Err(e) = writer.fsync_now()
+                    {
+                        tracing::error!("AOF background fsync error: {}", e);
+                    }
                 }
             });
         }
@@ -364,6 +406,10 @@ impl Server {
                 tokio::time::sleep(interval).await;
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
+                if expire_state.aof_active {
+                    let removed = aof_log::drain_removed(&mut store);
+                    aof_log::append(&expire_state, &removed, false).await;
+                }
             }
         });
 
@@ -440,7 +486,7 @@ impl Server {
                                     stream,
                                     state.clone(),
                                     client_id,
-                                    Some(addr.ip()),
+                                    Some(addr),
                                 );
                                 if let Err(e) = conn.handle().await {
                                     tracing::debug!("TLS connection {} error: {}", addr, e);
@@ -493,7 +539,7 @@ impl Server {
                 tracing::debug!("New connection from {} (client_id={})", addr, client_id);
                 let stream = connection::MaybeTls::Plain(socket);
                 let mut conn =
-                    connection::Connection::new(stream, state.clone(), client_id, Some(addr.ip()));
+                    connection::Connection::new(stream, state.clone(), client_id, Some(addr));
                 if let Err(e) = conn.handle().await {
                     tracing::debug!("Connection {} error: {}", addr, e);
                 }

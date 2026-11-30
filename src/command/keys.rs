@@ -400,7 +400,8 @@ pub fn cmd_sort(ctx: &mut CommandContext) -> RespValue {
             return RespValue::wrong_type();
         }
         Some(_) => return RespValue::wrong_type(),
-        None => return RespValue::array(vec![]),
+        // Missing key sorts as empty; options (incl. STORE) still apply.
+        None => Vec::new(),
     };
 
     let mut alpha = false;
@@ -480,7 +481,7 @@ pub fn cmd_sort(ctx: &mut CommandContext) -> RespValue {
     if let Some(dest) = store_dest {
         let list: std::collections::VecDeque<Bytes> = sorted.into_iter().collect();
         let len = list.len() as i64;
-        ctx.db().set(dest, RedisObject::List(list));
+        ctx.db().store_result(dest, RedisObject::List(list));
         RespValue::integer(len)
     } else {
         let items: Vec<RespValue> = sorted.into_iter().map(RespValue::bulk_string).collect();
@@ -531,14 +532,114 @@ pub fn cmd_move(ctx: &mut CommandContext) -> RespValue {
     RespValue::integer(1)
 }
 
-/// DUMP key — rCache does not implement Redis's binary DUMP/RESTORE wire
-/// format, so this returns an explicit unsupported error rather than leaking
-/// internal Debug formatting (which earlier versions did).
-pub fn cmd_dump(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR DUMP/RESTORE serialization not supported in rCache")
+/// DUMP key — serialize the value at `key` into an rCache DUMP payload.
+///
+/// The payload is portable between rCache instances (see
+/// `persistence::dump`), not to/from Redis.
+pub fn cmd_dump(ctx: &mut CommandContext) -> RespValue {
+    let key = ctx.args[1].clone();
+    match ctx.db().get(&key) {
+        Some(value) => match crate::persistence::dump::serialize(value) {
+            Ok(payload) => RespValue::bulk_string(Bytes::from(payload)),
+            Err(e) => RespValue::error(format!("ERR DUMP failed: {}", e)),
+        },
+        None => RespValue::Null,
+    }
 }
 
-/// RESTORE key ttl serialized-value [REPLACE]
-pub fn cmd_restore(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR DUMP/RESTORE serialization not supported in rCache")
+/// RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency]
+///
+/// `ttl` is milliseconds (0 = no expiry), or an absolute Unix ms timestamp with
+/// ABSTTL. IDLETIME is validated but not applied: rCache's LRU is an access
+/// counter, not a clock, so an idle time cannot be represented.
+pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
+    let key = ctx.args[1].clone();
+    let ttl = match super::parse::int(&ctx.args[2]) {
+        Some(v) => v,
+        None => return RespValue::error("ERR value is not an integer or out of range"),
+    };
+
+    let mut replace = false;
+    let mut absttl = false;
+    let mut idletime: Option<i64> = None;
+    let mut freq: Option<u8> = None;
+    let mut i = 4;
+    while i < ctx.args.len() {
+        let opt = String::from_utf8_lossy(&ctx.args[i]).to_ascii_uppercase();
+        match opt.as_str() {
+            "REPLACE" => replace = true,
+            "ABSTTL" => absttl = true,
+            "IDLETIME" if i + 1 < ctx.args.len() && freq.is_none() => {
+                i += 1;
+                match super::parse::int(&ctx.args[i]) {
+                    Some(v) if v >= 0 => idletime = Some(v),
+                    Some(_) => {
+                        return RespValue::error("ERR Invalid IDLETIME value, must be >= 0");
+                    }
+                    None => {
+                        return RespValue::error("ERR value is not an integer or out of range");
+                    }
+                }
+            }
+            "FREQ" if i + 1 < ctx.args.len() && idletime.is_none() => {
+                i += 1;
+                match super::parse::int(&ctx.args[i]) {
+                    Some(v) if (0..=255).contains(&v) => freq = Some(v as u8),
+                    Some(_) => {
+                        return RespValue::error("ERR Invalid FREQ value, must be >= 0 and <= 255");
+                    }
+                    None => {
+                        return RespValue::error("ERR value is not an integer or out of range");
+                    }
+                }
+            }
+            _ => return RespValue::error("ERR syntax error"),
+        }
+        i += 1;
+    }
+
+    if ttl < 0 {
+        return RespValue::error("ERR Invalid TTL value, must be >= 0");
+    }
+
+    if !replace && ctx.db().exists(&key) {
+        return RespValue::error("BUSYKEY Target key name already exists.");
+    }
+
+    let value = match crate::persistence::dump::deserialize(&ctx.args[3]) {
+        Some(v) => v,
+        None => return RespValue::error("ERR DUMP payload version or checksum are wrong"),
+    };
+
+    // Resolve the expiry. A TTL already in the past means the key is
+    // restored-and-immediately-expired: Redis deletes any existing key and
+    // returns OK without creating the new one.
+    let expire_at = if ttl == 0 {
+        None
+    } else {
+        let remaining_ms = if absttl {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64;
+            ttl - now_ms
+        } else {
+            ttl
+        };
+        if remaining_ms <= 0 {
+            ctx.db().remove(&key);
+            return RespValue::ok();
+        }
+        Some(Instant::now() + Duration::from_millis(remaining_ms as u64))
+    };
+
+    let db = ctx.db();
+    db.set(key.clone(), value);
+    if let Some(when) = expire_at {
+        db.set_expire(&key, when);
+    }
+    if let Some(f) = freq {
+        db.set_lfu(&key, f);
+    }
+    RespValue::ok()
 }

@@ -45,6 +45,42 @@ impl Store {
         self.databases.len()
     }
 
+    /// Toggle loading mode (disables lazy expiry) on every database.
+    pub fn set_loading(&mut self, loading: bool) {
+        for db in &mut self.databases {
+            db.set_loading(loading);
+        }
+    }
+
+    /// Enable recording of expired/evicted keys for propagation.
+    pub fn set_log_removals(&mut self, enabled: bool) {
+        for db in &mut self.databases {
+            db.set_log_removals(enabled);
+        }
+    }
+
+    /// Take keys that blocked clients wait on and that were modified since
+    /// the last call, as (db_index, key) pairs.
+    pub fn take_ready(&mut self) -> Vec<(usize, Bytes)> {
+        let mut out = Vec::new();
+        for (i, db) in self.databases.iter_mut().enumerate() {
+            out.extend(db.take_ready().into_iter().map(|k| (i, k)));
+        }
+        out
+    }
+
+    /// Drain recorded implicit removals as (db_index, keys) pairs.
+    pub fn take_removed(&mut self) -> Vec<(usize, Vec<Bytes>)> {
+        self.databases
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, db)| {
+                let keys = db.take_removed();
+                (!keys.is_empty()).then_some((i, keys))
+            })
+            .collect()
+    }
+
     /// Swap two databases by index.
     pub fn swap_db(&mut self, a: usize, b: usize) {
         if a != b && a < self.databases.len() && b < self.databases.len() {
@@ -126,7 +162,7 @@ impl Store {
                     }
                     let keys = db.all_keys();
                     if let Some(key) = keys.choose(&mut rng) {
-                        db.remove(key);
+                        db.remove_implicit(key);
                         return true;
                     }
                 }
@@ -139,7 +175,7 @@ impl Store {
                         continue;
                     }
                     if let Some(key) = vkeys.choose(&mut rng) {
-                        db.remove(key);
+                        db.remove_implicit(key);
                         return true;
                     }
                 }
@@ -184,7 +220,7 @@ impl Store {
         }
 
         if let Some(key) = best_key {
-            self.databases[best_db].remove(&key);
+            self.databases[best_db].remove_implicit(&key);
             true
         } else {
             false
@@ -223,7 +259,7 @@ impl Store {
         }
 
         if let Some(key) = best_key {
-            self.databases[best_db].remove(&key);
+            self.databases[best_db].remove_implicit(&key);
             true
         } else {
             false
@@ -302,7 +338,7 @@ impl Store {
 
         // Verify the key still exists before removing
         if db_idx < self.databases.len() && self.databases[db_idx].lfu_of(&key).is_some() {
-            self.databases[db_idx].remove(&key);
+            self.databases[db_idx].remove_implicit(&key);
             true
         } else {
             // Key was already removed; stale pool entry

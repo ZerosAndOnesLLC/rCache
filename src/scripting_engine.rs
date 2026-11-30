@@ -427,7 +427,7 @@ fn execute_redis_command(
     }
 
     // In read-only script context, reject write commands.
-    if readonly && crate::persistence::aof::is_write_command(&cmd) {
+    if readonly && crate::persistence::propagate::is_write_command(&cmd) {
         return RespValue::error("ERR Write commands are not allowed from read-only scripts.");
     }
 

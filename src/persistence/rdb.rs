@@ -89,83 +89,9 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
             }
 
             // Type byte + key + value
-            match value {
-                RedisObject::String(s) => {
-                    file.write_all(&[RDB_TYPE_STRING])?;
-                    write_bytes(&mut file, key)?;
-                    write_bytes(&mut file, s)?;
-                }
-                RedisObject::List(list) => {
-                    file.write_all(&[RDB_TYPE_LIST])?;
-                    write_bytes(&mut file, key)?;
-                    write_u32_le(&mut file, list.len() as u32)?;
-                    for item in list {
-                        write_bytes(&mut file, item)?;
-                    }
-                }
-                RedisObject::Set(set) => {
-                    file.write_all(&[RDB_TYPE_SET])?;
-                    write_bytes(&mut file, key)?;
-                    write_u32_le(&mut file, set.len() as u32)?;
-                    for member in set {
-                        write_bytes(&mut file, member)?;
-                    }
-                }
-                RedisObject::SortedSet(zset) => {
-                    file.write_all(&[RDB_TYPE_SORTEDSET])?;
-                    write_bytes(&mut file, key)?;
-                    write_u32_le(&mut file, zset.members.len() as u32)?;
-                    for (member, score) in &zset.members {
-                        write_bytes(&mut file, member)?;
-                        file.write_all(&score.to_le_bytes())?;
-                    }
-                }
-                RedisObject::Hash(hash) => {
-                    file.write_all(&[RDB_TYPE_HASH])?;
-                    write_bytes(&mut file, key)?;
-                    write_u32_le(&mut file, hash.len() as u32)?;
-                    for (field, val) in hash {
-                        write_bytes(&mut file, field)?;
-                        write_bytes(&mut file, val)?;
-                    }
-                }
-                RedisObject::Stream(stream) => {
-                    file.write_all(&[RDB_TYPE_STREAM])?;
-                    write_bytes(&mut file, key)?;
-                    // Write last_id
-                    file.write_all(&stream.last_id.ms.to_le_bytes())?;
-                    file.write_all(&stream.last_id.seq.to_le_bytes())?;
-                    // Write entries
-                    write_u32_le(&mut file, stream.entries.len() as u32)?;
-                    for (id, fields) in &stream.entries {
-                        file.write_all(&id.ms.to_le_bytes())?;
-                        file.write_all(&id.seq.to_le_bytes())?;
-                        write_u32_le(&mut file, fields.len() as u32)?;
-                        for (k, v) in fields {
-                            write_bytes(&mut file, k)?;
-                            write_bytes(&mut file, v)?;
-                        }
-                    }
-                    // Write consumer groups
-                    write_u32_le(&mut file, stream.groups.len() as u32)?;
-                    for (name, group) in &stream.groups {
-                        write_bytes(&mut file, name)?;
-                        file.write_all(&group.last_delivered.ms.to_le_bytes())?;
-                        file.write_all(&group.last_delivered.seq.to_le_bytes())?;
-                        // Write PEL count (we skip persisting individual PEL entries for simplicity)
-                        write_u32_le(&mut file, 0u32)?;
-                        // Write consumers count
-                        write_u32_le(&mut file, 0u32)?;
-                    }
-                }
-                RedisObject::Json(value) => {
-                    file.write_all(&[RDB_TYPE_JSON])?;
-                    write_bytes(&mut file, key)?;
-                    let json_str = serde_json::to_string(value)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    write_bytes(&mut file, json_str.as_bytes())?;
-                }
-            }
+            file.write_all(&[type_byte(value)])?;
+            write_bytes(&mut file, key)?;
+            write_value(&mut file, value)?;
         }
     }
 
@@ -329,8 +255,92 @@ fn read_entry(
     cursor: usize,
     type_byte: u8,
 ) -> io::Result<(Bytes, RedisObject, usize)> {
-    let (key, mut cursor) = read_bytes(data, cursor)?;
+    let (key, cursor) = read_bytes(data, cursor)?;
+    let (value, cursor) = read_value(data, cursor, type_byte)?;
+    Ok((key, value, cursor))
+}
 
+/// Return the rCache type byte used to tag `value` in RDB and DUMP payloads.
+pub(crate) fn type_byte(value: &RedisObject) -> u8 {
+    match value {
+        RedisObject::String(_) => RDB_TYPE_STRING,
+        RedisObject::List(_) => RDB_TYPE_LIST,
+        RedisObject::Set(_) => RDB_TYPE_SET,
+        RedisObject::SortedSet(_) => RDB_TYPE_SORTEDSET,
+        RedisObject::Hash(_) => RDB_TYPE_HASH,
+        RedisObject::Stream(_) => RDB_TYPE_STREAM,
+        RedisObject::Json(_) => RDB_TYPE_JSON,
+    }
+}
+
+/// Encode the body of `value` (everything after the type byte and key).
+pub(crate) fn write_value(w: &mut impl Write, value: &RedisObject) -> io::Result<()> {
+    match value {
+        RedisObject::String(s) => write_bytes(w, s)?,
+        RedisObject::List(list) => {
+            write_u32_le(w, list.len() as u32)?;
+            for item in list {
+                write_bytes(w, item)?;
+            }
+        }
+        RedisObject::Set(set) => {
+            write_u32_le(w, set.len() as u32)?;
+            for member in set {
+                write_bytes(w, member)?;
+            }
+        }
+        RedisObject::SortedSet(zset) => {
+            write_u32_le(w, zset.members.len() as u32)?;
+            for (member, score) in &zset.members {
+                write_bytes(w, member)?;
+                w.write_all(&score.to_le_bytes())?;
+            }
+        }
+        RedisObject::Hash(hash) => {
+            write_u32_le(w, hash.len() as u32)?;
+            for (field, val) in hash {
+                write_bytes(w, field)?;
+                write_bytes(w, val)?;
+            }
+        }
+        RedisObject::Stream(stream) => {
+            w.write_all(&stream.last_id.ms.to_le_bytes())?;
+            w.write_all(&stream.last_id.seq.to_le_bytes())?;
+            write_u32_le(w, stream.entries.len() as u32)?;
+            for (id, fields) in &stream.entries {
+                w.write_all(&id.ms.to_le_bytes())?;
+                w.write_all(&id.seq.to_le_bytes())?;
+                write_u32_le(w, fields.len() as u32)?;
+                for (k, v) in fields {
+                    write_bytes(w, k)?;
+                    write_bytes(w, v)?;
+                }
+            }
+            write_u32_le(w, stream.groups.len() as u32)?;
+            for (name, group) in &stream.groups {
+                write_bytes(w, name)?;
+                w.write_all(&group.last_delivered.ms.to_le_bytes())?;
+                w.write_all(&group.last_delivered.seq.to_le_bytes())?;
+                // PEL and consumers are not persisted; write zero counts.
+                write_u32_le(w, 0u32)?;
+                write_u32_le(w, 0u32)?;
+            }
+        }
+        RedisObject::Json(value) => {
+            let json_str = serde_json::to_string(value)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_bytes(w, json_str.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Decode a value body written by [`write_value`] for the given type byte.
+pub(crate) fn read_value(
+    data: &[u8],
+    mut cursor: usize,
+    type_byte: u8,
+) -> io::Result<(RedisObject, usize)> {
     let value = match type_byte {
         RDB_TYPE_STRING => {
             let (val, c) = read_bytes(data, cursor)?;
@@ -488,7 +498,7 @@ fn read_entry(
         }
     };
 
-    Ok((key, value, cursor))
+    Ok((value, cursor))
 }
 
 // --- Binary helpers ---
@@ -536,7 +546,7 @@ fn read_u32_le(data: &[u8], cursor: usize) -> io::Result<(u32, usize)> {
 
 /// CRC64 computation using the ECMA-182 polynomial.
 /// This is a simplified implementation for RDB file integrity checking.
-fn crc64_compute(data: &[u8]) -> u64 {
+pub(crate) fn crc64_compute(data: &[u8]) -> u64 {
     const POLY: u64 = 0xad93d23594c935a9;
     let mut crc: u64 = 0;
     for &byte in data {

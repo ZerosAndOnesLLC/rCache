@@ -74,3 +74,66 @@ fn watch_does_not_abort_without_mutation() {
     let final_val: i64 = tx.get("x").unwrap();
     assert_eq!(final_val, 2);
 }
+
+#[test]
+fn exec_writes_are_logged_to_aof_and_survive_restart() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let aof = format!("target/exec-aof-{}-{}.aof", std::process::id(), nanos);
+    // Removes the AOF even if an assertion panics.
+    struct Cleanup<'a>(&'a str);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _cleanup = Cleanup(&aof);
+    let args = [
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "always",
+        "--appendfilename",
+        aof.as_str(),
+    ];
+
+    {
+        let s = Server::spawn_with_args(&args);
+        let mut c = s.client().get_connection().unwrap();
+        let (_, _): ((), i64) = redis::pipe()
+            .atomic()
+            .set("tx:str", "v")
+            .rpush("tx:list", &["a", "b"])
+            .query(&mut c)
+            .unwrap();
+        // A failing command inside the transaction must not be logged.
+        let _: redis::RedisResult<Vec<redis::Value>> = redis::pipe()
+            .atomic()
+            .cmd("LPUSH")
+            .arg("tx:str")
+            .arg("x")
+            .query(&mut c);
+        let acks: Vec<i64> = redis::cmd("WAITAOF")
+            .arg(1)
+            .arg(0)
+            .arg(0)
+            .query(&mut c)
+            .unwrap();
+        assert_eq!(acks, vec![1, 0]);
+    }
+
+    let log = std::fs::read_to_string(&aof).unwrap();
+    assert!(log.contains("MULTI") && log.contains("EXEC"), "aof: {log}");
+    assert!(!log.contains("LPUSH"), "failed command was logged: {log}");
+
+    {
+        let s = Server::spawn_with_args(&args);
+        let mut c = s.client().get_connection().unwrap();
+        let v: String = c.get("tx:str").unwrap();
+        assert_eq!(v, "v");
+        let l: Vec<String> = c.lrange("tx:list", 0, -1).unwrap();
+        assert_eq!(l, vec!["a", "b"]);
+    }
+}

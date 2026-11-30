@@ -103,6 +103,12 @@ pub struct Connection {
     namespace: Option<String>,
     // Peer IP, used for per-IP AUTH brute-force backoff that survives reconnects.
     peer_ip: Option<std::net::IpAddr>,
+    // "ip:port" shown in MONITOR output.
+    peer_addr: String,
+    // MONITOR mode: command lines arrive on the pubsub channel.
+    monitoring: bool,
+    // AOF offset just past this client's last logged write (for WAITAOF).
+    last_aof_offset: u64,
 }
 
 impl Connection {
@@ -110,7 +116,7 @@ impl Connection {
         stream: MaybeTls,
         state: Arc<SharedState>,
         client_id: u64,
-        peer_ip: Option<std::net::IpAddr>,
+        peer_addr: Option<std::net::SocketAddr>,
     ) -> Self {
         let authenticated = state.config.requirepass.is_none();
         let (tx, rx) = mpsc::unbounded_channel();
@@ -138,14 +144,18 @@ impl Connection {
             tracking_tx: Some(tracking_tx),
             tracking_rx: Some(tracking_rx),
             namespace: None,
-            peer_ip,
+            peer_ip: peer_addr.map(|a| a.ip()),
+            peer_addr: peer_addr.map(|a| a.to_string()).unwrap_or_default(),
+            monitoring: false,
+            last_aof_offset: 0,
         }
     }
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         loop {
-            let in_pubsub =
-                !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty();
+            let in_pubsub = self.monitoring
+                || !self.subscribed_channels.is_empty()
+                || !self.subscribed_patterns.is_empty();
 
             if in_pubsub {
                 // In pub/sub mode: select between incoming commands and pub/sub messages
@@ -197,7 +207,10 @@ impl Connection {
                 // the pub/sub channel via select!, rather than blocking on the
                 // socket read below — otherwise a published message sits unread
                 // in pubsub_rx until the client happens to send more data.
-                if !self.subscribed_channels.is_empty() || !self.subscribed_patterns.is_empty() {
+                if self.monitoring
+                    || !self.subscribed_channels.is_empty()
+                    || !self.subscribed_patterns.is_empty()
+                {
                     continue;
                 }
 
@@ -236,6 +249,9 @@ impl Connection {
     }
 
     async fn cleanup_pubsub(&mut self) {
+        if self.monitoring {
+            self.state.monitors.remove(self.client_id);
+        }
         let mut pubsub = self.state.pubsub.lock().await;
         pubsub.remove_client(self.client_id);
         drop(pubsub);
@@ -372,6 +388,8 @@ impl Connection {
 
         // Handle AUTH
         if cmd_name == "AUTH" {
+            // Fed (with the password redacted) whether or not it succeeds, as in Redis.
+            self.feed_monitors(&cmd_name, &args);
             return self.handle_auth(&args).await;
         }
 
@@ -419,6 +437,9 @@ impl Connection {
                 }
             }
         }
+
+        // Feed MONITOR clients (only commands that passed auth and ACL checks).
+        self.feed_monitors(&cmd_name, &args);
 
         // ACL WHOAMI reflects the actual authenticated user (the command handler
         // has no connection state, so it is answered here).
@@ -512,6 +533,39 @@ impl Connection {
             return RespValue::simple_string("QUEUED");
         }
 
+        if cmd_name == "MIGRATE" {
+            return self.handle_migrate(&args).await;
+        }
+
+        if cmd_name == "BGREWRITEAOF" {
+            // Synchronous: the rewrite runs under the store lock (like BGSAVE
+            // here), then the writer reopens the new file.
+            let store = self.state.store.lock().await;
+            let mut aof = self.state.aof_writer.lock().await;
+            return match aof.as_mut() {
+                None => RespValue::error("ERR AOF is not enabled (start with --appendonly yes)"),
+                Some(writer) => match writer.rewrite(&store) {
+                    Ok(()) => {
+                        self.last_aof_offset = writer.write_offset();
+                        RespValue::simple_string("Background append only file rewriting started")
+                    }
+                    Err(e) => RespValue::error(format!("ERR AOF rewrite failed: {}", e)),
+                },
+            };
+        }
+
+        if cmd_name == "WAITAOF" {
+            return self.handle_waitaof(&args).await;
+        }
+
+        if cmd_name == "MONITOR" {
+            if let Some(tx) = self.pubsub_tx.clone() {
+                self.state.monitors.add(self.client_id, tx);
+                self.monitoring = true;
+            }
+            return RespValue::ok();
+        }
+
         // Handle SELECT specially (modifies connection state)
         if cmd_name == "SELECT" {
             if args.len() != 2 {
@@ -549,6 +603,24 @@ impl Connection {
                 }
                 "ID" => {
                     return RespValue::integer(self.client_id as i64);
+                }
+                "UNBLOCK" => {
+                    let Some(id) = args
+                        .get(2)
+                        .and_then(|a| std::str::from_utf8(a).ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                    else {
+                        return RespValue::error("ERR value is not an integer or out of range");
+                    };
+                    if args.len() > 4 {
+                        return RespValue::wrong_arity("client|unblock");
+                    }
+                    let Some(reason) = super::blocking::parse_unblock_reason(args.get(3)) else {
+                        return RespValue::error(
+                            "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR",
+                        );
+                    };
+                    return RespValue::integer(i64::from(self.state.blocking.unblock(id, reason)));
                 }
                 _ => {} // fall through to registry
             }
@@ -614,6 +686,10 @@ impl Connection {
             self.watch_keys.clear();
             self.db_index = 0;
             self.resp_version = 2;
+            if self.monitoring {
+                self.state.monitors.remove(self.client_id);
+                self.monitoring = false;
+            }
             // Unsubscribe from all channels and patterns with a single lock acquisition
             {
                 let channels: Vec<Bytes> = self.subscribed_channels.iter().cloned().collect();
@@ -633,12 +709,22 @@ impl Connection {
             return RespValue::simple_string("RESET");
         }
 
+        if super::blocking::is_blocking(&cmd_name) {
+            return self.handle_blocking(cmd_name, args).await;
+        }
+        self.run_command(cmd_name, args).await
+    }
+
+    /// Execute one command through the registry under the store lock, with
+    /// eviction, AOF logging, blocked-client wake-ups, client-side caching and
+    /// RESP3 shaping.
+    async fn run_command(&mut self, cmd_name: String, args: Vec<Bytes>) -> RespValue {
         // Only clone args for AOF/tracking when this is a write command or the
         // connection is in client-tracking mode — saves a Vec<Bytes> clone per
         // read for every connection (P7 from the audit). cmd_name is always
         // cloned; it's a tiny String compared to args.
         let cmd_name_for_aof = cmd_name.clone();
-        let is_write = crate::persistence::aof::is_write_command(&cmd_name);
+        let is_write = crate::persistence::propagate::is_write_command(&cmd_name);
         let need_args_copy = is_write || self.tracking_enabled;
         let args_for_aof: Vec<Bytes> = if need_args_copy {
             args.clone()
@@ -666,6 +752,10 @@ impl Connection {
             }
         }
 
+        // RESP3 reply shape depends on the command and its options.
+        let resp3_hint =
+            (self.resp_version == 3).then(|| super::resp3::Hint::new(&cmd_name, &args));
+
         let mut ctx = CommandContext {
             store: &mut store,
             db_index: self.db_index,
@@ -673,10 +763,31 @@ impl Connection {
             start_time: self.state.start_time,
         };
 
+        let exec_db = self.db_index;
         let result = self.state.registry.execute(&mut ctx);
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;
+
+        super::blocking::signal_ready(&self.state, &mut store);
+
+        // Log to the AOF while still holding the store lock so AOF order
+        // matches execution order across connections. Reads are included:
+        // they can lazily expire keys, which must be logged as DELs.
+        if self.state.aof_active {
+            let entries = super::aof_log::command_entries(
+                &mut store,
+                exec_db,
+                &cmd_name,
+                &args_for_aof,
+                &result,
+            );
+            if let Some(off) = super::aof_log::append(&self.state, &entries, false).await
+                && is_write
+            {
+                self.last_aof_offset = off;
+            }
+        }
 
         drop(store);
 
@@ -688,17 +799,7 @@ impl Connection {
             tracking.track(self.client_id, key);
         }
 
-        // Append to AOF if this was a write command and it succeeded
         if is_write {
-            if !matches!(result, RespValue::Error(_)) {
-                let mut aof = self.state.aof_writer.lock().await;
-                if let Some(writer) = aof.as_mut()
-                    && let Err(e) = writer.append(&args_for_aof)
-                {
-                    tracing::error!("AOF write error: {}", e);
-                }
-            }
-
             // Client-side caching: send invalidation to tracking clients.
             // O(1) lookup via reverse index; senders are cloned out so we don't
             // hold the tracking lock across send() (which can block on a full
@@ -721,7 +822,246 @@ impl Connection {
             }
         }
 
-        result
+        match resp3_hint {
+            Some(hint) => hint.apply(result),
+            None => result,
+        }
+    }
+
+    /// MIGRATE: dump under the store lock, transfer without holding it, then
+    /// delete transferred keys that were not modified in the meantime.
+    async fn handle_migrate(&mut self, args: &[Bytes]) -> RespValue {
+        use super::migrate::{self, DumpedKey};
+
+        let req = match migrate::parse(args) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+
+        let items: Vec<DumpedKey> = {
+            let mut store = self.state.store.lock().await;
+            let db = store.db_mut(self.db_index);
+            let mut items = Vec::with_capacity(req.keys.len());
+            for key in &req.keys {
+                let Some(value) = db.get(key) else { continue };
+                let payload = match crate::persistence::dump::serialize(value) {
+                    Ok(p) => Bytes::from(p),
+                    Err(e) => return RespValue::error(format!("ERR DUMP failed: {}", e)),
+                };
+                let ttl_ms = match db.ttl_ms(key) {
+                    Some(ms) if ms > 0 => ms as u64,
+                    _ => 0,
+                };
+                let version = compute_key_version(db, key);
+                items.push(DumpedKey {
+                    key: key.clone(),
+                    payload,
+                    ttl_ms,
+                    version,
+                });
+            }
+            items
+        };
+
+        if items.is_empty() {
+            return RespValue::simple_string("NOKEY");
+        }
+
+        let outcome = migrate::transfer(&req, &items).await;
+
+        if !req.copy {
+            let mut deleted = Vec::new();
+            {
+                let mut store = self.state.store.lock().await;
+                let db = store.db_mut(self.db_index);
+                for (item, ok) in items.iter().zip(&outcome.restored) {
+                    if *ok
+                        && compute_key_version(db, &item.key) == item.version
+                        && db.remove(&item.key).is_some()
+                    {
+                        deleted.push(item.key.clone());
+                    }
+                }
+                if self.state.aof_active {
+                    let mut entries = super::aof_log::drain_removed(&mut store);
+                    if !deleted.is_empty() {
+                        let mut del = vec![Bytes::from_static(b"DEL")];
+                        del.extend(deleted.iter().cloned());
+                        entries.push((self.db_index, del));
+                    }
+                    if let Some(off) = super::aof_log::append(&self.state, &entries, false).await
+                        && !deleted.is_empty()
+                    {
+                        self.last_aof_offset = off;
+                    }
+                }
+            }
+            self.invalidate_keys(&deleted).await;
+        }
+
+        match outcome.error {
+            Some(e) => RespValue::error(e),
+            None => RespValue::ok(),
+        }
+    }
+
+    /// Run a blocking command: retry its non-blocking form whenever one of its
+    /// keys is modified, until it yields data, times out, is released by
+    /// CLIENT UNBLOCK, or the client disconnects.
+    async fn handle_blocking(&mut self, cmd_name: String, mut args: Vec<Bytes>) -> RespValue {
+        use super::blocking::{self, Unblock};
+
+        let spec = match blocking::parse(&cmd_name, &args) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return self.run_command(cmd_name, args).await,
+            Err(e) => return e,
+        };
+        let deadline = spec.timeout.map(|t| tokio::time::Instant::now() + t);
+        let db = self.db_index;
+
+        // Register before the first attempt so no write can slip between the
+        // attempt and the wait.
+        {
+            let mut store = self.state.store.lock().await;
+            if cmd_name == "XREAD" {
+                blocking::pin_xread_ids(&mut args, &store, db);
+            }
+            let database = store.db_mut(db);
+            for key in &spec.keys {
+                database.watch_blocking(key);
+            }
+        }
+        let waiter = self.state.blocking.register(self.client_id, db, &spec.keys);
+
+        let reply = loop {
+            let result = self.run_command(cmd_name.clone(), args.clone()).await;
+            if !blocking::is_empty_reply(&result) {
+                break result;
+            }
+
+            // Wait for a wake-up, the deadline, or the client going away.
+            // Pipelined input arriving meanwhile is buffered for later.
+            let woke = loop {
+                let sleep = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = waiter.notified() => break true,
+                    _ = sleep => break false,
+                    read = self.stream.read_buf(&mut self.buffer) => {
+                        if !matches!(read, Ok(n) if n > 0) {
+                            break false; // disconnected: reply is never delivered
+                        }
+                    }
+                }
+            };
+            match (woke, waiter.unblock_reason()) {
+                (true, Unblock::None) => continue,
+                (true, Unblock::Error) => {
+                    break RespValue::error("UNBLOCKED client unblocked via CLIENT UNBLOCK");
+                }
+                _ => break spec.timeout_reply.clone(),
+            }
+        };
+
+        self.state
+            .blocking
+            .unregister(self.client_id, db, &spec.keys);
+        let mut store = self.state.store.lock().await;
+        let database = store.db_mut(db);
+        for key in &spec.keys {
+            database.unwatch_blocking(key);
+        }
+        drop(store);
+        reply
+    }
+
+    /// WAITAOF numlocal numreplicas timeout
+    ///
+    /// Blocks until this client's previous writes are fsynced to the local AOF
+    /// (when numlocal > 0) and acknowledged by numreplicas replicas, or until
+    /// timeout ms elapse (0 = forever). Replies `[local_acks, replica_acks]`.
+    /// rCache has no replication yet, so replica_acks is always 0.
+    async fn handle_waitaof(&mut self, args: &[Bytes]) -> RespValue {
+        if args.len() != 4 {
+            return RespValue::wrong_arity("waitaof");
+        }
+        let parse = |b: &Bytes| -> Option<i64> { std::str::from_utf8(b).ok()?.parse().ok() };
+        let (Some(numlocal), Some(numreplicas)) = (parse(&args[1]), parse(&args[2])) else {
+            return RespValue::error("ERR value is not an integer or out of range");
+        };
+        if numlocal < 0 || numreplicas < 0 {
+            return RespValue::error("ERR value is out of range, must be positive");
+        }
+        let timeout_ms = match parse(&args[3]) {
+            Some(t) if t >= 0 => t as u64,
+            Some(_) => return RespValue::error("ERR timeout is negative"),
+            None => return RespValue::error("ERR timeout is not an integer or out of range"),
+        };
+        let deadline = (timeout_ms > 0)
+            .then(|| tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms));
+
+        let target = self.last_aof_offset;
+        let fsynced_rx = {
+            let mut aof = self.state.aof_writer.lock().await;
+            match aof.as_mut() {
+                None if numlocal > 0 => {
+                    return RespValue::error(
+                        "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
+                    );
+                }
+                None => None,
+                Some(writer) => {
+                    // appendfsync no never fsyncs on its own; do it on demand.
+                    if numlocal > 0
+                        && writer.fsync_mode() == crate::persistence::aof::FsyncMode::No
+                        && writer.has_unsynced()
+                        && let Err(e) = writer.fsync_now()
+                    {
+                        tracing::error!("AOF fsync error: {}", e);
+                    }
+                    Some(writer.subscribe_fsynced())
+                }
+            }
+        };
+
+        let local_acks = match fsynced_rx {
+            None => 0,
+            // Not waiting on the local AOF: report its current state.
+            Some(rx) if numlocal == 0 => i64::from(*rx.borrow() >= target),
+            Some(mut rx) => {
+                let wait = rx.wait_for(|off| *off >= target);
+                let synced = match deadline {
+                    Some(d) => matches!(tokio::time::timeout_at(d, wait).await, Ok(Ok(_))),
+                    None => wait.await.is_ok(),
+                };
+                i64::from(synced)
+            }
+        };
+
+        // No replicas can ever acknowledge: honor the timeout like Redis does
+        // when too few replicas are connected.
+        if numreplicas > 0 && (numlocal == 0 || local_acks > 0) {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        }
+
+        RespValue::array(vec![RespValue::integer(local_acks), RespValue::integer(0)])
+    }
+
+    /// Send this command to MONITOR clients, if any are connected.
+    fn feed_monitors(&self, cmd_name: &str, args: &[Bytes]) {
+        if self.state.monitors.is_active()
+            && let Some(line) =
+                super::monitor::format_line(cmd_name, self.db_index, &self.peer_addr, args)
+        {
+            self.state.monitors.broadcast(line);
+        }
     }
 
     /// Build the HELLO response, using Map for RESP3 and flat Array for RESP2.
@@ -770,17 +1110,14 @@ impl Connection {
         }
     }
 
-    /// Convert a response to RESP3 format when appropriate.
-    /// This converts Null to Resp3Null and pub/sub messages to Push type.
+    /// Convert RESP2 nulls to the RESP3 null at any depth for RESP3 clients.
+    /// Command-specific reshaping (maps, doubles, ...) happens in
+    /// `resp3::Hint::apply`.
     fn convert_to_resp3(&self, value: RespValue) -> RespValue {
         if self.resp_version < 3 {
             return value;
         }
-        match value {
-            RespValue::Null => RespValue::Resp3Null,
-            RespValue::NullArray => RespValue::Resp3Null,
-            _ => value,
-        }
+        super::resp3::nulls_to_resp3(value)
     }
 
     async fn handle_namespace(&mut self, args: &[Bytes]) -> RespValue {
@@ -1274,8 +1611,17 @@ impl Connection {
         // Execute all queued commands atomically under the same lock
         let queued = std::mem::take(&mut self.tx_queue);
         let mut results = Vec::with_capacity(queued.len());
+        // Keys touched by successful writes, for cache invalidation.
+        let mut written_keys: Vec<Bytes> = Vec::new();
+        let mut aof_entries: Vec<super::aof_log::Entry> = Vec::new();
 
         for args in queued {
+            let name = String::from_utf8_lossy(&args[0]).to_uppercase();
+            let is_write = crate::persistence::propagate::is_write_command(&name);
+            let logged = (is_write || self.state.aof_active).then(|| args.clone());
+            let resp3_hint =
+                (self.resp_version == 3).then(|| super::resp3::Hint::new(&name, &args));
+            let exec_db = self.db_index;
             let mut ctx = CommandContext {
                 store: &mut store,
                 db_index: self.db_index,
@@ -1284,11 +1630,60 @@ impl Connection {
             };
             let result = self.state.registry.execute(&mut ctx);
             self.db_index = ctx.db_index;
-            results.push(result);
+            if let Some(args) = logged {
+                if self.state.aof_active {
+                    aof_entries.extend(super::aof_log::command_entries(
+                        &mut store, exec_db, &name, &args, &result,
+                    ));
+                }
+                if is_write
+                    && !matches!(result, RespValue::Error(_))
+                    && let Some(key) = args.get(1)
+                {
+                    written_keys.push(key.clone());
+                }
+            }
+            results.push(match resp3_hint {
+                Some(hint) => hint.apply(result),
+                None => result,
+            });
         }
 
+        super::blocking::signal_ready(&self.state, &mut store);
+
+        // Appended as MULTI ... EXEC while the store lock is held, so replay
+        // applies the transaction atomically and in execution order.
+        if let Some(off) = super::aof_log::append(&self.state, &aof_entries, true).await
+            && !written_keys.is_empty()
+        {
+            self.last_aof_offset = off;
+        }
         drop(store);
+
+        written_keys.sort();
+        written_keys.dedup();
+        self.invalidate_keys(&written_keys).await;
         RespValue::array(results)
+    }
+
+    /// Send client-side-caching invalidations for `keys`.
+    async fn invalidate_keys(&self, keys: &[Bytes]) {
+        for key in keys {
+            let targets = {
+                let tracking = self.state.tracking.lock().await;
+                tracking.invalidation_targets(key, self.client_id)
+            };
+            if targets.is_empty() {
+                continue;
+            }
+            let invalidation = RespValue::Push(vec![
+                RespValue::bulk_string(Bytes::from("invalidate")),
+                RespValue::array(vec![RespValue::bulk_string(key.clone())]),
+            ]);
+            for sender in &targets {
+                let _ = sender.send(invalidation.clone());
+            }
+        }
     }
 
     fn handle_discard(&mut self) -> RespValue {
