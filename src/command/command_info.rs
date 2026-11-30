@@ -128,10 +128,19 @@ fn legacy_range(def: &Value) -> (i64, i64, i64) {
     (first, last, step)
 }
 
+/// Redis prints access flags upper case (RO/RW/OW/RM) and the others lower
+/// case (access, update, insert, delete, ...).
+fn key_flag_name(flag: &str) -> String {
+    match flag {
+        "RO" | "RW" | "OW" | "RM" => flag.to_string(),
+        other => other.to_lowercase(),
+    }
+}
+
 fn key_spec_reply(spec: &Value) -> RespValue {
     let flags: Vec<RespValue> = strings(spec.get("flags"))
         .iter()
-        .map(|f| status(f))
+        .map(|f| status(&key_flag_name(f)))
         .collect();
     let (bs_type, bs_spec) = match spec.get("begin_search") {
         Some(b) if b.get("index").is_some() => (
@@ -433,6 +442,16 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
             }
             return Ok(keys);
         }
+        // setGetKeys: SET overwrites unless GET reads the old value first.
+        "SET" => {
+            let get = (3..args.len()).any(|i| upper(i) == "GET");
+            let flags: Vec<String> = if get {
+                vec!["RW".into(), "ACCESS".into(), "UPDATE".into()]
+            } else {
+                vec!["OW".into(), "UPDATE".into()]
+            };
+            return Ok(vec![(args[1].clone(), flags)]);
+        }
         "MIGRATE" => {
             let flags = vec![
                 "RW".into(),
@@ -635,9 +654,6 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
             RespValue::array(keep.iter().map(|n| bulk(n)).collect())
         }
         "GETKEYS" | "GETKEYSANDFLAGS" if args.len() >= 3 => match get_keys(&args[2..]) {
-            Ok(keys) if keys.is_empty() && sub == "GETKEYS" => {
-                RespValue::error("ERR The command has no key arguments")
-            }
             Ok(keys) => RespValue::array(
                 keys.into_iter()
                     .map(|(k, flags)| {
@@ -646,7 +662,9 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
                         } else {
                             RespValue::array(vec![
                                 RespValue::bulk_string(k),
-                                RespValue::RespSet(flags.iter().map(|f| status(f)).collect()),
+                                RespValue::RespSet(
+                                    flags.iter().map(|f| status(&key_flag_name(f))).collect(),
+                                ),
                             ])
                         }
                     })

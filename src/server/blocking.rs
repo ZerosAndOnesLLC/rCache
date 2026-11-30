@@ -202,16 +202,43 @@ pub struct BlockSpec {
     pub timeout_reply: RespValue,
 }
 
+/// Redis's getTimeoutFromObjectOrReply for second-based timeouts.
 fn seconds_timeout(arg: &Bytes) -> Result<Option<Duration>, RespValue> {
     let secs: f64 = std::str::from_utf8(arg)
         .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|v: &f64| v.is_finite())
+        .and_then(parse_long_double)
+        .filter(|v: &f64| !v.is_nan())
         .ok_or_else(|| RespValue::error("ERR timeout is not a float or out of range"))?;
-    if secs < 0.0 {
+    let ms = (secs * 1000.0).ceil();
+    if ms > i64::MAX as f64 {
+        return Err(RespValue::error("ERR timeout is out of range"));
+    }
+    if ms < 0.0 {
         return Err(RespValue::error("ERR timeout is negative"));
     }
-    Ok((secs > 0.0).then(|| Duration::from_secs_f64(secs)))
+    ms_deadline(ms as i64)
+}
+
+/// Like C's strtold for the forms clients send: decimal floats and
+/// hexadecimal integers (`0x1F`), with an optional sign.
+fn parse_long_double(s: &str) -> Option<f64> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let value = match body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        Some(hex) => u128::from_str_radix(hex, 16).ok()? as f64,
+        None => body.parse::<f64>().ok()?,
+    };
+    Some(if neg { -value } else { value })
+}
+
+/// A positive millisecond timeout must not overflow when added to now.
+fn ms_deadline(ms: i64) -> Result<Option<Duration>, RespValue> {
+    if ms > 0 && ms > i64::MAX - crate::storage::clock::now_unix_ms() {
+        return Err(RespValue::error("ERR timeout is out of range"));
+    }
+    Ok((ms > 0).then(|| Duration::from_millis(ms as u64)))
 }
 
 fn upper(arg: &Bytes) -> String {
@@ -280,11 +307,7 @@ pub fn parse(cmd: &str, args: &[Bytes]) -> Result<Option<BlockSpec>, RespValue> 
             if cmd == "XREADGROUP" && ids.iter().any(|id| id.as_ref() != b">") {
                 return Ok(None);
             }
-            (
-                keys.to_vec(),
-                (ms > 0).then(|| Duration::from_millis(ms as u64)),
-                RespValue::NullArray,
-            )
+            (keys.to_vec(), ms_deadline(ms)?, RespValue::NullArray)
         }
         _ => return Ok(None),
     };

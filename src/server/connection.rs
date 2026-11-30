@@ -1260,9 +1260,20 @@ impl Connection {
             // On a wake-up, a key that changed to another type does not
             // release the client (Redis serves only keys of the right type);
             // XREADGROUP is the exception and reports the error.
-            let wrong_type_on_retry = !first_attempt
+            let mut wrong_type_on_retry = !first_attempt
                 && cmd_name != "XREADGROUP"
                 && matches!(&result, RespValue::Error(e) if e.starts_with("WRONGTYPE"));
+            // BLMOVE / BRPOPLPUSH: only the source decides; a list source with
+            // a wrong-type destination reports the error.
+            if wrong_type_on_retry && matches!(cmd_name.as_str(), "BLMOVE" | "BRPOPLPUSH") {
+                let store = self.state.store.lock().await;
+                if matches!(
+                    store.db(db).peek(&args[1]),
+                    Some(crate::storage::RedisObject::List(_))
+                ) {
+                    wrong_type_on_retry = false;
+                }
+            }
             if !first_attempt {
                 // Our turn is over: let the next client in line try.
                 self.state.blocking.pass_on(self.client_id, db, &spec.keys);
