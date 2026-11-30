@@ -285,37 +285,40 @@ fn definition(name: &str, arity: i32) -> Value {
     })
 }
 
+/// Argument docs as Redis renders them (`addReplyCommandArgList`): tokens
+/// upper-cased and `display_text` (lower-cased display name, defaulting to
+/// the argument name) for every argument except oneof/block groups.
 fn arg_docs(args: &Value) -> RespValue {
     let Some(list) = args.as_array() else {
         return RespValue::array(vec![]);
     };
+    let text = |a: &Value, key: &str| a.get(key).and_then(Value::as_str).map(str::to_string);
     RespValue::array(
         list.iter()
             .map(|a| {
-                let mut m = Vec::new();
-                for key in [
-                    "name",
-                    "type",
-                    "display_text",
-                    "key_spec_index",
-                    "token",
-                    "summary",
-                    "since",
-                    "deprecated_since",
-                    "value",
-                ] {
-                    if let Some(v) = a.get(key) {
-                        let rendered = match v {
-                            Value::Number(n) => RespValue::integer(n.as_i64().unwrap_or(0)),
-                            Value::String(s) => bulk(s),
-                            other => bulk(&other.to_string()),
-                        };
-                        let key = if key == "display_text" {
-                            "display_text"
-                        } else {
-                            key
-                        };
-                        m.push((bulk(key), rendered));
+                let name = text(a, "name").unwrap_or_default().to_lowercase();
+                let kind = text(a, "type").unwrap_or_default();
+                let group = matches!(kind.as_str(), "oneof" | "block");
+                let mut m = vec![(bulk("name"), bulk(&name)), (bulk("type"), bulk(&kind))];
+                if !group {
+                    let display = text(a, "display").map_or(name, |d| d.to_lowercase());
+                    m.push((bulk("display_text"), bulk(&display)));
+                }
+                if let Some(i) = a.get("key_spec_index").and_then(Value::as_i64) {
+                    m.push((bulk("key_spec_index"), RespValue::integer(i)));
+                }
+                if let Some(token) = text(a, "token") {
+                    // MIGRATE's `""` token compiles to an empty C string.
+                    let token = if token == "\"\"" {
+                        String::new()
+                    } else {
+                        token.to_uppercase()
+                    };
+                    m.push((bulk("token"), bulk(&token)));
+                }
+                for key in ["summary", "since", "deprecated_since"] {
+                    if let Some(v) = text(a, key) {
+                        m.push((bulk(key), bulk(&v)));
                     }
                 }
                 let flags: Vec<RespValue> = ["optional", "multiple", "multiple_token"]
@@ -326,7 +329,7 @@ fn arg_docs(args: &Value) -> RespValue {
                 if !flags.is_empty() {
                     m.push((bulk("flags"), RespValue::RespSet(flags)));
                 }
-                if let Some(sub) = a.get("arguments") {
+                if group && let Some(sub) = a.get("arguments") {
                     m.push((bulk("arguments"), arg_docs(sub)));
                 }
                 RespValue::Map(m)
@@ -337,16 +340,16 @@ fn arg_docs(args: &Value) -> RespValue {
 
 fn docs_reply(full: &str, def: &Value) -> RespValue {
     let mut m = Vec::new();
-    for key in [
-        "summary",
-        "since",
-        "group",
-        "complexity",
-        "deprecated_since",
-        "replaced_by",
-    ] {
+    // Field order follows Redis's addReplyCommandDocs.
+    for key in ["summary", "since", "group", "complexity"] {
         if let Some(v) = def.get(key).and_then(Value::as_str) {
-            m.push((bulk(key), bulk(v)));
+            // Groups print with dashes (sorted_set -> sorted-set).
+            let v = if key == "group" {
+                v.replace('_', "-")
+            } else {
+                v.to_string()
+            };
+            m.push((bulk(key), bulk(&v)));
         }
     }
     let doc_flags = strings(def.get("doc_flags"));
@@ -360,6 +363,11 @@ fn docs_reply(full: &str, def: &Value) -> RespValue {
                     .collect(),
             ),
         ));
+    }
+    for key in ["deprecated_since", "replaced_by"] {
+        if let Some(v) = def.get(key).and_then(Value::as_str) {
+            m.push((bulk(key), bulk(v)));
+        }
     }
     if let Some(hist) = def.get("history").and_then(Value::as_array)
         && !hist.is_empty()
