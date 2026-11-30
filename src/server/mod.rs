@@ -6,6 +6,7 @@ mod info;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
 mod resp3;
+pub(crate) mod tracking;
 
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};
@@ -232,12 +233,10 @@ pub struct SharedState {
     /// Per-IP AUTH failure tracking for brute-force backoff that survives
     /// reconnects: maps a peer IP to (consecutive failures, last-failure time).
     pub auth_failures: Mutex<HashMap<std::net::IpAddr, (u32, Instant)>>,
-    /// Client tracking state. A single mutex protects the forward index
-    /// (client_id -> keys it tracks), the senders, and the reverse index
-    /// (key -> client_ids interested in it). Consolidating into one mutex
-    /// eliminates lock-ordering hazards and lets writes consult the reverse
-    /// index in O(1) instead of iterating every tracked client.
-    pub tracking: Mutex<TrackingState>,
+    /// Client-side caching state (CLIENT TRACKING). Synchronous and never
+    /// held across an await; when both are needed, the store lock is taken
+    /// first.
+    tracking: std::sync::Mutex<tracking::TrackingState>,
     /// Clients in MONITOR mode.
     pub monitors: monitor::MonitorRegistry,
     /// Clients blocked in BLPOP, XREAD BLOCK, etc.
@@ -258,6 +257,11 @@ impl SharedState {
     /// Lock the pub/sub registry (briefly; never across an await).
     pub fn pubsub(&self) -> std::sync::MutexGuard<'_, PubSubManager> {
         self.pubsub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock the client-side caching state (briefly; never across an await).
+    pub fn tracking(&self) -> std::sync::MutexGuard<'_, tracking::TrackingState> {
+        self.tracking.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// CLIENT PAUSE: keep the most restrictive mode and the later deadline of
@@ -313,66 +317,6 @@ impl SharedState {
         let prefix = msg.split(' ').next().unwrap_or("ERR").to_string();
         if let Ok(mut stats) = self.error_stats.lock() {
             *stats.entry(prefix).or_default() += 1;
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct TrackingState {
-    /// client_id -> keys it tracks.
-    pub clients: HashMap<u64, HashSet<Bytes>>,
-    /// client_id -> invalidation sender.
-    pub senders: HashMap<u64, tokio::sync::mpsc::UnboundedSender<RespValue>>,
-    /// key -> client_ids tracking this key (reverse index).
-    pub keys: HashMap<Bytes, HashSet<u64>>,
-}
-
-impl TrackingState {
-    pub fn track(&mut self, client_id: u64, key: Bytes) {
-        self.clients
-            .entry(client_id)
-            .or_default()
-            .insert(key.clone());
-        self.keys.entry(key).or_default().insert(client_id);
-    }
-
-    pub fn enable(
-        &mut self,
-        client_id: u64,
-        sender: tokio::sync::mpsc::UnboundedSender<RespValue>,
-    ) {
-        self.clients.entry(client_id).or_default();
-        self.senders.insert(client_id, sender);
-    }
-
-    pub fn remove_client(&mut self, client_id: u64) {
-        self.senders.remove(&client_id);
-        if let Some(keys) = self.clients.remove(&client_id) {
-            for key in keys {
-                if let Some(set) = self.keys.get_mut(&key) {
-                    set.remove(&client_id);
-                    if set.is_empty() {
-                        self.keys.remove(&key);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Iterate clients interested in a mutated key, skipping `exclude`.
-    /// Returns owned senders to avoid holding an iterator across `.send()`.
-    pub fn invalidation_targets(
-        &self,
-        key: &Bytes,
-        exclude: u64,
-    ) -> Vec<tokio::sync::mpsc::UnboundedSender<RespValue>> {
-        match self.keys.get(key) {
-            Some(set) => set
-                .iter()
-                .filter(|&&id| id != exclude)
-                .filter_map(|id| self.senders.get(id).cloned())
-                .collect(),
-            None => Vec::new(),
         }
     }
 }
@@ -446,7 +390,7 @@ impl Server {
             slowlog: Mutex::new(Vec::new()),
             slowlog_next_id: AtomicU64::new(0),
             namespaces: Mutex::new(HashMap::new()),
-            tracking: Mutex::new(TrackingState::default()),
+            tracking: std::sync::Mutex::new(tracking::TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),
             blocking: blocking::BlockingRegistry::default(),
             clients: clients::ClientRegistry::default(),
@@ -507,6 +451,7 @@ impl Server {
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
                 crate::notification::flush(&expire_state, &mut store).await;
+                tracking::process(&expire_state, &mut store, None);
                 if expire_state.aof_active {
                     let removed = aof_log::drain_removed(&mut store);
                     aof_log::append(&expire_state, &removed, false).await;

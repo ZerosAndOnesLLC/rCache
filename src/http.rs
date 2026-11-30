@@ -378,6 +378,7 @@ async fn handle_put_key(
     );
     db.notify(crate::notification::STRING, "set", &key_bytes);
     crate::notification::flush(state, &mut store).await;
+    crate::server::tracking::process(state, &mut store, None);
     if state.aof_active {
         let args = [Bytes::from_static(b"SET"), key_bytes, value];
         let entries =
@@ -413,6 +414,7 @@ async fn handle_delete_key(
         0
     };
     crate::notification::flush(state, &mut store).await;
+    crate::server::tracking::process(state, &mut store, None);
     if state.aof_active {
         let args = [Bytes::from_static(b"DEL"), key_bytes];
         let result = RespValue::integer(deleted);
@@ -500,6 +502,7 @@ async fn handle_command(
     let result = state.registry.execute(&mut ctx);
     crate::server::blocking::signal_ready(state, &mut store);
     crate::notification::flush(state, &mut store).await;
+    crate::server::tracking::process(state, &mut store, None);
     if let Some(aof_args) = aof_args {
         let entries =
             crate::server::aof_log::command_entries(&mut store, 0, &cmd_name, &aof_args, &result);

@@ -392,6 +392,42 @@ fn docs_reply(full: &str, def: &Value) -> RespValue {
     RespValue::Map(m)
 }
 
+/// Commands (`NAME` or `NAME|SUB`) flagged READONLY in Redis's table.
+static READONLY: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    TABLE
+        .iter()
+        .filter(|(_, def)| {
+            strings(def.get("command_flags"))
+                .iter()
+                .any(|f| f == "READONLY")
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+});
+
+/// Whether the command in `args` is flagged READONLY (for a container
+/// command such as OBJECT, its subcommand decides).
+pub fn is_readonly(args: &[Bytes]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let name = String::from_utf8_lossy(first).to_ascii_uppercase();
+    if READONLY.contains(&name) {
+        return true;
+    }
+    match args.get(1) {
+        Some(sub) => {
+            let full = format!(
+                "{}|{}",
+                name,
+                String::from_utf8_lossy(sub).to_ascii_uppercase()
+            );
+            READONLY.contains(&full)
+        }
+        None => false,
+    }
+}
+
 /// Keys of a command per Redis's key-spec algorithm, with the key-spec flags.
 /// `Err` carries the Redis error message.
 pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {

@@ -202,6 +202,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
             }
             "stats" => {
                 let (hits, misses, expired, evicted) = store.key_stats();
+                let tracking = state.tracking().totals();
                 let _ = write!(
                     out,
                     "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
@@ -212,7 +213,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      keyspace_misses:{misses}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\
                      pubsubshard_channels:0\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
                      migrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\n\
-                     tracking_total_keys:0\r\ntracking_total_items:0\r\ntracking_total_prefixes:0\r\n\
+                     tracking_total_keys:{}\r\ntracking_total_items:{}\r\ntracking_total_prefixes:{}\r\n\
                      unexpected_error_replies:0\r\ntotal_error_replies:{}\r\ndump_payload_sanitizations:0\r\n\
                      total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
                      client_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\n",
@@ -220,6 +221,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.commands_processed.load(Ordering::Relaxed),
                     extra.pubsub_channels,
                     extra.pubsub_patterns,
+                    tracking.keys,
+                    tracking.items,
+                    tracking.prefixes,
                     state.total_error_replies.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),

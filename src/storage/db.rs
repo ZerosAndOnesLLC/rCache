@@ -78,6 +78,9 @@ pub struct Database {
     /// (global sequence, event, key). Only filled while notifications are
     /// enabled for the event's class.
     events: Vec<(u64, &'static str, Bytes)>,
+    /// Changes recorded for client-side caching while tracking is active
+    /// (see `tracking_log`).
+    tracking_changes: Vec<super::tracking_log::Change>,
     expired_count: u64,
     evicted_count: u64,
     hits: u64,
@@ -102,6 +105,7 @@ impl Database {
             watched: HashMap::new(),
             ready: Vec::new(),
             events: Vec::new(),
+            tracking_changes: Vec::new(),
             expired_count: 0,
             evicted_count: 0,
             hits: 0,
@@ -141,6 +145,24 @@ impl Database {
     /// Take the notifications recorded since the last call.
     pub fn take_events(&mut self) -> Vec<(u64, &'static str, Bytes)> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Record a change of `key` for client-side caching (a no-op unless
+    /// tracking is active).
+    #[inline]
+    fn track_change(&mut self, key: &Bytes, implicit: bool) {
+        if super::tracking_log::active() {
+            self.tracking_changes
+                .push(super::tracking_log::Change::Key {
+                    key: key.clone(),
+                    implicit,
+                });
+        }
+    }
+
+    /// Take the changes recorded for client-side caching.
+    pub(crate) fn take_tracking_changes(&mut self) -> Vec<super::tracking_log::Change> {
+        std::mem::take(&mut self.tracking_changes)
     }
 
     /// True while the AOF is being replayed (expiry is not enforced).
@@ -204,14 +226,18 @@ impl Database {
     /// Remove a key because it expired or was evicted (not by a client
     /// command), recording it for propagation.
     pub fn remove_implicit(&mut self, key: &Bytes) -> Option<RedisObject> {
-        let removed = self.remove(key);
-        if removed.is_some() && self.log_removals {
-            self.removed_log.push(key.clone());
+        let removed = self.remove_untracked(key);
+        if removed.is_some() {
+            self.track_change(key, true);
+            if self.log_removals {
+                self.removed_log.push(key.clone());
+            }
         }
         removed
     }
 
     fn bump_version(&mut self, key: &Bytes) {
+        self.track_change(key, false);
         self.version_clock = self.version_clock.wrapping_add(1);
         self.versions.insert(key.clone(), self.version_clock);
         if !self.watched.is_empty() && self.watched.contains_key(key) {
@@ -427,6 +453,15 @@ impl Database {
 
     /// Remove a key and its expiration.
     pub fn remove(&mut self, key: &Bytes) -> Option<RedisObject> {
+        let removed = self.remove_untracked(key);
+        if removed.is_some() {
+            self.track_change(key, false);
+        }
+        removed
+    }
+
+    /// `remove` without recording the change for client-side caching.
+    fn remove_untracked(&mut self, key: &Bytes) -> Option<RedisObject> {
         self.expires.remove(key);
         self.lru_map.remove(key);
         self.lfu_map.remove(key);
@@ -527,6 +562,12 @@ impl Database {
         self.versions.clear();
         self.used_memory = 0;
         self.ready.extend(self.watched.keys().cloned());
+        if super::tracking_log::active() {
+            super::tracking_log::push(
+                &mut self.tracking_changes,
+                super::tracking_log::Change::Flush,
+            );
+        }
     }
 
     /// CONFIG RESETSTAT: clear hit/miss and expiry/eviction counters.
@@ -617,6 +658,7 @@ impl Database {
             return false;
         }
         if let Some(value) = self.data.remove(from) {
+            self.track_change(from, false);
             let expire = self.expires.remove(from);
             // [C1] Remove source from lru/lfu maps
             self.lru_map.remove(from);
