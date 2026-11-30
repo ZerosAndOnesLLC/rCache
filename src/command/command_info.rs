@@ -439,6 +439,18 @@ pub fn is_readonly(args: &[Bytes]) -> bool {
 /// Keys of a command per Redis's key-spec algorithm, with the key-spec flags.
 /// `Err` carries the Redis error message.
 pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
+    Ok(get_key_positions(args)?
+        .into_iter()
+        .map(|(i, flags)| (args[i].clone(), flags))
+        .collect())
+}
+
+fn flag_list(flags: &[&str]) -> Vec<String> {
+    flags.iter().map(|f| f.to_string()).collect()
+}
+
+/// Like [`get_keys`], with each key's argument index instead of the key.
+pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, String> {
     let name = String::from_utf8_lossy(&args[0]).to_uppercase();
     let (full, def) = match TABLE.get(&name) {
         Some(d) if args.len() > 1 && !subcommands(&name).is_empty() => {
@@ -463,10 +475,11 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
     let invalid = || "ERR Invalid arguments specified for command".to_string();
     let upper = |i: usize| String::from_utf8_lossy(&args[i]).to_uppercase();
 
-    // Commands whose keys Redis extracts with a dedicated function.
+    // Commands whose keys Redis extracts with a dedicated function (their
+    // key specs are incomplete or have variable flags).
     match full.as_str() {
         "SORT" | "SORT_RO" => {
-            let mut keys = vec![(args[1].clone(), vec!["RO".into(), "ACCESS".into()])];
+            let mut keys = vec![(1, flag_list(&["RO", "ACCESS"]))];
             let mut store = None;
             let mut i = 2;
             while i < args.len() {
@@ -474,7 +487,7 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
                     "LIMIT" => i += 2,
                     "GET" | "BY" => i += 1,
                     "STORE" if full == "SORT" && i + 1 < args.len() => {
-                        store = Some(args[i + 1].clone());
+                        store = Some(i + 1);
                         i += 1;
                     }
                     _ => {}
@@ -482,37 +495,117 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
                 i += 1;
             }
             if let Some(k) = store {
-                keys.push((k, vec!["OW".into(), "UPDATE".into()]));
+                keys.push((k, flag_list(&["OW", "UPDATE"])));
             }
             return Ok(keys);
         }
         // setGetKeys: SET overwrites unless GET reads the old value first.
         "SET" => {
             let get = (3..args.len()).any(|i| upper(i) == "GET");
-            let flags: Vec<String> = if get {
-                vec!["RW".into(), "ACCESS".into(), "UPDATE".into()]
+            let flags = if get {
+                flag_list(&["RW", "ACCESS", "UPDATE"])
             } else {
-                vec!["OW".into(), "UPDATE".into()]
+                flag_list(&["OW", "UPDATE"])
             };
-            return Ok(vec![(args[1].clone(), flags)]);
+            return Ok(vec![(1, flags)]);
         }
+        // bitfieldGetKeys: read-only unless a SET / INCRBY (or a syntax
+        // error) is found.
+        "BITFIELD" => {
+            let mut readonly = true;
+            let mut i = 2;
+            while i < args.len() {
+                let rem = args.len() - i - 1;
+                match upper(i).as_str() {
+                    "GET" if rem >= 2 => i += 2,
+                    "SET" | "INCRBY" if rem >= 3 => {
+                        readonly = false;
+                        break;
+                    }
+                    "OVERFLOW" if rem >= 1 => i += 1,
+                    _ => {
+                        readonly = false;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let flags = if readonly {
+                flag_list(&["RO", "ACCESS"])
+            } else {
+                flag_list(&["RW", "ACCESS", "UPDATE"])
+            };
+            return Ok(vec![(1, flags)]);
+        }
+        // georadiusGetKeys: the last STORE / STOREDIST wins.
+        "GEORADIUS" | "GEORADIUSBYMEMBER" => {
+            let mut keys = vec![(1, flag_list(&["RO", "ACCESS"]))];
+            let mut stored = None;
+            let mut i = 5;
+            while i < args.len() {
+                if matches!(upper(i).as_str(), "STORE" | "STOREDIST") && i + 1 < args.len() {
+                    stored = Some(i + 1);
+                    i += 1;
+                }
+                i += 1;
+            }
+            if let Some(k) = stored {
+                keys.push((k, flag_list(&["OW", "UPDATE"])));
+            }
+            return Ok(keys);
+        }
+        // xreadGetKeys: parse the options to find the real STREAMS token
+        // (a group or consumer may be named STREAMS).
+        "XREAD" | "XREADGROUP" => {
+            let mut streams = None;
+            let mut i = 1;
+            while i < args.len() {
+                match upper(i).as_str() {
+                    "BLOCK" | "COUNT" => i += 1,
+                    "GROUP" => i += 2,
+                    "NOACK" => {}
+                    "STREAMS" => {
+                        streams = Some(i);
+                        break;
+                    }
+                    _ => break,
+                }
+                i += 1;
+            }
+            let Some(pos) = streams else {
+                return Ok(vec![]);
+            };
+            let num = args.len() - pos - 1;
+            if num == 0 || !num.is_multiple_of(2) {
+                return Ok(vec![]);
+            }
+            return Ok((pos + 1..pos + 1 + num / 2)
+                .map(|i| (i, flag_list(&["RO", "ACCESS"])))
+                .collect());
+        }
+        // migrateGetKeys: KEYS starts the key list; AUTH / AUTH2 values are
+        // skipped so a password named KEYS isn't taken for the option.
         "MIGRATE" => {
-            let flags = vec![
-                "RW".into(),
-                "ACCESS".into(),
-                "DELETE".into(),
-                "INCOMPLETE".into(),
-            ];
-            if let Some(p) = (6..args.len()).find(|&i| upper(i) == "KEYS") {
-                return Ok(args[p + 1..]
-                    .iter()
-                    .map(|k| (k.clone(), flags.clone()))
-                    .collect());
+            let flags = flag_list(&["RW", "ACCESS", "DELETE", "INCOMPLETE"]);
+            let mut i = 6;
+            while i < args.len() {
+                match upper(i).as_str() {
+                    "KEYS" => {
+                        if !args[3].is_empty() {
+                            return Ok(vec![]);
+                        }
+                        return Ok((i + 1..args.len()).map(|k| (k, flags.clone())).collect());
+                    }
+                    "AUTH" => i += 1,
+                    "AUTH2" => i += 2,
+                    _ => {}
+                }
+                i += 1;
             }
             return Ok(if args[3].is_empty() {
                 vec![]
             } else {
-                vec![(args[3].clone(), flags)]
+                vec![(3, flags)]
             });
         }
         _ => {}
@@ -587,7 +680,7 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
             }
             let mut i = start;
             while i <= last {
-                out.push((args[i as usize].clone(), flags.clone()));
+                out.push((i as usize, flags.clone()));
                 i += step;
             }
             continue;
@@ -602,7 +695,7 @@ pub fn get_keys(args: &[Bytes]) -> Result<Vec<(Bytes, Vec<String>)>, String> {
         }
         let mut i = first;
         while i <= last {
-            out.push((args[i as usize].clone(), flags.clone()));
+            out.push((i as usize, flags.clone()));
             i += step;
         }
     }
@@ -774,6 +867,41 @@ mod tests {
             vec!["s1", "s2"]
         );
         assert!(get_keys(&a(&["zinterstore", "zz", "1443677133621497600", "asdf"])).is_err());
+        // Commands with incomplete key specs use Redis's getkeys functions.
+        assert_eq!(
+            keys(&[
+                "georadius",
+                "k",
+                "1",
+                "2",
+                "3",
+                "m",
+                "store",
+                "a",
+                "storedist",
+                "b"
+            ]),
+            vec!["k", "b"]
+        );
+        assert_eq!(
+            keys(&["xreadgroup", "group", "g", "streams", "streams", "s1", ">"]),
+            vec!["s1"]
+        );
+        assert_eq!(
+            keys(&[
+                "migrate", "h", "1", "", "0", "5000", "auth", "keys", "keys", "k1", "k2"
+            ]),
+            vec!["k1", "k2"]
+        );
+        let flags = |parts: &[&str]| get_keys(&a(parts)).unwrap()[0].1.clone();
+        assert_eq!(
+            flags(&["bitfield", "k", "get", "u4", "0"]),
+            vec!["RO", "ACCESS"]
+        );
+        assert_eq!(
+            flags(&["bitfield", "k", "incrby", "u4", "0", "1"]),
+            vec!["RW", "ACCESS", "UPDATE"]
+        );
     }
 
     #[test]
