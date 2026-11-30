@@ -1,0 +1,48 @@
+name: Website
+
+# Builds the GitHub Pages site (site/) and deploys it on every push to main
+# that touches the site or the facts it is generated from.
+on:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - README.md
+      - FEATURES.md
+      - CHANGELOG.md
+      - Cargo.toml
+      - src/command/registry.rs
+      - .github/workflows/pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build site
+        run: python3 site/build.py --out _site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
