@@ -3,6 +3,21 @@
 ## Unreleased
 
 ### Features
+- **Valkey 9.2.1 server behaviour** — every Valkey 9.2.1 configuration
+  parameter is known to `CONFIG GET`/`SET` and validated like Valkey, with
+  `CONFIG INFO`; `COMMANDLOG` (slow, large-request and large-reply logs) with
+  `SLOWLOG` as its slow log; `HOTKEYS`; `EXEC IFEQ/IFNE/NX/XX` conditions;
+  Valkey 9.2 `CLIENT LIST`/`KILL` filters and fields, `CLIENT CAPA`;
+  admission control with `maxclients-reserved` and `priority-subnets`; INFO
+  latency percentiles, Valkey's commandstats/errorstats accounting and
+  eventloop metrics. INFO reports `redis_version:7.2.4`,
+  `valkey_version:9.2.1`, `server_name:rcache` and `rcache_version`; HELLO
+  reports Valkey (or Redis with `extended-redis-compatibility yes`).
+- **Any parameter on the command line** — `--<parameter> <value>`, as with
+  valkey-server.
+- **Pipelined replies are written together** instead of one write per
+  command.
+
 - **Keyspace notifications** — `CONFIG SET notify-keyspace-events` now publishes
   `__keyspace@<db>__:<key>` / `__keyevent@<db>__:<event>` messages with the
   event names, classes and order of Redis 7.2, including `new`, `expired`,
@@ -34,6 +49,17 @@
   space-separated list with optional `-addr` entries.
 
 ### Security fixes
+- `client-output-buffer-limit` is enforced: a pub/sub or MONITOR client that
+  stops reading is disconnected instead of queueing messages without bound,
+  and a normal client whose pending replies exceed its limit is closed.
+- `maxmemory-clients` evicts the clients using the most memory (query
+  buffers, watched keys, subscriptions, tracking prefixes, pending output).
+- `client-query-buffer-limit` and `proto-max-bulk-len` are honoured.
+- `maxclients` is enforced (with `-ERR max number of clients reached`) and
+  can be changed at runtime.
+- Error statistics no longer grow without bound from scripts' custom error
+  codes (`ERRORSTATS_OVERFLOW` past 128 codes).
+
 - Category rules granted or denied almost nothing: `+@all` allowed no
   commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,
   `SHUTDOWN`, `FLUSHALL`, and `-command|docs` style rules were not

@@ -38,7 +38,12 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Client-side caching** — `CLIENT TRACKING` (default, REDIRECT, BCAST with prefixes, OPTIN/OPTOUT, NOLOOP) with RESP3 push or RESP2 `__redis__:invalidate` invalidation messages
 - **TLS** — built in via rustls, no OpenSSL dependency
 - **HTTP API** — REST endpoints for keys and commands, plus Prometheus metrics at `/metrics`
-- **Observability** — `MONITOR`, `SLOWLOG`, per-command latency statistics
+- **Observability** — `MONITOR`, `COMMANDLOG`/`SLOWLOG`, `HOTKEYS`, per-command latency
+  percentiles and Valkey's INFO statistics
+- **Valkey 9.2 configuration** — every Valkey 9.2.1 parameter is accepted by `CONFIG GET`/`SET`
+  (and `CONFIG INFO`); [FEATURES.md](FEATURES.md) lists the ones that take effect. Output-buffer
+  limits, client eviction (`maxmemory-clients`) and `maxclients` admission control protect the
+  server from clients that misbehave
 
 ### Beyond Redis
 
@@ -95,6 +100,10 @@ each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 | `--user` | (none) | A user, as in a redis.conf `user` line: `--user "alice on >pw ~app:* +@read"` (repeatable; not with `--aclfile`) |
 | `--acl-pubsub-default` | `resetchannels` | Channel permissions of new users: `resetchannels` or `allchannels` |
 | `--acllog-max-len` | `128` | `ACL LOG` length |
+
+Any other configuration parameter can be given as `--<parameter> <value>` (e.g.
+`--client-output-buffer-limit "pubsub 32mb 8mb 60"` or `--maxmemory-clients 10%`), and changed at
+runtime with `CONFIG SET`.
 
 ## HTTP API
 

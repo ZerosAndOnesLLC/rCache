@@ -22,8 +22,43 @@ The full list of recognised commands is generated from the source on the
 | TLS | Yes | rustls; client certificate authentication not yet supported |
 | `CLIENT TRACKING` | Partial | `ON`/`OFF` with invalidation; `BCAST`, `OPTIN`, `OPTOUT`, `REDIRECT` not yet supported |
 | `CLIENT UNBLOCK` | Yes | |
-| `MONITOR` | Yes | Admin commands skipped, secrets redacted |
-| `CLIENT PAUSE` | No | |
+| `MONITOR` | Yes | Admin commands skipped, secrets redacted; transactions show as `MULTI`, their commands, `EXEC` |
+| `CLIENT PAUSE` / `UNPAUSE` | Yes | `WRITE` and `ALL`; nothing is evicted or expired while paused |
+| `CLIENT LIST` / `KILL` filters | Yes | Valkey 9.2 filters, including `NOT-*`, `IP`, `CAPA`, `FLAGS`, `NAME`, `LIB-NAME`, `LIB-VER`, `DB`, `IDLE` |
+| `CLIENT CAPA` | Yes | `redirect` is recorded (`capa=r`) |
+| Inline commands | Yes | Valkey 9.2 quoting (`"a"b'c'` is one argument); raw NUL bytes refused |
+| Pipelined replies | Yes | Replies of a pipeline are written together |
+| `client-output-buffer-limit` | Yes | Hard and soft limits for normal clients' pending replies and for pub/sub and MONITOR queues |
+| `maxmemory-clients` (client eviction) | Partial | Query buffers, watched keys, subscriptions, tracking prefixes and pending output count; a client that stops reading is held back (its replies wait) rather than buffered, so it is not evicted for output |
+| `maxclients`, `maxclients-reserved`, `priority-subnets` | Yes | Admission control at runtime; priority clients show flag `H` |
+
+## Server, configuration and introspection
+
+| Feature | rCache | Notes |
+|---|---|---|
+| `CONFIG GET` / `SET` | Yes | Every Valkey 9.2.1 parameter, validated like Valkey (ranges, enums, memory units, `N%`, protected and immutable parameters); see below for which take effect |
+| `CONFIG INFO` | Yes | Name, type, flags, alias, range / values |
+| `CONFIG REWRITE` | No | rCache has no config file |
+| Command-line `--parameter value` | Yes | Any parameter, immutable ones included |
+| `COMMANDLOG` (`slow`, `large-request`, `large-reply`) | Yes | `SLOWLOG` is the `slow` log; `EXEC` and commands scripts run are logged |
+| `HOTKEYS` | Yes | Space-Saving summary of sampled key accesses per window |
+| `INFO` | Yes | Valkey 9.2 sections and fields where rCache has the data (`latencystats` percentiles, `errorstats`, eventloop metrics, `debug`); reports `redis_version:7.2.4` and `valkey_version:9.2.1` (the behaviour followed), `server_name:rcache` and `rcache_version` |
+| `HELLO` | Yes | Reports `server: valkey`, `version: 9.2.1` (`redis` / `7.2.4` with `extended-redis-compatibility yes`) so clients enable the matching features |
+| `EXEC IFEQ/IFNE/NX/XX` | Yes | Valkey 9.2 transaction conditions |
+
+Parameters that take effect: `port`, `bind`, `maxclients`, `maxclients-reserved`, `priority-subnets`,
+`maxmemory`, `maxmemory-policy`, `maxmemory-samples`, `maxmemory-clients`, `lfu-log-factor`,
+`lfu-decay-time`, `client-output-buffer-limit`, `client-query-buffer-limit`, `proto-max-bulk-len`,
+`commandlog-*` (and the `slowlog-*` aliases), `hotkeys-*`, `latency-tracking`,
+`latency-tracking-info-percentiles`, `hz`, `requirepass`, `aclfile`, `acllog-max-len`,
+`acl-pubsub-default`, `protected-mode`, `enable-protected-configs`, `notify-keyspace-events`,
+`min-replicas-to-write`, `min-replicas-max-lag`, `appendfsync`, `busy-reply-threshold`,
+`tracking-table-max-keys`, the encoding thresholds (`*-max-listpack-*`, `set-max-intset-entries`,
+`list-max-listpack-size`), `stream-node-max-bytes`, `stream-node-max-entries`,
+`hll-sparse-max-bytes`, `availability-zone`, `extended-redis-compatibility`; at startup only:
+`databases`, `dir`, `dbfilename`, `appendonly`, `appendfilename`, `tls-port`, `tls-cert-file`,
+`tls-key-file`. Every other parameter (replication, cluster, TLS tuning, I/O threads, active
+defrag, logging, `save`, ...) is accepted and reported but has no effect.
 
 ## Data types
 
