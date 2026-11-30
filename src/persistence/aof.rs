@@ -189,7 +189,8 @@ impl AofWriter {
     }
 
     /// Rewrite the AOF as the minimal command set reproducing `store`:
-    /// `SELECT` per non-empty database, then `RESTORE key 0 <payload>` and an
+    /// `FUNCTION LOAD` per function library (Redis's `rewriteFunctions`),
+    /// then `SELECT` per non-empty database, then `RESTORE key 0 <payload>` and an
     /// absolute `PEXPIREAT` for keys with a TTL. Written to a temp file,
     /// fsynced, then atomically renamed over the live AOF; this writer then
     /// reopens the new file, so later appends land in it.
@@ -200,6 +201,16 @@ impl AofWriter {
         let (file, temp_path) = crate::persistence::util::create_temp_file(&self.path)?;
         let result = (|| -> io::Result<()> {
             let mut w = BufWriter::new(file);
+            for code in crate::scripting_engine::functions::library_codes() {
+                write_resp_command(
+                    &mut w,
+                    &[
+                        Bytes::from_static(b"FUNCTION"),
+                        Bytes::from_static(b"LOAD"),
+                        code,
+                    ],
+                )?;
+            }
             for db_index in 0..store.db_count() {
                 let db = store.db(db_index);
                 if db.is_empty() {

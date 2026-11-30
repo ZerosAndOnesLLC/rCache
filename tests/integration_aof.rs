@@ -483,3 +483,74 @@ fn bgrewriteaof_requires_aof() {
         .unwrap_err();
     assert!(err.to_string().contains("AOF is not enabled"), "got: {err}");
 }
+
+#[test]
+fn bgrewriteaof_keeps_function_libraries() {
+    const LIB: &str = "#!lua name=aoflib\n\
+        redis.register_function('setx', function(keys, args) \
+        return redis.call('SET', keys[1], args[1]) end)\n\
+        redis.register_function{function_name='getx', \
+        callback=function(keys) return redis.call('GET', keys[1]) end, \
+        flags={'no-writes'}}\n";
+    let aof = AofFile::new("functions");
+    {
+        let s = aof.spawn();
+        let mut c = s.client().get_connection().unwrap();
+        let name: String = redis::cmd("FUNCTION")
+            .arg("LOAD")
+            .arg(LIB)
+            .query(&mut c)
+            .unwrap();
+        assert_eq!(name, "aoflib");
+        let _: () = redis::cmd("FCALL")
+            .arg("setx")
+            .arg(1)
+            .arg("k")
+            .arg("before")
+            .query(&mut c)
+            .unwrap();
+        let r: String = redis::cmd("BGREWRITEAOF").query(&mut c).unwrap();
+        assert!(r.contains("rewriting"), "got: {r}");
+        // Like Redis's rewriteFunctions: libraries come before the data.
+        let text = std::fs::read(&aof.0).unwrap();
+        let expected = format!(
+            "*3\r\n$8\r\nFUNCTION\r\n$4\r\nLOAD\r\n${}\r\n{}\r\n",
+            LIB.len(),
+            LIB
+        );
+        assert!(
+            text.starts_with(expected.as_bytes()),
+            "rewritten AOF must start with FUNCTION LOAD"
+        );
+        let _: () = redis::cmd("FCALL")
+            .arg("setx")
+            .arg(1)
+            .arg("k2")
+            .arg("after")
+            .query(&mut c)
+            .unwrap();
+    }
+
+    let s = aof.spawn();
+    let mut c = s.client().get_connection().unwrap();
+    let libs: Value = redis::cmd("FUNCTION").arg("LIST").query(&mut c).unwrap();
+    assert!(format!("{libs:?}").contains("aoflib"), "got: {libs:?}");
+    for (key, want) in [("k", "before"), ("k2", "after")] {
+        let got: String = redis::cmd("FCALL_RO")
+            .arg("getx")
+            .arg(1)
+            .arg(key)
+            .query(&mut c)
+            .unwrap();
+        assert_eq!(got, want);
+    }
+    let _: () = redis::cmd("FCALL")
+        .arg("setx")
+        .arg(1)
+        .arg("k3")
+        .arg("restarted")
+        .query(&mut c)
+        .unwrap();
+    let v: String = c.get("k3").unwrap();
+    assert_eq!(v, "restarted");
+}
