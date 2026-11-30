@@ -2,6 +2,7 @@ pub(crate) mod aof_log;
 mod connection;
 pub(crate) mod migrate;
 mod monitor;
+mod resp3;
 
 use bytes::Bytes;
 use std::collections::{HashMap, HashSet};

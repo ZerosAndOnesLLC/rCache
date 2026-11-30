@@ -18,6 +18,8 @@
   `numreplicas > 0` the call waits out its timeout, as Redis does.
 
 ### Bug Fixes
+- `ZMPOP` / `BZMPOP` now reply with `[member, score]` pairs instead of a flat
+  member/score list, matching Redis.
 - `SINTERSTORE`, `SDIFFSTORE`, `SUNIONSTORE`, `ZUNIONSTORE`, `ZINTERSTORE`,
   `ZDIFFSTORE`, `SORT ... STORE` and `BITOP` now delete the destination when the
   result is empty instead of storing an empty collection/string.
@@ -52,6 +54,13 @@
 - `appendfsync everysec` now fsyncs pending AOF data from a 1-second background
   task. Previously fsync happened only on the next write after a second had
   passed, so the final writes before a quiet period could stay unsynced.
+
+- **RESP3 reply shapes** — for `HELLO 3` clients, replies now follow Redis 7:
+  maps (HGETALL, CONFIG GET, XREAD/XREADGROUP, XINFO, ACL GETUSER), sets
+  (SMEMBERS, SINTER, SUNION, SDIFF), doubles (ZSCORE, ZINCRBY, ZADD INCR,
+  ZMSCORE), `[member, score]` pairs for WITHSCORES / ZPOPMIN / ZPOPMAX /
+  ZMPOP / BZPOP*, HRANDFIELD WITHVALUES pairs, verbatim INFO, and RESP3 nulls
+  at any depth. Applies inside EXEC too. RESP2 replies are unchanged.
 
 ### Maintenance
 - Dependencies updated to latest compatible releases; removed unused `thiserror`.

@@ -724,6 +724,10 @@ impl Connection {
             }
         }
 
+        // RESP3 reply shape depends on the command and its options.
+        let resp3_hint =
+            (self.resp_version == 3).then(|| super::resp3::Hint::new(&cmd_name, &args));
+
         let mut ctx = CommandContext {
             store: &mut store,
             db_index: self.db_index,
@@ -788,7 +792,10 @@ impl Connection {
             }
         }
 
-        result
+        match resp3_hint {
+            Some(hint) => hint.apply(result),
+            None => result,
+        }
     }
 
     /// MIGRATE: dump under the store lock, transfer without holding it, then
@@ -999,17 +1006,14 @@ impl Connection {
         }
     }
 
-    /// Convert a response to RESP3 format when appropriate.
-    /// This converts Null to Resp3Null and pub/sub messages to Push type.
+    /// Convert RESP2 nulls to the RESP3 null at any depth for RESP3 clients.
+    /// Command-specific reshaping (maps, doubles, ...) happens in
+    /// `resp3::Hint::apply`.
     fn convert_to_resp3(&self, value: RespValue) -> RespValue {
         if self.resp_version < 3 {
             return value;
         }
-        match value {
-            RespValue::Null => RespValue::Resp3Null,
-            RespValue::NullArray => RespValue::Resp3Null,
-            _ => value,
-        }
+        super::resp3::nulls_to_resp3(value)
     }
 
     async fn handle_namespace(&mut self, args: &[Bytes]) -> RespValue {
@@ -1511,6 +1515,8 @@ impl Connection {
             let name = String::from_utf8_lossy(&args[0]).to_uppercase();
             let is_write = crate::persistence::propagate::is_write_command(&name);
             let logged = (is_write || self.state.aof_active).then(|| args.clone());
+            let resp3_hint =
+                (self.resp_version == 3).then(|| super::resp3::Hint::new(&name, &args));
             let exec_db = self.db_index;
             let mut ctx = CommandContext {
                 store: &mut store,
@@ -1533,7 +1539,10 @@ impl Connection {
                     written_keys.push(key.clone());
                 }
             }
-            results.push(result);
+            results.push(match resp3_hint {
+                Some(hint) => hint.apply(result),
+                None => result,
+            });
         }
 
         // Appended as MULTI ... EXEC while the store lock is held, so replay

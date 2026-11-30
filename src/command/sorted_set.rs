@@ -1183,10 +1183,11 @@ pub fn cmd_zmpop(ctx: &mut CommandContext) -> RespValue {
                         _ => return RespValue::error("ERR syntax error"),
                     };
                     match item {
-                        Some((member, score)) => {
-                            results.push(RespValue::bulk_string(member));
-                            results.push(RespValue::bulk_string(Bytes::from(format!("{}", score))));
-                        }
+                        // Redis replies with [member, score] pairs.
+                        Some((member, score)) => results.push(RespValue::array(vec![
+                            RespValue::bulk_string(member),
+                            RespValue::bulk_string(Bytes::from(format!("{}", score))),
+                        ])),
                         None => break,
                     }
                 }
@@ -1300,10 +1301,11 @@ pub fn cmd_bzmpop(ctx: &mut CommandContext) -> RespValue {
                         _ => return RespValue::error("ERR syntax error"),
                     };
                     match item {
-                        Some((member, score)) => {
-                            results.push(RespValue::bulk_string(member));
-                            results.push(RespValue::bulk_string(Bytes::from(format!("{}", score))));
-                        }
+                        // Redis replies with [member, score] pairs.
+                        Some((member, score)) => results.push(RespValue::array(vec![
+                            RespValue::bulk_string(member),
+                            RespValue::bulk_string(Bytes::from(format!("{}", score))),
+                        ])),
                         None => break,
                     }
                 }

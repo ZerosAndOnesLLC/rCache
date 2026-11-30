@@ -42,7 +42,7 @@ Missing aliases and deprecated commands (trivial to add):
 - [x] RESP3 serializer alongside RESP2
 - [x] Per-connection protocol version tracking (`resp_version: u8`)
 - [x] `HELLO 3` upgrades connection to RESP3
-- [ ] RESP3-aware response formatting (maps instead of flat arrays for HGETALL, etc.) — *convert_to_resp3 only maps Null; HGETALL etc. still flat arrays*
+- [x] RESP3-aware response formatting (maps instead of flat arrays for HGETALL, etc.) — *maps, sets, doubles, score pairs, verbatim INFO, nested nulls; not yet: COMMAND DOCS, MEMORY STATS, FUNCTION LIST, CLIENT TRACKINGINFO maps*
 - [x] Push messages (`>` type) for pub/sub in RESP3 mode
 
 ### A3: Blocking Operations (Full Implementation)
