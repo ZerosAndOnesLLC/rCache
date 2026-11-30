@@ -1,5 +1,11 @@
 pub mod aof;
+pub mod crc64;
 pub mod dump;
+pub mod listpack;
+pub mod lzf;
 pub mod propagate;
 pub mod rdb;
+pub mod rdb_legacy;
+pub mod rdb_value;
 pub mod util;
+pub mod ziplist;

@@ -404,10 +404,8 @@ pub fn cmd_move(ctx: &mut CommandContext) -> RespValue {
     RespValue::integer(1)
 }
 
-/// DUMP key — serialize the value at `key` into an rCache DUMP payload.
-///
-/// The payload is portable between rCache instances (see
-/// `persistence::dump`), not to/from Redis.
+/// DUMP key — serialize the value at `key` into a Redis-compatible DUMP
+/// payload (RDB version 11, see `persistence::dump`).
 pub fn cmd_dump(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     match ctx.db().get(&key) {
@@ -426,10 +424,6 @@ pub fn cmd_dump(ctx: &mut CommandContext) -> RespValue {
 /// counter, not a clock, so an idle time cannot be represented.
 pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
-    let ttl = match super::parse::int(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
-    };
 
     let mut replace = false;
     let mut absttl = false;
@@ -470,17 +464,22 @@ pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
         i += 1;
     }
 
-    if ttl < 0 {
-        return RespValue::error("ERR Invalid TTL value, must be >= 0");
-    }
-
+    // Same check order as Redis: key existence, then TTL, then payload.
     if !replace && ctx.db().exists(&key) {
         return RespValue::error("BUSYKEY Target key name already exists.");
     }
 
-    let value = match crate::persistence::dump::deserialize(&ctx.args[3]) {
+    let ttl = match super::parse::int(&ctx.args[2]) {
         Some(v) => v,
-        None => return RespValue::error("ERR DUMP payload version or checksum are wrong"),
+        None => return RespValue::error("ERR value is not an integer or out of range"),
+    };
+    if ttl < 0 {
+        return RespValue::error("ERR Invalid TTL value, must be >= 0");
+    }
+
+    let value = match crate::persistence::dump::deserialize(&ctx.args[3]) {
+        Ok(v) => v,
+        Err(e) => return RespValue::error(e.message()),
     };
 
     // Resolve the expiry. A TTL already in the past means the key is

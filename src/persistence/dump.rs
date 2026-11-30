@@ -1,58 +1,96 @@
-//! DUMP/RESTORE payload codec.
-//!
-//! Layout mirrors Redis's framing so payloads are self-validating:
+//! DUMP/RESTORE payload codec, byte-compatible with Redis.
 //!
 //! ```text
-//! [type byte][value body][version: u16 LE][crc64: u64 LE]
+//! [type byte][value body][RDB version: u16 LE][crc64: u64 LE]
 //! ```
 //!
-//! The value body uses rCache's RDB value encoding (see `rdb::write_value`),
-//! so payloads are portable between rCache instances but not to/from Redis.
+//! The body uses the Redis RDB value encoding ([`super::rdb_value`]), so a
+//! payload produced by `DUMP` here can be `RESTORE`d by Redis 7.2 (and the
+//! reverse for Redis 2.x–7.2 payloads, RDB versions ≤ 11). The CRC-64 covers
+//! everything before it, version included.
+//!
+//! Payloads produced by older rCache versions (private body encoding,
+//! non-standard checksum — they can appear in rewritten AOF files) are still
+//! accepted through [`super::rdb_legacy`].
 
 use std::io;
 
-use crate::persistence::rdb;
+use super::crc64::crc64;
+use super::rdb_legacy;
+use super::rdb_value::{self, RDB_VERSION, Reader};
 use crate::storage::types::RedisObject;
-
-/// Payload format version. Bump when the value encoding changes incompatibly.
-const DUMP_VERSION: u16 = 11;
 
 /// Trailer size: 2-byte version + 8-byte CRC64.
 const TRAILER_LEN: usize = 2 + 8;
 
-/// Serialize a value into a DUMP payload.
+/// Why a payload could not be restored, mapped to Redis's two RESTORE
+/// errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadError {
+    /// "DUMP payload version or checksum are wrong".
+    VersionOrChecksum,
+    /// "Bad data format".
+    BadData,
+}
+
+impl PayloadError {
+    pub fn message(self) -> &'static str {
+        match self {
+            PayloadError::VersionOrChecksum => "ERR DUMP payload version or checksum are wrong",
+            PayloadError::BadData => "ERR Bad data format",
+        }
+    }
+}
+
+/// Serialize a value into a DUMP payload (`createDumpPayload`).
 pub fn serialize(value: &RedisObject) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(value.estimate_memory() + 1 + TRAILER_LEN);
-    buf.push(rdb::type_byte(value));
-    rdb::write_value(&mut buf, value)?;
-    buf.extend_from_slice(&DUMP_VERSION.to_le_bytes());
-    let crc = rdb::crc64_compute(&buf);
+    let mut buf = Vec::with_capacity(value.estimate_memory() / 2 + 16);
+    rdb_value::Encoder::new().write_typed_object(&mut buf, value)?;
+    buf.extend_from_slice(&RDB_VERSION.to_le_bytes());
+    let crc = crc64(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     Ok(buf)
 }
 
-/// Validate and deserialize a DUMP payload.
-///
-/// Returns `None` for any malformed, truncated, wrong-version, or
-/// checksum-mismatched payload.
-pub fn deserialize(payload: &[u8]) -> Option<RedisObject> {
-    if payload.len() < 1 + TRAILER_LEN {
-        return None;
+/// Validate and deserialize a DUMP payload (`verifyDumpPayload` followed by
+/// `rdbLoadObject`).
+pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
+    if payload.len() < TRAILER_LEN {
+        return Err(PayloadError::VersionOrChecksum);
     }
     let crc_start = payload.len() - 8;
-    let stored_crc = u64::from_le_bytes(payload[crc_start..].try_into().ok()?);
-    if rdb::crc64_compute(&payload[..crc_start]) != stored_crc {
-        return None;
-    }
     let ver_start = crc_start - 2;
-    let version = u16::from_le_bytes(payload[ver_start..crc_start].try_into().ok()?);
-    if version != DUMP_VERSION {
-        return None;
-    }
-
+    let version = u16::from_le_bytes([payload[ver_start], payload[ver_start + 1]]);
+    let mut stored = [0u8; 8];
+    stored.copy_from_slice(&payload[crc_start..]);
+    let stored = u64::from_le_bytes(stored);
     let body = &payload[..ver_start];
-    let (value, consumed) = rdb::read_value(body, 1, body[0]).ok()?;
-    // Reject trailing garbage between the value body and the trailer.
+
+    if version <= RDB_VERSION && crc64(&payload[..crc_start]) == stored {
+        return decode_redis(body);
+    }
+    if rdb_legacy::legacy_crc64(&payload[..crc_start]) == stored
+        && let Some(value) = decode_legacy(body)
+    {
+        return Ok(value);
+    }
+    Err(PayloadError::VersionOrChecksum)
+}
+
+fn decode_redis(body: &[u8]) -> Result<RedisObject, PayloadError> {
+    let Some(&rdbtype) = body.first() else {
+        return Err(PayloadError::BadData);
+    };
+    let mut r = Reader::new(body, 1);
+    match rdb_value::read_object(&mut r, rdbtype) {
+        Ok(Some(value)) => Ok(value),
+        _ => Err(PayloadError::BadData),
+    }
+}
+
+fn decode_legacy(body: &[u8]) -> Option<RedisObject> {
+    let (&t, _) = body.split_first()?;
+    let (value, consumed) = rdb_legacy::read_value(body, 1, t).ok()?;
     (consumed == body.len()).then_some(value)
 }
 
@@ -73,6 +111,14 @@ mod tests {
             RedisObject::String(s) => assert_eq!(s, Bytes::from("hello")),
             _ => panic!("wrong type"),
         }
+    }
+
+    #[test]
+    fn redis_string_payload_layout() {
+        // DUMP of SET k hello in Redis 7.2.
+        let payload = serialize(&RedisObject::String(Bytes::from("hello"))).unwrap();
+        assert_eq!(&payload[..7], b"\x00\x05hello");
+        assert_eq!(&payload[7..9], &[11, 0]);
     }
 
     #[test]
@@ -110,25 +156,53 @@ mod tests {
     fn rejects_corrupted_payload() {
         let mut payload = serialize(&RedisObject::String(Bytes::from("hello"))).unwrap();
         payload[2] ^= 0xFF;
-        assert!(deserialize(&payload).is_none());
+        assert_eq!(
+            deserialize(&payload).unwrap_err(),
+            PayloadError::VersionOrChecksum
+        );
     }
 
     #[test]
     fn rejects_truncated_and_empty_payloads() {
         let payload = serialize(&RedisObject::String(Bytes::from("hello"))).unwrap();
-        assert!(deserialize(&payload[..payload.len() - 1]).is_none());
-        assert!(deserialize(&[]).is_none());
-        assert!(deserialize(&[0u8; TRAILER_LEN]).is_none());
+        assert!(deserialize(&payload[..payload.len() - 1]).is_err());
+        assert!(deserialize(&[]).is_err());
+        assert!(deserialize(&[0u8; TRAILER_LEN]).is_err());
     }
 
     #[test]
-    fn rejects_wrong_version() {
+    fn rejects_newer_version() {
         let mut payload = serialize(&RedisObject::String(Bytes::from("hi"))).unwrap();
         let ver_start = payload.len() - TRAILER_LEN;
-        payload[ver_start..ver_start + 2].copy_from_slice(&99u16.to_le_bytes());
+        payload[ver_start..ver_start + 2].copy_from_slice(&12u16.to_le_bytes());
         let crc_start = payload.len() - 8;
-        let crc = rdb::crc64_compute(&payload[..crc_start]);
+        let crc = crc64(&payload[..crc_start]);
         payload[crc_start..].copy_from_slice(&crc.to_le_bytes());
-        assert!(deserialize(&payload).is_none());
+        assert_eq!(
+            deserialize(&payload).unwrap_err(),
+            PayloadError::VersionOrChecksum
+        );
+    }
+
+    #[test]
+    fn bad_body_with_valid_checksum_is_bad_data() {
+        let mut payload = vec![0u8, 0x05, b'a'];
+        payload.extend_from_slice(&RDB_VERSION.to_le_bytes());
+        let crc = crc64(&payload);
+        payload.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(deserialize(&payload).unwrap_err(), PayloadError::BadData);
+    }
+
+    #[test]
+    fn accepts_legacy_rcache_payload() {
+        // String "hi" in the pre-0.13 rCache encoding: type 0, u32 LE len.
+        let mut payload = vec![0u8, 2, 0, 0, 0, b'h', b'i'];
+        payload.extend_from_slice(&11u16.to_le_bytes());
+        let crc = rdb_legacy::legacy_crc64(&payload);
+        payload.extend_from_slice(&crc.to_le_bytes());
+        match deserialize(&payload).unwrap() {
+            RedisObject::String(s) => assert_eq!(&s[..], b"hi"),
+            _ => panic!("wrong type"),
+        }
     }
 }
