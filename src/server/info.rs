@@ -168,19 +168,24 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 let dataset = store.total_used_memory() as u64;
                 let rss = rss_bytes();
                 let maxmemory = rc.maxmemory() as u64;
+                let (funcs, libs) = crate::scripting_engine::functions::counts();
                 let _ = write!(
                     out,
                     "# Memory\r\nused_memory:{used}\r\nused_memory_human:{}\r\nused_memory_rss:{rss}\r\n\
                      used_memory_rss_human:{}\r\nused_memory_peak:{peak}\r\nused_memory_peak_human:{}\r\n\
                      used_memory_dataset:{dataset}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\n\
                      maxmemory_policy:{}\r\nmem_fragmentation_ratio:{:.2}\r\nmem_allocator:rust\r\n\
-                     lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n",
+                     lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n\
+                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n",
                     human(used),
                     human(rss),
                     human(peak),
                     human(maxmemory),
                     rc.maxmemory_policy(),
                     if used > 0 { rss as f64 / used as f64 } else { 1.0 },
+                    crate::scripting_engine::eval::cached_script_count(),
+                    funcs,
+                    libs,
                 );
             }
             "persistence" => {

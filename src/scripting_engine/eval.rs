@@ -57,6 +57,16 @@ pub(crate) fn cached_script_read_only(sha: &str) -> Option<bool> {
     Some(script.flags & super::shebang::FLAG_NO_WRITES != 0)
 }
 
+/// Number of scripts in the EVAL cache (INFO number_of_cached_scripts); 0
+/// while a script is running and holds the engine.
+pub(crate) fn cached_script_count() -> usize {
+    ENGINE
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|e| e.scripts.len()))
+        .unwrap_or(0)
+}
+
 const NOSCRIPT: &str = "NOSCRIPT No matching script. Please use EVAL.";
 
 impl EvalEngine {

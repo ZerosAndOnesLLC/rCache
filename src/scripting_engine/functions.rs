@@ -394,6 +394,21 @@ fn dump(set: &LibSet) -> Vec<u8> {
 
 /// The code of every loaded library, in name order, for RDB snapshots
 /// (`rdbSaveFunctions`). Empty when the functions engine was never used.
+/// (functions, libraries) loaded (INFO number_of_functions /
+/// number_of_libraries); zeros while a function is running.
+pub(crate) fn counts() -> (usize, usize) {
+    ENGINE
+        .try_lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|e| {
+                let libs = &e.libs.libraries;
+                (libs.values().map(|l| l.functions.len()).sum(), libs.len())
+            })
+        })
+        .unwrap_or((0, 0))
+}
+
 pub(crate) fn library_codes() -> Vec<Bytes> {
     let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
     guard

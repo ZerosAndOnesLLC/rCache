@@ -778,6 +778,18 @@ impl Connection {
             };
         }
 
+        // min-replicas-to-write: write commands are refused (scripts check
+        // their own flags and calls).
+        if crate::runtime_config::too_few_replicas()
+            && crate::persistence::propagate::is_write_command(&cmd_name)
+            && !matches!(
+                cmd_name.as_str(),
+                "EVAL" | "EVALSHA" | "FCALL" | "FUNCTION" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO"
+            )
+        {
+            return self.reject(&cmd_name, crate::runtime_config::NOREPLICAS.to_string());
+        }
+
         // CLIENT PAUSE: like Redis, every command (ALL) or every write
         // (WRITE) is held back until the pause ends — after argument checks,
         // so malformed commands still get their error immediately.

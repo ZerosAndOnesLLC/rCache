@@ -263,6 +263,9 @@ fn call_command(
     if state.readonly && writes_or_replicates(&name) {
         return Err("Write commands are not allowed from read-only scripts.".into());
     }
+    if propagate::is_write_command(&name) && crate::runtime_config::too_few_replicas() {
+        return Err(format!("-{}", crate::runtime_config::NOREPLICAS));
+    }
     if matches!(name.as_str(), "XREAD" | "XREADGROUP")
         && args
             .iter()
@@ -660,6 +663,9 @@ pub(crate) fn prepare(store: &Store, flags: u32, ro: bool) -> Result<RunMode, Re
             return Err(RespValue::error(
                 "ERR Can not execute a script with write flag using *_ro command.",
             ));
+        }
+        if flags & FLAG_NO_WRITES == 0 && crate::runtime_config::too_few_replicas() {
+            return Err(RespValue::error(crate::runtime_config::NOREPLICAS));
         }
         if oom && flags & (FLAG_ALLOW_OOM | FLAG_NO_WRITES) == 0 {
             return Err(RespValue::error(

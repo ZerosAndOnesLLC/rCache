@@ -199,6 +199,8 @@ pub struct RuntimeConfig {
     lfu_decay_time: AtomicU64,
     slowlog_log_slower_than: AtomicI64,
     slowlog_max_len: AtomicUsize,
+    min_replicas_to_write: AtomicI64,
+    min_replicas_max_lag: AtomicI64,
     values: RwLock<BTreeMap<&'static str, String>>,
 }
 
@@ -207,6 +209,14 @@ static RUNTIME: OnceLock<RuntimeConfig> = OnceLock::new();
 /// Initialise from the command-line configuration. Later calls are ignored.
 pub fn init(cfg: &Config) {
     let _ = RUNTIME.set(RuntimeConfig::from_config(cfg));
+}
+
+/// Error reply for writes refused by min-replicas-to-write.
+pub const NOREPLICAS: &str = "NOREPLICAS Not enough good replicas to write.";
+
+/// Whether writes are currently refused for lack of good replicas.
+pub fn too_few_replicas() -> bool {
+    try_get().is_some_and(RuntimeConfig::too_few_replicas)
 }
 
 /// The runtime configuration, if the server initialised it.
@@ -333,6 +343,8 @@ impl RuntimeConfig {
             lfu_decay_time: AtomicU64::new(cfg.lfu_decay_time),
             slowlog_log_slower_than: AtomicI64::new(cfg.slowlog_log_slower_than),
             slowlog_max_len: AtomicUsize::new(cfg.slowlog_max_len),
+            min_replicas_to_write: AtomicI64::new(0),
+            min_replicas_max_lag: AtomicI64::new(10),
             values: RwLock::new(v),
         }
     }
@@ -354,6 +366,14 @@ impl RuntimeConfig {
     }
     pub fn slowlog_max_len(&self) -> usize {
         self.slowlog_max_len.load(Ordering::Relaxed)
+    }
+
+    /// Writes are refused for lack of good replicas (Redis's
+    /// `checkGoodReplicasStatus`). rCache has no replicas, so any
+    /// min-replicas-to-write requirement (with a max lag set) is unmet.
+    pub fn too_few_replicas(&self) -> bool {
+        self.min_replicas_to_write.load(Ordering::Relaxed) > 0
+            && self.min_replicas_max_lag.load(Ordering::Relaxed) > 0
     }
 
     /// Current string value of a parameter (canonical name or alias).
@@ -482,6 +502,12 @@ impl RuntimeConfig {
                 "slowlog-max-len" => self
                     .slowlog_max_len
                     .store(v.parse().unwrap_or(128), Ordering::Relaxed),
+                "min-replicas-to-write" => self
+                    .min_replicas_to_write
+                    .store(v.parse().unwrap_or(0), Ordering::Relaxed),
+                "min-replicas-max-lag" => self
+                    .min_replicas_max_lag
+                    .store(v.parse().unwrap_or(10), Ordering::Relaxed),
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))
                 }
