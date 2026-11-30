@@ -19,6 +19,8 @@ enum Kind {
     Int(i64, i64),
     /// Byte size; accepts k/kb/m/mb/g/gb suffixes. Stored as plain bytes.
     Memory,
+    /// Byte size, or a percentage of maxmemory written `N%` (0-100).
+    MemoryOrPercent,
     Bool,
     Enum(&'static [&'static str]),
     /// Free-form string (validated by `apply` where needed).
@@ -73,6 +75,13 @@ static PARAMS: &[Param] = &[
     p("tls-port", Kind::Int(0, 65535), false),
     p("daemonize", Kind::Bool, false),
     p("cluster-enabled", Kind::Bool, false),
+    // Empty: rCache is always a master.
+    Param {
+        name: "replicaof",
+        aliases: &["slaveof"],
+        kind: Kind::Str,
+        mutable: false,
+    },
     // Mutable, applied.
     p("maxmemory", Kind::Memory, true),
     p("maxmemory-policy", Kind::Enum(POLICIES), true),
@@ -142,6 +151,13 @@ static PARAMS: &[Param] = &[
     pa("save", &[], Kind::Str),
     pa("proto-max-bulk-len", &[], Kind::Memory),
     pa("client-query-buffer-limit", &[], Kind::Memory),
+    pa("repl-backlog-size", &[], Kind::Memory),
+    pa("maxmemory-clients", &[], Kind::MemoryOrPercent),
+    pa(
+        "key-load-delay",
+        &[],
+        Kind::Int(i32::MIN as i64, i32::MAX as i64),
+    ),
     pa("client-output-buffer-limit", &[], Kind::Str),
     pa("tracking-table-max-keys", &[], Kind::Int(0, i64::MAX)),
     pa("close-on-oom", &[], Kind::Bool),
@@ -233,6 +249,10 @@ pub fn get() -> &'static RuntimeConfig {
 /// Fixed at startup in rCache, though Redis can change them at runtime.
 const RUNTIME_ONLY_IN_REDIS: &[&str] = &["appendonly", "port", "bind", "tls-port"];
 
+/// Returned by CONFIG GET only when asked for by exact name (Redis's
+/// HIDDEN_CONFIG), never through a pattern.
+const HIDDEN: &[&str] = &["key-load-delay"];
+
 fn param(name: &str) -> Option<&'static Param> {
     PARAMS.iter().find(|p| {
         p.name.eq_ignore_ascii_case(name) || p.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
@@ -317,6 +337,10 @@ impl RuntimeConfig {
             ("save", ""),
             ("proto-max-bulk-len", "536870912"),
             ("client-query-buffer-limit", "1073741824"),
+            ("repl-backlog-size", "1048576"),
+            ("replicaof", ""),
+            ("maxmemory-clients", "0"),
+            ("key-load-delay", "0"),
             (
                 "client-output-buffer-limit",
                 "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60",
@@ -401,11 +425,16 @@ impl RuntimeConfig {
             let Some(val) = values.get(p.name) else {
                 continue;
             };
+            let hidden = HIDDEN.contains(&p.name);
             for name in std::iter::once(&p.name).chain(p.aliases.iter()) {
-                if patterns
-                    .iter()
-                    .any(|pat| crate::storage::db::glob_match(&pat.to_ascii_lowercase(), name))
-                {
+                if patterns.iter().any(|pat| {
+                    let pat = pat.to_ascii_lowercase();
+                    if hidden {
+                        pat == *name
+                    } else {
+                        crate::storage::db::glob_match(&pat, name)
+                    }
+                }) {
                     out.insert(name.to_string(), val.clone());
                 }
             }
@@ -456,6 +485,23 @@ impl RuntimeConfig {
                 Kind::Memory => parse_memory(raw)
                     .ok_or_else(|| fail("argument must be a memory value"))?
                     .to_string(),
+                Kind::MemoryOrPercent => match raw.strip_suffix('%') {
+                    Some(pct) => {
+                        let v: i64 = pct
+                            .parse()
+                            .map_err(|_| fail("argument must be a memory or percent value"))?;
+                        if v > 100 {
+                            return Err(fail("percentage argument must be less or equal to 100"));
+                        }
+                        if v < 0 {
+                            return Err(fail("argument must be a memory or percent value"));
+                        }
+                        format!("{v}%")
+                    }
+                    None => parse_memory(raw)
+                        .ok_or_else(|| fail("argument must be a memory or percent value"))?
+                        .to_string(),
+                },
                 Kind::Bool => match raw.to_ascii_lowercase().as_str() {
                     "yes" => "yes".into(),
                     "no" => "no".into(),
