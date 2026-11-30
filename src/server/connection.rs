@@ -732,11 +732,13 @@ impl Connection {
         {
             use crate::command::acl;
             if !acl::is_command_allowed(&self.auth_username, &cmd_name) {
-                self.tx_error |= self.in_multi;
-                return RespValue::error(format!(
-                    "NOPERM this user has no permissions to run the '{}' command",
-                    cmd_name.to_lowercase()
-                ));
+                return self.reject(
+                    &cmd_name,
+                    format!(
+                        "NOPERM this user has no permissions to run the '{}' command",
+                        cmd_name.to_lowercase()
+                    ),
+                );
             }
             // Check key patterns against every key argument of this command.
             if !acl::user_has_all_keys(&self.auth_username) {
@@ -770,8 +772,10 @@ impl Connection {
         // A script running past busy-reply-threshold: only ALLOW_BUSY
         // commands are served; everything else gets BUSY.
         if let Some(reply) = self.busy_reply(&cmd_name, &args) {
-            self.tx_error |= self.in_multi;
-            return reply;
+            return match reply {
+                RespValue::Error(e) => self.reject(&cmd_name, e.to_string()),
+                other => other,
+            };
         }
 
         // CLIENT PAUSE: like Redis, every command (ALL) or every write
@@ -793,6 +797,13 @@ impl Connection {
                 "EXEC" | "DISCARD" | "MULTI" | "QUIT" | "RESET" => {}
                 // Runs immediately and fails, without aborting the transaction.
                 "WATCH" => return RespValue::error("ERR WATCH inside MULTI is not allowed"),
+                // Commands flagged NO_MULTI in Redis's command table.
+                "SAVE" | "SHUTDOWN" | "SYNC" | "PSYNC" => {
+                    return self.reject(
+                        &cmd_name,
+                        "ERR Command not allowed inside a transaction".to_string(),
+                    );
+                }
                 _ => {
                     if let Err(e) = self.state.registry.validate(&args) {
                         self.tx_error = true;
@@ -2402,6 +2413,23 @@ impl Connection {
     }
 
     // === Transaction handlers ===
+
+    /// A command refused before running (Redis's rejectCommand): it flags an
+    /// open transaction, and a refused EXEC discards the transaction instead.
+    fn reject(&mut self, cmd_name: &str, error: String) -> RespValue {
+        if self.in_multi && cmd_name == "EXEC" {
+            self.in_multi = false;
+            self.tx_queue.clear();
+            self.tx_error = false;
+            self.watch_keys.clear();
+            return RespValue::error(format!(
+                "EXECABORT Transaction discarded because of: {}",
+                error.strip_prefix('-').unwrap_or(&error)
+            ));
+        }
+        self.tx_error |= self.in_multi;
+        RespValue::error(error)
+    }
 
     fn handle_multi(&mut self) -> RespValue {
         if self.in_multi {
