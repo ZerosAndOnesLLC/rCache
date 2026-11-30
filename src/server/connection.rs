@@ -1101,7 +1101,7 @@ impl Connection {
         let exec_db = self.db_index;
         crate::command::acl::set_current_user(&self.auth_username);
         let exec_start = std::time::Instant::now();
-        let result = self.state.registry.execute(&mut ctx);
+        let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
         self.last_exec_us = Some(exec_start.elapsed().as_micros() as u64);
         if is_write {
             crate::memory::used(); // record the peak
@@ -2488,7 +2488,7 @@ impl Connection {
                     args,
                     start_time: self.state.start_time,
                 };
-                let result = self.state.registry.execute(&mut ctx);
+                let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
                 self.db_index = ctx.db_index;
                 result
             };
@@ -2694,4 +2694,27 @@ fn is_read_command(cmd: &str) -> bool {
             | "TTL"
             | "PTTL"
     )
+}
+
+/// Run a command through the registry. Scripts can run for a long time
+/// (until SCRIPT KILL), so they run under `block_in_place`: otherwise tasks
+/// queued on this worker thread (including the clients that would send SCRIPT
+/// KILL) could not be scheduled until the script ends.
+fn execute_maybe_long(
+    registry: &crate::command::CommandRegistry,
+    cmd_name: &str,
+    ctx: &mut CommandContext,
+) -> RespValue {
+    let is_script = matches!(
+        cmd_name,
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+    );
+    if is_script
+        && tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| registry.execute(ctx))
+    } else {
+        registry.execute(ctx)
+    }
 }
