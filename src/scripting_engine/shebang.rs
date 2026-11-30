@@ -129,12 +129,6 @@ pub(crate) fn eval_shebang(body: &[u8]) -> Result<(u32, usize), String> {
         Some(p) if !p.is_empty() => p,
         _ => return Err("Invalid engine in script shebang".into()),
     };
-    if parts[0] != b"#!lua" {
-        return Err(format!(
-            "Unexpected engine in script shebang: {}",
-            lossy(&parts[0])
-        ));
-    }
     let mut flags = 0;
     for part in &parts[1..] {
         let Some(list) = part.strip_prefix(b"flags=") else {
@@ -154,6 +148,14 @@ pub(crate) fn eval_shebang(body: &[u8]) -> Result<(u32, usize), String> {
                 }
             }
         }
+    }
+    // Like Valkey, flags are validated before the engine is looked up.
+    let engine = parts[0].get(2..).unwrap_or_default();
+    if !engine.eq_ignore_ascii_case(b"lua") {
+        return Err(format!(
+            "Could not find scripting engine '{}'",
+            lossy(engine)
+        ));
     }
     Ok((flags, end))
 }
@@ -207,6 +209,7 @@ pub(crate) fn valid_name(name: &[u8]) -> bool {
 }
 
 pub(crate) const INVALID_NAME: &str = "Library names can only contain letters, numbers, or underscores(_) and must be at least one character long";
+pub(crate) const INVALID_FUNCTION_NAME: &str = "Function names can only contain letters, numbers, or underscores(_) and must be at least one character long";
 
 #[cfg(test)]
 mod tests {
@@ -242,7 +245,7 @@ mod tests {
         assert!(
             eval_shebang(b"#!not-lua\n")
                 .unwrap_err()
-                .contains("Unexpected engine")
+                .contains("Could not find scripting engine")
         );
     }
 

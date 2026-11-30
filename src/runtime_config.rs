@@ -155,11 +155,17 @@ static PARAMS: &[Param] = &[
         &["busy-reply-threshold"],
         Kind::Int(0, i64::MAX),
     ),
+    pa(
+        "lua-enable-insecure-api",
+        &["lua-enable-deprecated-api"],
+        Kind::Bool,
+    ),
     pa("save", &[], Kind::Str),
     pa("proto-max-bulk-len", &[], Kind::Memory),
     pa("client-query-buffer-limit", &[], Kind::Memory),
     pa("repl-backlog-size", &[], Kind::Memory),
     pa("maxmemory-clients", &[], Kind::MemoryOrPercent),
+    pa("maxmemory-scripts", &[], Kind::MemoryOrPercent),
     pa(
         "key-load-delay",
         &[],
@@ -269,7 +275,7 @@ pub fn set_listen_hook(hook: ListenHook) {
 
 /// Returned by CONFIG GET only when asked for by exact name (Redis's
 /// HIDDEN_CONFIG), never through a pattern.
-const HIDDEN: &[&str] = &["key-load-delay"];
+const HIDDEN: &[&str] = &["key-load-delay", "lua-enable-insecure-api"];
 
 fn param(name: &str) -> Option<&'static Param> {
     PARAMS.iter().find(|p| {
@@ -338,6 +344,7 @@ impl RuntimeConfig {
         v.insert("appendfsync", cfg.appendfsync.clone());
         v.insert("hz", cfg.hz.to_string());
         v.insert("protected-mode", yn(cfg.protected_mode));
+        v.insert("lua-enable-insecure-api", yn(cfg.lua_enable_insecure_api));
         v.insert("notify-keyspace-events", String::new());
         v.insert("maxclients", cfg.maxclients.to_string());
         v.insert("timeout", "0".into());
@@ -369,6 +376,7 @@ impl RuntimeConfig {
             ("repl-backlog-size", "1048576"),
             ("replicaof", ""),
             ("maxmemory-clients", "0"),
+            ("maxmemory-scripts", "0"),
             ("key-load-delay", "0"),
             (
                 "client-output-buffer-limit",

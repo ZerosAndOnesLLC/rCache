@@ -33,6 +33,20 @@
   nothing); existing connections stay open. `bind` accepts Redis's
   space-separated list with optional `-addr` entries.
 
+- **Valkey 9.2 scripting** — script errors use Valkey's wording (`Unknown
+  command called from script`, `server.log() requires ...`, `Could not find
+  scripting engine`, `Script killed by user with FUNCTION KILL.`, ...);
+  `SCRIPT SHOW`; `os.clock()`; `XREAD`/`XREADGROUP ... BLOCK` and `WAITAOF`
+  run (without blocking) inside scripts, and the commands a script may not
+  call follow the command table's `noscript` flags; `server.log()` writes one
+  `<lua>`-tagged record; registering two functions whose names differ only
+  in case is refused. EVAL-created scripts are capped at 500 (least recently
+  used evicted, `SCRIPT LOAD`ed ones kept) and by `maxmemory-scripts`, with
+  `evicted_scripts` and the `used_memory_vm_*` / `used_memory_scripts*` INFO
+  fields. `lua-enable-insecure-api` (alias `lua-enable-deprecated-api`) is a
+  real setting that resets the EVAL interpreter when changed. `FUNCTION
+  FLUSH` starts a fresh interpreter.
+
 ### Security fixes
 - Category rules granted or denied almost nothing: `+@all` allowed no
   commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,
@@ -51,6 +65,15 @@
   16 KB per request, as in Redis.
 
 ### Fixes
+- More than about 8000 cached scripts or functions failed with "out of Lua
+  stack": compiled functions are now kept in a Lua table instead of one mlua
+  handle each.
+- A script spinning inside a coroutine could not be stopped by `SCRIPT KILL`
+  (the interrupt hook did not reach coroutines).
+- `SHUTDOWN NOSAVE` hung while a script was busy; it now exits the server
+  (other `SHUTDOWN` forms get `BUSY`).
+- The scripting interpreters start from a collected heap and collect more
+  eagerly, keeping an idle EVAL interpreter around 60KB.
 - Script errors raised by `return redis.call(...)` now end with
   ` script: <sha>, on @user_script:<line>.` like Redis, and EVAL errors name
   the script by its bare SHA1 (was `f_<sha>`).

@@ -54,7 +54,7 @@ pub fn acl_command(args: &[Bytes]) -> RespValue {
         "LIST" | "USERS" if argc == 2 => list(sub == "USERS"),
         "WHOAMI" if argc == 2 => bulk(current_user()),
         "LOAD" | "SAVE" if store::aclfile().is_none() => RespValue::error(
-            "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration.",
+            "ERR This instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a configuration file set) in order to store users in the configuration.",
         ),
         "LOAD" if argc == 2 => match file::load_file() {
             Ok(()) => RespValue::ok(),

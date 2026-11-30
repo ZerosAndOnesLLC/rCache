@@ -40,6 +40,9 @@ pub struct Config {
     /// ACL settings: `aclfile`, `acl-pubsub-default`, `acllog-max-len` and
     /// `user` directives.
     pub acl: crate::command::acl::AclConfig,
+    /// `lua-enable-insecure-api` (alias `lua-enable-deprecated-api`):
+    /// expose setfenv/getfenv/newproxy to scripts.
+    pub lua_enable_insecure_api: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -110,6 +113,7 @@ impl Default for Config {
                 log_max_len: 128,
                 ..Default::default()
             },
+            lua_enable_insecure_api: false,
         }
     }
 }
@@ -348,6 +352,12 @@ impl Config {
                             std::process::exit(1);
                         }
                         config.acl.users.push(def);
+                    }
+                }
+                "--lua-enable-insecure-api" | "--lua-enable-deprecated-api" => {
+                    i += 1;
+                    if i < args.len() {
+                        config.lua_enable_insecure_api = args[i].eq_ignore_ascii_case("yes");
                     }
                 }
                 "--slowlog-max-len" => {

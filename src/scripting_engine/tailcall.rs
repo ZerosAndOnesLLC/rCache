@@ -12,10 +12,10 @@
 
 use std::borrow::Cow;
 
-/// `code` with every `return redis.call(` / `return redis.pcall(` call
-/// wrapped in parentheses.
+/// `code` with every `return redis.call(` / `return redis.pcall(` call (or
+/// `server.call(` / `server.pcall(`) wrapped in parentheses.
 pub(crate) fn no_redis_tail_calls(code: &[u8]) -> Cow<'_, [u8]> {
-    if !contains(code, b"redis") {
+    if !contains(code, b"redis") && !contains(code, b"server") {
         return Cow::Borrowed(code);
     }
     let mut inserts: Vec<(usize, u8)> = Vec::new();
@@ -30,7 +30,7 @@ pub(crate) fn no_redis_tail_calls(code: &[u8]) -> Cow<'_, [u8]> {
             pos: start,
         };
         let call_start = probe.skip_space();
-        if probe.next() != Some(Token::Word(b"redis"))
+        if !matches!(probe.next(), Some(Token::Word(b"redis" | b"server")))
             || probe.next() != Some(Token::Punct(b'.'))
             || !matches!(probe.next(), Some(Token::Word(b"call" | b"pcall")))
             || probe.next() != Some(Token::Punct(b'('))
@@ -205,6 +205,10 @@ mod tests {
         assert_eq!(
             rw("return redis.call('get', KEYS[1])"),
             "return (redis.call('get', KEYS[1]))"
+        );
+        assert_eq!(
+            rw("return server.call('get', KEYS[1])"),
+            "return (server.call('get', KEYS[1]))"
         );
         assert_eq!(
             rw("return redis . pcall ( 'x', f(1), (2) ) .. 'y'"),

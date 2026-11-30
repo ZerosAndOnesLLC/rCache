@@ -1,5 +1,6 @@
 use super::registry::CommandContext;
 use crate::protocol::RespValue;
+use bytes::Bytes;
 
 // ============================================================
 // Group 1: Connection-level command stubs
@@ -76,9 +77,32 @@ pub fn cmd_monitor(_ctx: &mut CommandContext) -> RespValue {
     RespValue::error("ERR MONITOR is not allowed inside MULTI")
 }
 
-/// WAITAOF - handled at connection level (blocks). Reached only inside MULTI.
-pub fn cmd_waitaof(_ctx: &mut CommandContext) -> RespValue {
-    RespValue::error("ERR WAITAOF is not allowed inside MULTI")
+/// WAITAOF numlocal numreplicas timeout, where blocking is not allowed
+/// (inside MULTI or a script). The connection layer handles the blocking
+/// form; here, like Valkey, reply at once without waiting. The local fsync
+/// state is not visible from here, so local acks are reported as 0.
+pub fn cmd_waitaof(ctx: &mut CommandContext) -> RespValue {
+    let parse = |b: &Bytes| -> Option<i64> { std::str::from_utf8(b).ok()?.parse().ok() };
+    let (Some(numlocal), Some(numreplicas)) = (parse(&ctx.args[1]), parse(&ctx.args[2])) else {
+        return RespValue::error("ERR value is not an integer or out of range");
+    };
+    if numlocal < 0 || numreplicas < 0 {
+        return RespValue::error("ERR value is out of range, must be positive");
+    }
+    match parse(&ctx.args[3]) {
+        Some(t) if t >= 0 => {}
+        Some(_) => return RespValue::error("ERR timeout is negative"),
+        None => return RespValue::error("ERR timeout is not an integer or out of range"),
+    }
+    let aof = crate::runtime_config::try_get()
+        .and_then(|c| c.value("appendonly"))
+        .is_some_and(|v| v == "yes");
+    if numlocal > 0 && !aof {
+        return RespValue::error(
+            "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled.",
+        );
+    }
+    RespValue::array(vec![RespValue::integer(0), RespValue::integer(0)])
 }
 
 /// SPUBLISH shardchannel message

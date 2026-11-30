@@ -33,6 +33,8 @@ if not allow_deprecated then
     removed[#removed + 1] = 'newproxy'
 end
 for i = 1, #removed do G[removed[i]] = nil end
+-- Only os.clock() survives the sandbox, as in Valkey.
+G.os = {clock = N.os_clock}
 
 ---------------------------------------------------------------------------
 -- Read-only proxies.

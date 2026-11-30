@@ -55,11 +55,12 @@ The full list of recognised commands is generated from the source on the
 | Feature | rCache | Notes |
 |---|---|---|
 | `MULTI` / `EXEC` / `DISCARD` / `WATCH` | Yes | |
-| `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` | Yes | Lua 5.4 sandbox |
-| `SCRIPT LOAD` / `EXISTS` / `FLUSH` | Yes | |
-| `SCRIPT KILL`, `lua-time-limit` | No | |
-| `FUNCTION LOAD` / `LIST` / `DELETE` / `FLUSH`, `FCALL` | Yes | Persisted in the AOF, not in RDB |
-| `FUNCTION DUMP` / `RESTORE` | No | |
+| `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` | Yes | Lua 5.1 sandbox with Valkey's `server` API (alias `redis`) and `os.clock()` |
+| `SCRIPT LOAD` / `EXISTS` / `FLUSH` / `SHOW` | Yes | |
+| EVAL script cache eviction | Yes | At most 500 EVAL-created scripts (LRU), `maxmemory-scripts`, INFO `evicted_scripts` |
+| `SCRIPT KILL`, `FUNCTION KILL`, `busy-reply-threshold` | Yes | `SHUTDOWN NOSAVE` exits while a script is busy |
+| `SCRIPT DEBUG` (Lua debugger) | No | Accepted; scripts run normally |
+| `FUNCTION LOAD` / `LIST` / `DELETE` / `FLUSH` / `DUMP` / `RESTORE`, `FCALL` | Yes | |
 
 ## Persistence
 

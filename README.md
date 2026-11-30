@@ -95,6 +95,7 @@ each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 | `--user` | (none) | A user, as in a redis.conf `user` line: `--user "alice on >pw ~app:* +@read"` (repeatable; not with `--aclfile`) |
 | `--acl-pubsub-default` | `resetchannels` | Channel permissions of new users: `resetchannels` or `allchannels` |
 | `--acllog-max-len` | `128` | `ACL LOG` length |
+| `--lua-enable-insecure-api` | `no` | Give scripts `setfenv`/`getfenv`/`newproxy` (alias `--lua-enable-deprecated-api`) |
 
 ## HTTP API
 
@@ -119,8 +120,7 @@ When a password or ACL users are configured, send `Authorization: Bearer <passwo
   not to or from Redis
 - Replication and cluster mode are not implemented yet (the commands are accepted for client
   compatibility); see the roadmap
-- A script still running after 5 seconds is aborted (Redis instead replies `BUSY` to other clients
-  until `SCRIPT KILL`); the Lua debugger (`SCRIPT DEBUG`) is not implemented
+- The Lua debugger (`SCRIPT DEBUG`) is not implemented
 - When several clients block on one key, every element goes to exactly one client, but service
   order is not strictly first-come-first-served
 

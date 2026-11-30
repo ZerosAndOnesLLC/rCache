@@ -451,7 +451,7 @@ impl CommandRegistry {
         self.register("RESTORE-ASKING", super::keys::cmd_restore, -4);
         self.register("MIGRATE", super::stubs::cmd_migrate_stub, -6);
         self.register("MONITOR", super::stubs::cmd_monitor, 1);
-        self.register("WAITAOF", super::stubs::cmd_waitaof, 3);
+        self.register("WAITAOF", super::stubs::cmd_waitaof, 4);
         self.register("EVAL_RO", super::scripting::cmd_eval, -3);
         self.register("EVALSHA_RO", super::scripting::cmd_evalsha, -3);
         self.register("SPUBLISH", super::stubs::cmd_spublish, 3);

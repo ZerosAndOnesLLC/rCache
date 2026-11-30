@@ -170,6 +170,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 let rss = rss_bytes();
                 let maxmemory = rc.maxmemory() as u64;
                 let (funcs, libs) = crate::scripting_engine::functions::counts();
+                let (vm_eval, scripts_eval) = crate::scripting_engine::eval::memory();
+                let (vm_functions, scripts_functions) =
+                    crate::scripting_engine::functions::memory();
                 let _ = write!(
                     out,
                     "# Memory\r\nused_memory:{used}\r\nused_memory_human:{}\r\nused_memory_rss:{rss}\r\n\
@@ -177,16 +180,26 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      used_memory_dataset:{dataset}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\n\
                      maxmemory_policy:{}\r\nmem_fragmentation_ratio:{:.2}\r\nmem_not_counted_for_evict:0\r\nmem_allocator:rust\r\n\
                      lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n\
-                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n",
+                     used_memory_lua:{vm_eval}\r\nused_memory_vm_eval:{vm_eval}\r\nused_memory_lua_human:{}\r\n\
+                     used_memory_scripts_eval:{scripts_eval}\r\n\
+                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n\
+                     used_memory_vm_functions:{vm_functions}\r\nused_memory_vm_total:{}\r\n\
+                     used_memory_vm_total_human:{}\r\nused_memory_functions:{scripts_functions}\r\n\
+                     used_memory_scripts:{}\r\nused_memory_scripts_human:{}\r\n",
                     human(used),
                     human(rss),
                     human(peak),
                     human(maxmemory),
                     rc.maxmemory_policy(),
                     if used > 0 { rss as f64 / used as f64 } else { 1.0 },
+                    human(vm_eval as u64),
                     crate::scripting_engine::eval::cached_script_count(),
                     funcs,
                     libs,
+                    vm_eval + vm_functions,
+                    human((vm_eval + vm_functions) as u64),
+                    scripts_eval + scripts_functions,
+                    human((scripts_eval + scripts_functions) as u64),
                 );
             }
             "persistence" => {
@@ -211,7 +224,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\n\
                      rejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\n\
                      expired_keys:{expired}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
-                     evicted_keys:{evicted}\r\nevicted_clients:0\r\nkeyspace_hits:{hits}\r\n\
+                     evicted_keys:{evicted}\r\nevicted_clients:0\r\nevicted_scripts:{}\r\nkeyspace_hits:{hits}\r\n\
                      keyspace_misses:{misses}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\
                      pubsubshard_channels:{}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
                      migrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\n\
@@ -223,6 +236,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      acl_access_denied_channel:{}\r\n",
                     state.connections_total.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
+                    crate::scripting_engine::eval::evicted_scripts(),
                     extra.pubsub_channels,
                     extra.pubsub_patterns,
                     extra.pubsubshard_channels,

@@ -36,6 +36,8 @@ DIRECT = {
     "aclfile": "--aclfile",
     "acl-pubsub-default": "--acl-pubsub-default",
     "acllog-max-len": "--acllog-max-len",
+    "lua-enable-insecure-api": "--lua-enable-insecure-api",
+    "lua-enable-deprecated-api": "--lua-enable-insecure-api",
 }
 
 

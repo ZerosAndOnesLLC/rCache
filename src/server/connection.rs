@@ -1718,15 +1718,22 @@ impl Connection {
             ("SCRIPT", Some("KILL")) => Some(run::kill(true)),
             ("FUNCTION", Some("KILL")) => Some(run::kill(false)),
             ("FUNCTION", Some("STATS")) => Some(functions::busy_stats()),
+            // The script holds the dataset, so only SHUTDOWN NOSAVE works:
+            // the server exits at once, the hard way Valkey's UNKILLABLE
+            // reply suggests.
+            ("SHUTDOWN", _) if args[1..].iter().any(|a| a.eq_ignore_ascii_case(b"NOSAVE")) => {
+                tracing::warn!("SHUTDOWN NOSAVE while a script is busy: exiting now");
+                std::process::exit(0);
+            }
             (
                 "AUTH" | "HELLO" | "MULTI" | "DISCARD" | "WATCH" | "UNWATCH" | "QUIT" | "RESET"
-                | "REPLCONF" | "SHUTDOWN",
+                | "REPLCONF",
                 _,
             ) => None,
             _ => Some(RespValue::error(if is_eval {
-                "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
+                "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
             } else {
-                "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
+                "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
             })),
         }
     }
