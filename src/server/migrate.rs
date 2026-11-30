@@ -245,7 +245,10 @@ async fn read_reply(
                 return Some(value);
             }
             Err(ParseError::Incomplete) => {}
-            Err(ParseError::Invalid(_)) => return None,
+            Err(ParseError::Invalid(e)) => {
+                tracing::debug!("MIGRATE: malformed reply from target: {}", e);
+                return None;
+            }
         }
         if buf.len() >= MAX_REPLY_BUF {
             return None;

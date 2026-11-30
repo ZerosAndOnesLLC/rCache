@@ -38,8 +38,10 @@ pub struct ClientHandle {
     pub psub: AtomicUsize,
     /// Queued commands inside MULTI, or -1.
     pub multi: AtomicI64,
-    /// Size of the query buffer while the current command runs.
+    /// Bytes in the query buffer (while a command runs: including it).
     pub qbuf: AtomicUsize,
+    /// Unused capacity of the query buffer.
+    pub qbuf_free: AtomicUsize,
     pub resp: AtomicU8,
     pub redir: AtomicI64,
     pub name: Mutex<String>,
@@ -67,6 +69,7 @@ impl ClientHandle {
             psub: AtomicUsize::new(0),
             multi: AtomicI64::new(-1),
             qbuf: AtomicUsize::new(0),
+            qbuf_free: AtomicUsize::new(0),
             resp: AtomicU8::new(2),
             redir: AtomicI64::new(-1),
             name: Mutex::new(String::new()),
@@ -167,7 +170,7 @@ impl ClientHandle {
         let qbuf = self.qbuf.load(Ordering::Relaxed);
         format!(
             "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} db={} sub={} psub={} ssub=0 \
-             multi={} qbuf={} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=1024 rbp=0 obl=0 oll=0 omem=0 \
+             multi={} qbuf={} qbuf-free={} argv-mem=0 multi-mem=0 rbs=1024 rbp=0 obl=0 oll=0 omem=0 \
              tot-mem={} events=r cmd={} user={} redir={} resp={} lib-name={} lib-ver={}",
             self.id,
             self.addr,
@@ -182,6 +185,7 @@ impl ClientHandle {
             self.psub.load(Ordering::Relaxed),
             self.multi.load(Ordering::Relaxed),
             qbuf,
+            self.qbuf_free.load(Ordering::Relaxed),
             qbuf + 1024,
             Self::text(&self.cmd),
             self.user(),

@@ -162,19 +162,21 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 );
             }
             "memory" => {
-                let used = store.total_used_memory() as u64;
+                let used = crate::memory::used() as u64;
+                let peak = crate::memory::peak() as u64;
+                let dataset = store.total_used_memory() as u64;
                 let rss = rss_bytes();
                 let maxmemory = rc.maxmemory() as u64;
                 let _ = write!(
                     out,
                     "# Memory\r\nused_memory:{used}\r\nused_memory_human:{}\r\nused_memory_rss:{rss}\r\n\
-                     used_memory_rss_human:{}\r\nused_memory_peak:{used}\r\nused_memory_peak_human:{}\r\n\
-                     used_memory_dataset:{used}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\n\
+                     used_memory_rss_human:{}\r\nused_memory_peak:{peak}\r\nused_memory_peak_human:{}\r\n\
+                     used_memory_dataset:{dataset}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\n\
                      maxmemory_policy:{}\r\nmem_fragmentation_ratio:{:.2}\r\nmem_allocator:rust\r\n\
                      lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n",
                     human(used),
                     human(rss),
-                    human(used),
+                    human(peak),
                     human(maxmemory),
                     rc.maxmemory_policy(),
                     if used > 0 { rss as f64 / used as f64 } else { 1.0 },

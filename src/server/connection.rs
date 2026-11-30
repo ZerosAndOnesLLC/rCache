@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::SharedState;
 use crate::command::CommandContext;
-use crate::protocol::{Parser, RespValue};
+use crate::protocol::RespValue;
 use crate::storage::db::glob_match;
 
 /// Maximum size of a connection's unprocessed query buffer. A single bulk
@@ -25,6 +25,12 @@ const MAX_QUERY_BUFFER: usize = 1024 * 1024 * 1024;
 /// slow-loris shapes. A fully idle, authenticated client with an empty buffer
 /// (a normal pooled connection) is left alone.
 const READ_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Query buffer: initial/basic size and the size above which it is shrunk
+/// back once drained (Redis PROTO_IOBUF_LEN / PROTO_RESIZE_THRESHOLD).
+const QUERY_BUF_BASE: usize = 16 * 1024;
+const QUERY_BUF_RESIZE_THRESHOLD: usize = 32 * 1024;
+/// An empty query buffer is released after this much idle time.
+const QUERY_BUF_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A stream that may or may not be TLS-wrapped.
 pub enum MaybeTls {
@@ -119,6 +125,9 @@ pub struct Connection {
     // Execution time of the last run of the current command, excluding time
     // spent blocked (set by run_command).
     last_exec_us: Option<u64>,
+    // The query buffer was trimmed while idle; skip bulk pre-sizing until
+    // more data is read.
+    qbuf_trimmed: bool,
 }
 
 /// CLIENT REPLY state.
@@ -143,6 +152,18 @@ fn pausable_on_write_pause(cmd: &str, args: &[Bytes]) -> bool {
         "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO" => false,
         _ => crate::persistence::propagate::is_write_command(cmd),
     }
+}
+
+/// For a partially received command whose last bulk header (`$N\r\n`)
+/// announces more data than is buffered, the number of bytes still missing.
+fn pending_bulk_bytes(buf: &[u8]) -> Option<usize> {
+    const MAX_PREALLOC: usize = 512 * 1024 * 1024;
+    let header_start = buf.iter().rposition(|&b| b == b'$')?;
+    let rest = &buf[header_start + 1..];
+    let line_end = rest.windows(2).position(|w| w == b"\r\n")?;
+    let len: usize = std::str::from_utf8(&rest[..line_end]).ok()?.parse().ok()?;
+    let have = rest.len() - (line_end + 2);
+    (len <= MAX_PREALLOC && have < len + 2).then(|| len + 2 - have)
 }
 
 /// A script whose `#!lua` shebang declares `flags=no-writes`.
@@ -245,7 +266,7 @@ impl Connection {
             db_index: 0,
             authenticated,
             auth_username: "default".to_string(),
-            buffer: BytesMut::with_capacity(4096),
+            buffer: BytesMut::with_capacity(QUERY_BUF_BASE),
             resp_version: 2,
             subscribed_channels: HashSet::new(),
             subscribed_patterns: HashSet::new(),
@@ -269,6 +290,7 @@ impl Connection {
             reply_mode: ReplyMode::On,
             suppress_reply: false,
             last_exec_us: None,
+            qbuf_trimmed: false,
         }
     }
 
@@ -351,6 +373,10 @@ impl Connection {
                 }
 
                 // Read more data from the socket, bounded by an idle timeout.
+                self.manage_query_buffer();
+                self.report_query_buffer();
+                let can_release = (self.buffer.is_empty() && self.buffer.capacity() > 0)
+                    || self.buffer.capacity() - self.buffer.len() > QUERY_BUF_BASE;
                 let read = tokio::select! {
                     r = tokio::time::timeout(READ_IDLE_TIMEOUT, self.stream.read_buf(&mut self.buffer)) => r,
                     _ = self.handle.killed() => {
@@ -358,7 +384,24 @@ impl Connection {
                         self.cleanup_pubsub().await;
                         return Ok(());
                     }
+                    // Idle with an empty buffer: release it (like Redis's
+                    // clientsCron), then keep waiting.
+                    _ = tokio::time::sleep(QUERY_BUF_IDLE_RELEASE), if can_release => {
+                        if self.buffer.is_empty() {
+                            self.buffer = BytesMut::new();
+                        } else {
+                            // Partial command: keep only what is buffered.
+                            let mut trimmed = BytesMut::with_capacity(self.buffer.len());
+                            trimmed.extend_from_slice(&self.buffer);
+                            self.buffer = trimmed;
+                            // Don't pre-size again until more data arrives.
+                            self.qbuf_trimmed = true;
+                        }
+                        self.report_query_buffer();
+                        continue;
+                    }
                 };
+                self.qbuf_trimmed = false;
                 let n = match read {
                     Ok(res) => res?,
                     Err(_) => {
@@ -412,22 +455,34 @@ impl Connection {
             return Ok(None);
         }
 
-        match Parser::parse(&self.buffer) {
-            Ok((value, consumed)) => {
+        loop {
+            let (args, consumed) = match crate::protocol::request::parse(&self.buffer) {
+                crate::protocol::request::Request::Incomplete => return Ok(None),
+                crate::protocol::request::Request::Empty(n) => {
+                    // Empty line or zero-length multibulk: nothing to run.
+                    let _ = self.buffer.split_to(n);
+                    if self.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                crate::protocol::request::Request::Error(msg) => {
+                    // Redis replies and closes the connection: after a
+                    // protocol error the stream can't be resynchronised.
+                    self.buffer.clear();
+                    self.close_after_reply = true;
+                    return Ok(Some(Some(RespValue::error(format!(
+                        "ERR Protocol error: {}",
+                        msg
+                    )))));
+                }
+                crate::protocol::request::Request::Command(args, n) => (args, n),
+            };
+            {
                 // Query-buffer size while this command runs (CLIENT LIST qbuf).
-                self.handle.qbuf.store(self.buffer.len(), Ordering::Relaxed);
+                self.report_query_buffer();
                 let _ = self.buffer.split_to(consumed);
 
-                let args: Vec<Bytes> = match &value {
-                    RespValue::Array(items) => items
-                        .iter()
-                        .map(|v| match v {
-                            RespValue::BulkString(b) => b.clone(),
-                            other => Bytes::from(other.to_string_lossy()),
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
                 let cmd_name = args
                     .first()
                     .map(|b| String::from_utf8_lossy(b).to_uppercase())
@@ -438,13 +493,12 @@ impl Connection {
                 self.suppress_reply = false;
                 self.last_exec_us = None;
                 let start = std::time::Instant::now();
-                let response = self.execute_command(value).await;
+                let response = self.execute_command(args.clone()).await;
                 // Blocking commands report only their final, non-blocked run.
                 let elapsed_us = self
                     .last_exec_us
                     .unwrap_or_else(|| start.elapsed().as_micros() as u64);
                 let response = self.convert_to_resp3(response);
-                self.handle.qbuf.store(self.buffer.len(), Ordering::Relaxed);
                 self.sync_handle();
 
                 // Record latency stats. Skip on auth-related rejections so an
@@ -482,13 +536,41 @@ impl Connection {
                 self.state
                     .commands_processed
                     .fetch_add(1, Ordering::Relaxed);
-                Ok(Some(self.apply_reply_mode(response)))
+                return Ok(Some(self.apply_reply_mode(response)));
             }
-            Err(crate::protocol::parser::ParseError::Incomplete) => Ok(None),
-            Err(crate::protocol::parser::ParseError::Invalid(msg)) => Ok(Some(Some(
-                RespValue::error(format!("ERR protocol error: {}", msg)),
-            ))),
         }
+    }
+
+    /// Query buffer sizing between reads, following Redis:
+    /// * drained and larger than the resize threshold: back to the base size;
+    /// * drained and smaller than the base (its front was consumed): reclaim;
+    /// * a partial command announcing a large bulk argument: reserve room for
+    ///   it up front instead of growing repeatedly.
+    fn manage_query_buffer(&mut self) {
+        let cap = self.buffer.capacity();
+        if self.buffer.is_empty() {
+            if cap > QUERY_BUF_RESIZE_THRESHOLD {
+                self.buffer = BytesMut::with_capacity(QUERY_BUF_BASE);
+            } else if cap > 0 && cap < QUERY_BUF_BASE {
+                self.buffer.reserve(QUERY_BUF_BASE);
+            }
+            return;
+        }
+        if !self.qbuf_trimmed
+            && let Some(missing) = pending_bulk_bytes(&self.buffer)
+            && missing > cap - self.buffer.len()
+        {
+            self.buffer.reserve(missing);
+        }
+    }
+
+    /// Publish the query buffer's used/free sizes (CLIENT LIST qbuf/qbuf-free).
+    fn report_query_buffer(&self) {
+        self.handle.qbuf.store(self.buffer.len(), Ordering::Relaxed);
+        self.handle.qbuf_free.store(
+            self.buffer.capacity() - self.buffer.len(),
+            Ordering::Relaxed,
+        );
     }
 
     /// Copy connection state into this client's registry entry.
@@ -588,18 +670,7 @@ impl Connection {
         }
     }
 
-    async fn execute_command(&mut self, value: RespValue) -> RespValue {
-        let args = match value {
-            RespValue::Array(items) => items
-                .into_iter()
-                .map(|v| match v {
-                    RespValue::BulkString(b) => b,
-                    other => Bytes::from(other.to_string_lossy()),
-                })
-                .collect::<Vec<_>>(),
-            _ => return RespValue::error("ERR invalid command format"),
-        };
-
+    async fn execute_command(&mut self, args: Vec<Bytes>) -> RespValue {
         if args.is_empty() {
             return RespValue::error("ERR empty command");
         }
@@ -967,6 +1038,9 @@ impl Connection {
         let exec_start = std::time::Instant::now();
         let result = self.state.registry.execute(&mut ctx);
         self.last_exec_us = Some(exec_start.elapsed().as_micros() as u64);
+        if is_write {
+            crate::memory::used(); // record the peak
+        }
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;

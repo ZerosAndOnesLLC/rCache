@@ -148,14 +148,15 @@ impl Store {
         if maxmemory == 0 {
             return Ok(());
         }
-        let used = self.total_used_memory();
-        if used <= maxmemory {
+        // Real allocated bytes (see crate::memory); evicting a key frees its
+        // memory immediately, so the loop observes progress.
+        if crate::memory::used() <= maxmemory {
             return Ok(());
         }
 
         // Try to evict until under limit
         let mut attempts = 0;
-        while self.total_used_memory() > maxmemory && attempts < 100 {
+        while crate::memory::used() > maxmemory && attempts < 100 {
             attempts += 1;
             if !self.evict_one(policy, samples, lfu_log_factor, lfu_decay_time) {
                 return Err(());
