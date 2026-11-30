@@ -1,8 +1,10 @@
-//! The ACL command (Redis's aclCommand).
+//! The ACL command (Valkey's aclCommand).
 
 use bytes::Bytes;
+use sha2::{Digest, Sha256};
 
 use super::check::{check, current_user};
+use super::role::{Role, role_name_error};
 use super::store;
 use super::table::{CATEGORIES, TABLE, category_flag};
 use super::user::{User, has_space};
@@ -28,10 +30,11 @@ fn sub_arity(sub: &str) -> Option<i64> {
 
 pub fn cmd_acl(ctx: &mut CommandContext) -> RespValue {
     let args = ctx.args.clone();
-    acl_command(&args)
+    acl_command(&args, ctx.db_index)
 }
 
-pub fn acl_command(args: &[Bytes]) -> RespValue {
+/// ACL, run by a client whose current database is `db` (for DRYRUN).
+pub fn acl_command(args: &[Bytes], db: usize) -> RespValue {
     let sub_raw = text(&args[1]);
     let sub = sub_raw.to_ascii_uppercase();
     let argc = args.len();
@@ -52,9 +55,19 @@ pub fn acl_command(args: &[Bytes]) -> RespValue {
         "DELUSER" => deluser(args),
         "GETUSER" => getuser(&text(&args[2])),
         "LIST" | "USERS" if argc == 2 => list(sub == "USERS"),
+        "DIGEST" if argc == 2 => bulk(digest()),
+        "SETROLE" => setrole(args),
+        "DELROLE" => delrole(args),
+        "GETROLE" => getrole(&text(&args[2])),
+        "ROLES" if argc == 2 => RespValue::array(
+            store::all_roles()
+                .iter()
+                .map(|r| bulk(r.name.clone()))
+                .collect(),
+        ),
         "WHOAMI" if argc == 2 => bulk(current_user()),
         "LOAD" | "SAVE" if store::aclfile().is_none() => RespValue::error(
-            "ERR This Redis instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a Redis configuration file set) in order to store users in the Redis configuration.",
+            "ERR This instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a configuration file set) in order to store users in the configuration.",
         ),
         "LOAD" if argc == 2 => match file::load_file() {
             Ok(()) => RespValue::ok(),
@@ -73,7 +86,7 @@ pub fn acl_command(args: &[Bytes]) -> RespValue {
         "CAT" if argc == 3 => cat(&text(&args[2])),
         "GENPASS" if argc <= 3 => genpass(args.get(2)),
         "LOG" if argc <= 3 => acl_log(args.get(2)),
-        "DRYRUN" => dryrun(args),
+        "DRYRUN" => dryrun(args, db),
         "HELP" => help(),
         _ => RespValue::error(format!(
             "ERR unknown subcommand or wrong number of arguments for '{}'. Try ACL HELP.",
@@ -89,7 +102,9 @@ fn setuser(args: &[Bytes]) -> RespValue {
     }
     let rules: Vec<Vec<u8>> = args[3..].iter().map(|a| a.to_vec()).collect();
     let pubsub = store::pubsub_default_all();
-    match store::update_user(&name, |base| base.apply_all(&rules, pubsub)) {
+    match store::update_user(&name, |base, roles| {
+        base.apply_all_with_roles(&rules, pubsub, roles)
+    }) {
         Ok((old, new)) => {
             if let Some(old) = old {
                 store::kill_pubsub_if_needed(&old, &new);
@@ -120,7 +135,64 @@ fn selector_fields(s: &super::selector::Selector) -> Vec<(RespValue, RespValue)>
         (bulk("commands"), bulk(s.describe_commands())),
         (bulk("keys"), bulk(s.describe_keys())),
         (bulk("channels"), bulk(s.describe_channels())),
+        (bulk("databases"), bulk(s.describe_databases())),
     ]
+}
+
+/// The non-root selectors, as ACL GETUSER / GETROLE show them.
+fn extra_selectors(selectors: &[super::selector::Selector]) -> RespValue {
+    RespValue::array(
+        selectors[1..]
+            .iter()
+            .map(|s| RespValue::Map(selector_fields(s)))
+            .collect(),
+    )
+}
+
+/// ACL SETROLE rolename rule [rule ...]
+fn setrole(args: &[Bytes]) -> RespValue {
+    if let Some(e) = role_name_error(&args[2]) {
+        return RespValue::error(format!("ERR {}", e));
+    }
+    let name = text(&args[2]);
+    let rules: Vec<Vec<u8>> = args[3..].iter().map(|a| a.to_vec()).collect();
+    let pubsub = store::pubsub_default_all();
+    match store::update_role(&name, |base| base.apply_all(&rules, pubsub)) {
+        Ok(changed) => {
+            // Members may have lost channels the role granted.
+            for (old, new) in changed {
+                store::kill_pubsub_if_needed(&old, &new);
+            }
+            RespValue::ok()
+        }
+        Err(e) => RespValue::error(format!("ERR {}", e)),
+    }
+}
+
+/// ACL DELROLE rolename [rolename ...]
+fn delrole(args: &[Bytes]) -> RespValue {
+    let names: Vec<String> = args[2..].iter().map(|a| text(a)).collect();
+    match store::remove_roles(&names) {
+        Ok(n) => RespValue::integer(n as i64),
+        Err(held) => RespValue::error(format!(
+            "ERR Role '{}' is assigned to one or more users. Remove it from them first.",
+            held
+        )),
+    }
+}
+
+/// ACL GETROLE rolename
+fn getrole(name: &str) -> RespValue {
+    let Some(r) = store::get_role(name) else {
+        return RespValue::Null;
+    };
+    let mut fields = selector_fields(&r.selectors[0]);
+    fields.push((bulk("selectors"), extra_selectors(&r.selectors)));
+    fields.push((
+        bulk("users"),
+        RespValue::array(store::role_members(name).into_iter().map(bulk).collect()),
+    ));
+    RespValue::Map(fields)
 }
 
 fn getuser(name: &str) -> RespValue {
@@ -138,14 +210,10 @@ fn getuser(name: &str) -> RespValue {
         ),
     ];
     fields.extend(selector_fields(u.root()));
+    fields.push((bulk("selectors"), extra_selectors(&u.selectors)));
     fields.push((
-        bulk("selectors"),
-        RespValue::array(
-            u.selectors[1..]
-                .iter()
-                .map(|s| RespValue::Map(selector_fields(s)))
-                .collect(),
-        ),
+        bulk("roles"),
+        RespValue::array(u.roles.iter().map(|r| bulk(r.name.clone())).collect()),
     ));
     RespValue::Map(fields)
 }
@@ -159,19 +227,46 @@ pub fn user_line(u: &User) -> Vec<u8> {
     line
 }
 
+/// `role <name> <rules>` as ACL LIST and the ACL file show a role.
+pub fn role_line(r: &Role) -> Vec<u8> {
+    let mut line = b"role ".to_vec();
+    line.extend_from_slice(r.name.as_bytes());
+    line.push(b' ');
+    line.extend_from_slice(&r.describe());
+    line
+}
+
+/// ACL LIST (roles first, then users) or ACL USERS.
 fn list(names_only: bool) -> RespValue {
-    RespValue::array(
-        store::all_users()
-            .iter()
-            .map(|u| {
-                if names_only {
-                    bulk(u.name.clone())
-                } else {
-                    bulk(user_line(u))
-                }
-            })
-            .collect(),
-    )
+    let users = store::all_users();
+    if names_only {
+        return RespValue::array(users.iter().map(|u| bulk(u.name.clone())).collect());
+    }
+    let mut out: Vec<RespValue> = store::all_roles()
+        .iter()
+        .map(|r| bulk(role_line(r)))
+        .collect();
+    out.extend(users.iter().map(|u| bulk(user_line(u))));
+    RespValue::array(out)
+}
+
+/// ACL DIGEST: the XOR of the SHA-256 of every line ACL LIST reports, as
+/// hex (Valkey's ACLDigest), so the same rules give the same digest
+/// whatever order they were defined in.
+fn digest() -> String {
+    let mut acc = [0u8; 32];
+    let mut add = |line: &[u8]| {
+        for (a, b) in acc.iter_mut().zip(Sha256::digest(line)) {
+            *a ^= b;
+        }
+    };
+    for r in store::all_roles() {
+        add(&role_line(&r));
+    }
+    for u in store::all_users() {
+        add(&user_line(&u));
+    }
+    crate::hex::encode(&acc)
 }
 
 fn cat(name: &str) -> RespValue {
@@ -234,7 +329,7 @@ fn acl_log(arg: Option<&Bytes>) -> RespValue {
     log::reply(count)
 }
 
-fn dryrun(args: &[Bytes]) -> RespValue {
+fn dryrun(args: &[Bytes], db: usize) -> RespValue {
     let name = text(&args[2]);
     let Some(user) = store::get_user(&name) else {
         return RespValue::error(format!("ERR User '{}' not found", name));
@@ -250,7 +345,7 @@ fn dryrun(args: &[Bytes]) -> RespValue {
             return RespValue::wrong_arity(&meta.fullname);
         }
     }
-    match check(&user, &upper, cmd_args) {
+    match check(&user, &upper, cmd_args, db) {
         Ok(()) => RespValue::ok(),
         Err(r) => bulk(r.message(&user.name, true)),
     }
@@ -264,6 +359,8 @@ fn help() -> RespValue {
         "    when no category is specified.",
         "DELUSER <username> [<username> ...]",
         "    Delete a list of users.",
+        "DIGEST",
+        "    Return a fingerprint of the rules currently in effect.",
         "DRYRUN <username> <command> [<arg> ...]",
         "    Returns whether the user can execute the given command without executing the command.",
         "GETUSER <username>",
@@ -271,6 +368,14 @@ fn help() -> RespValue {
         "GENPASS [<bits>]",
         "    Generate a secure 256-bit user password. The optional `bits` argument can",
         "    be used to specify a different size.",
+        "SETROLE <rolename> <rule> [<rule> ...]",
+        "    Create or modify a role with the specified rules.",
+        "DELROLE <rolename> [<rolename> ...]",
+        "    Delete one or more roles (each must not be assigned to any user).",
+        "GETROLE <rolename>",
+        "    Get the role's details.",
+        "ROLES",
+        "    List all the registered role names.",
         "LIST",
         "    Show users details in config file format.",
         "LOAD",
@@ -279,7 +384,7 @@ fn help() -> RespValue {
         "    Show the ACL log entries.",
         "SAVE",
         "    Save the current config to the ACL file.",
-        "SETUSER <username> <attribute> [<attribute> ...]",
+        "SETUSER <username> <rule> [<rule> ...]",
         "    Create or modify a user with the specified attributes.",
         "USERS",
         "    List all the registered usernames.",

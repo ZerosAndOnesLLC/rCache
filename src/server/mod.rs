@@ -4,7 +4,7 @@ pub(crate) mod aof_log;
 pub(crate) mod blocking;
 mod client_filter;
 pub(crate) mod clients;
-mod connection;
+pub(crate) mod connection;
 pub(crate) mod eventloop;
 pub(crate) mod info;
 mod latency_hist;
@@ -179,6 +179,7 @@ impl SharedState {
             counter.store(0, Ordering::Relaxed);
         }
         eventloop::reset();
+        crate::scripting_engine::eval::reset_stats();
         self.store.lock().await.reset_stats();
     }
 
@@ -341,6 +342,8 @@ impl Server {
                 // CONFIG SET hz takes effect on the next cycle.
                 let hz = crate::runtime_config::get().int("hz").clamp(1, 500) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
+                // maxmemory-scripts lowered (or maxmemory changed) at runtime.
+                crate::scripting_engine::eval::evict_over_memory_limit();
                 let mut store = expire_state.store.lock().await;
                 let tick = Instant::now();
                 manager.run_cycle(&mut store);

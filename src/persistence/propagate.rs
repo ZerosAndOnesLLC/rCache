@@ -25,7 +25,7 @@ pub fn is_write_command(cmd: &str) -> bool {
         // strings
         "SET" | "SETNX" | "SETEX" | "PSETEX" | "MSET" | "MSETNX" | "APPEND" | "SETRANGE"
             | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" | "GETSET" | "GETDEL"
-            | "GETEX"
+            | "GETEX" | "MSETEX" | "DELEX" | "DELIFEQ" | "INCREX"
             // keyspace
             | "DEL" | "UNLINK" | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST"
             | "RENAME" | "RENAMENX" | "COPY" | "MOVE" | "RESTORE" | "RESTORE-ASKING" | "SORT"
@@ -38,13 +38,17 @@ pub fn is_write_command(cmd: &str) -> bool {
             | "SADD" | "SREM" | "SPOP" | "SMOVE" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE"
             // hashes
             | "HSET" | "HMSET" | "HSETNX" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT"
+            // path hashes
+            | "PHSET" | "PHMSET" | "PHDEL" | "PHPATHDEL"
+            | "HSETEX" | "HGETEX" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT"
+            | "HPEXPIREAT" | "HPERSIST"
             // sorted sets
             | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP" | "BZPOPMIN"
             | "BZPOPMAX" | "BZMPOP" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE"
             | "ZRANGESTORE" | "ZREMRANGEBYLEX" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
             // streams
             | "XADD" | "XDEL" | "XTRIM" | "XSETID" | "XGROUP" | "XREADGROUP" | "XACK"
-            | "XCLAIM" | "XAUTOCLAIM"
+            | "XCLAIM" | "XAUTOCLAIM" | "XDELEX" | "XACKDEL"
             // bitmaps, hyperloglog, geo
             | "SETBIT" | "BITOP" | "BITFIELD" | "PFADD" | "PFMERGE" | "GEOADD"
             | "GEOSEARCHSTORE" | "GEORADIUS" | "GEORADIUSBYMEMBER"
@@ -150,6 +154,76 @@ fn stream_trim_entry(args: &[Bytes], added_id: Option<&Bytes>, db: &Database) ->
     out
 }
 
+/// MSETEX with a relative or seconds expiry rewritten as `PXAT <ms>`.
+fn msetex_entry(args: &[Bytes], db: &Database) -> Vec<Bytes> {
+    let numkeys = std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let opts_start = (2 + numkeys * 2).min(args.len());
+    let mut out = args[..opts_start].to_vec();
+    let mut i = opts_start;
+    while i < args.len() {
+        match upper(&args[i]).as_str() {
+            "EX" | "PX" | "EXAT" | "PXAT" if i + 1 < args.len() => i += 1,
+            _ => out.push(args[i].clone()),
+        }
+        i += 1;
+    }
+    let first = &args[2.min(args.len() - 1)];
+    if has_expiry_option(args, opts_start)
+        && let Some(at) = db.get_expire(first)
+    {
+        out.push(b("PXAT"));
+        out.push(Bytes::from(
+            crate::storage::clock::instant_to_unix_ms(at).to_string(),
+        ));
+    }
+    out
+}
+
+/// Entries that leave `fields` of the hash at `key` as they are now: HSET
+/// of the present ones, HPEXPIREAT for those with an expiry, HDEL of the
+/// absent ones; DEL if the key is gone.
+fn hash_fields_state(db: &Database, key: &Bytes, fields: &[Bytes]) -> Vec<Vec<Bytes>> {
+    let Some(crate::storage::RedisObject::Hash(h)) = db.peek(key) else {
+        return vec![vec![b("DEL"), key.clone()]];
+    };
+    let mut hset = vec![b("HSET"), key.clone()];
+    let mut hdel = vec![b("HDEL"), key.clone()];
+    let mut expiries: Vec<(i64, Bytes)> = Vec::new();
+    for f in fields {
+        match h.get(f) {
+            Some(v) => {
+                hset.push(f.clone());
+                hset.push(v.clone());
+                if let Some(at) = h.field_expiry(f) {
+                    expiries.push((at, f.clone()));
+                }
+            }
+            None => hdel.push(f.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    if hdel.len() > 2 {
+        out.push(hdel);
+    }
+    if hset.len() > 2 {
+        out.push(hset);
+    }
+    for (at, f) in expiries {
+        out.push(vec![
+            b("HPEXPIREAT"),
+            key.clone(),
+            Bytes::from(at.to_string()),
+            b("FIELDS"),
+            b("1"),
+            f,
+        ]);
+    }
+    out
+}
+
 fn has_expiry_option(args: &[Bytes], from: usize) -> bool {
     args.iter()
         .skip(from)
@@ -227,6 +301,55 @@ pub fn aof_entries(
             let mut out = vec![args.to_vec()];
             out.extend(expiry_state(db, key));
             out
+        }
+        // Logged as the absolute expiry the keys got (MSETEX numkeys ...
+        // PXAT ms), like Valkey.
+        "MSETEX" => {
+            if !matches!(result, RespValue::Integer(1)) {
+                return Vec::new();
+            }
+            vec![msetex_entry(args, db)]
+        }
+        // A conditional delete is logged as the DEL it performed.
+        "DELEX" | "DELIFEQ" => {
+            if matches!(result, RespValue::Integer(1)) {
+                vec![vec![b("DEL"), key.clone()]]
+            } else {
+                Vec::new()
+            }
+        }
+        // INCREX is logged as the value and expiry it left.
+        "INCREX" => match db.peek(key) {
+            Some(crate::storage::RedisObject::String(v)) => {
+                let mut out = vec![vec![b("SET"), key.clone(), v.clone()]];
+                out.extend(expiry_state(db, key));
+                out
+            }
+            _ => vec![vec![b("DEL"), key.clone()]],
+        },
+        // Hash field expiration: log the resulting state of the fields the
+        // command named (value + absolute expiry), so replay doesn't depend
+        // on the time or on fields that had expired.
+        "HINCRBY" | "HINCRBYFLOAT" => hash_fields_state(db, key, &args[2..3]),
+        "HSETEX" | "HGETEX" | "HGETDEL" | "HEXPIRE" | "HPEXPIRE" | "HEXPIREAT" | "HPEXPIREAT"
+        | "HPERSIST" => {
+            let Some(fi) = args
+                .iter()
+                .skip(2)
+                .position(|a| a.eq_ignore_ascii_case(b"FIELDS"))
+                .map(|p| p + 2)
+            else {
+                return Vec::new();
+            };
+            if cmd == "HGETEX" && !has_expiry_option(&args[..fi], 2) {
+                return Vec::new(); // plain HGETEX is a read
+            }
+            let fields: Vec<Bytes> = if cmd == "HSETEX" {
+                args.iter().skip(fi + 2).step_by(2).cloned().collect()
+            } else {
+                args.iter().skip(fi + 2).cloned().collect()
+            };
+            hash_fields_state(db, key, &fields)
         }
         "GETEX" => {
             if !has_expiry_option(args, 2) {

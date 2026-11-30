@@ -466,47 +466,6 @@ pub fn full_name(args: &[Bytes]) -> String {
     }
 }
 
-/// EXEC's conditions (Valkey 9.2): `IFEQ key value`, `IFNE key value`,
-/// `NX key`, `XX key`, as (condition, key position); `None` on a syntax
-/// error.
-pub fn exec_conditions(args: &[Bytes]) -> Option<Vec<(ExecCondition, usize)>> {
-    let mut out = Vec::new();
-    let mut i = 1;
-    while i < args.len() {
-        let (cond, n) = match args[i].to_ascii_uppercase().as_slice() {
-            b"IFEQ" => (ExecCondition::IfEq, 2),
-            b"IFNE" => (ExecCondition::IfNe, 2),
-            b"NX" => (ExecCondition::Nx, 1),
-            b"XX" => (ExecCondition::Xx, 1),
-            _ => return None,
-        };
-        if i + n >= args.len() {
-            return None;
-        }
-        out.push((cond, i + 1));
-        i += n + 1;
-    }
-    Some(out)
-}
-
-/// An EXEC condition.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ExecCondition {
-    IfEq,
-    IfNe,
-    Nx,
-    Xx,
-}
-
-fn exec_condition_keys(args: &[Bytes]) -> Option<Vec<(usize, Vec<String>)>> {
-    Some(
-        exec_conditions(args)?
-            .into_iter()
-            .map(|(_, pos)| (pos, flag_list(&["RO", "ACCESS"])))
-            .collect(),
-    )
-}
-
 static NO_MULTI: LazyLock<std::collections::HashSet<String>> =
     LazyLock::new(|| flagged("NO_MULTI"));
 
@@ -590,6 +549,13 @@ pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, St
     // Commands whose keys Redis extracts with a dedicated function (their
     // key specs are incomplete or have variable flags).
     match full.as_str() {
+        // execGetKeys: the keys EXEC's conditions read.
+        "EXEC" => {
+            return Ok(super::transaction::exec_condition_key_positions(args)
+                .into_iter()
+                .map(|i| (i, flag_list(&["RO", "ACCESS"])))
+                .collect());
+        }
         "SORT" | "SORT_RO" => {
             let mut keys = vec![(1, flag_list(&["RO", "ACCESS"]))];
             let mut store = None;
@@ -720,9 +686,6 @@ pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, St
                 vec![(3, flags)]
             });
         }
-        // execGetKeys: the keys of EXEC's conditions; none if they are
-        // malformed.
-        "EXEC" => return Ok(exec_condition_keys(args).unwrap_or_default()),
         // evalGetKeys / functionGetKeys: no keys (rather than an error) when
         // numkeys is out of range; the command itself reports that.
         "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => {

@@ -131,7 +131,7 @@ impl Store {
     }
 
     /// Drain recorded implicit removals as (db_index, keys) pairs.
-    pub fn take_removed(&mut self) -> Vec<(usize, Vec<Bytes>)> {
+    pub fn take_removed(&mut self) -> Vec<(usize, Vec<Vec<Bytes>>)> {
         self.databases
             .iter_mut()
             .enumerate()

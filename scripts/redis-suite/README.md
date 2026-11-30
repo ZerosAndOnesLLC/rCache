@@ -29,4 +29,7 @@ timeout).
   lines the harness waits for, and execs `$RCACHE_BIN`.
 - **strip_tests.py** copies a unit without the tests that mention given
   words, so one unsupported command doesn't abort a whole unit.
-  `harness.sh unit/acl-noshard` uses it to drop sharded pub/sub tests.
+  `harness.sh unit/acl-noshard` uses it to drop sharded pub/sub tests, and
+  `harness.sh unit/<name>-norepl` (e.g. `unit/scripting-norepl`) drops the
+  tests that turn the server into a replica. harness.sh also skips blocks
+  tagged `repl`, since rCache has no replication.

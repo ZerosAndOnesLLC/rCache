@@ -43,6 +43,7 @@ pub const CATEGORIES: &[&str] = &[
     "connection",
     "transaction",
     "scripting",
+    "pathhash",
     "json",
     "bloom",
     "cms",
@@ -169,6 +170,56 @@ pub enum Channels {
     Publish,
 }
 
+/// Arguments naming database ids (Valkey's `get_dbid_args`), checked
+/// against a selector's database permissions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DbArgs {
+    None,
+    /// SELECT db
+    Select,
+    /// SWAPDB db1 db2
+    Swapdb,
+    /// MOVE key db
+    Move,
+    /// COPY src dst [DB db] [REPLACE], every DB clause
+    Copy,
+}
+
+impl DbArgs {
+    /// Argument positions of the database ids in `args`, if the arguments
+    /// are well formed and every id is below `dbnum` (otherwise the command
+    /// fails on its own and no database is checked).
+    pub fn positions(self, args: &[Bytes], dbnum: usize) -> Vec<usize> {
+        let id_ok = |i: usize| {
+            args.get(i)
+                .and_then(|a| std::str::from_utf8(a).ok()?.parse::<i64>().ok())
+                .is_some_and(|d| d >= 0 && (d as u64) < dbnum as u64)
+        };
+        match self {
+            DbArgs::None => Vec::new(),
+            DbArgs::Select if id_ok(1) => vec![1],
+            DbArgs::Swapdb if id_ok(1) && id_ok(2) => vec![1, 2],
+            DbArgs::Move if id_ok(2) => vec![2],
+            DbArgs::Copy => {
+                let mut out = Vec::new();
+                let mut j = 3;
+                while j < args.len() {
+                    if args[j].eq_ignore_ascii_case(b"REPLACE") {
+                        j += 1;
+                    } else if args[j].eq_ignore_ascii_case(b"DB") && id_ok(j + 1) {
+                        out.push(j + 1);
+                        j += 2;
+                    } else {
+                        return Vec::new();
+                    }
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 pub struct CmdMeta {
     pub id: usize,
     /// Lower case, `container|sub` for subcommands.
@@ -182,6 +233,15 @@ pub struct CmdMeta {
     /// Redis arity (unknown for rCache-only commands).
     pub arity: Option<i64>,
     pub extra: Option<&'static Extra>,
+    /// Arguments that name databases (SELECT, SWAPDB, MOVE, COPY).
+    pub db_args: DbArgs,
+    /// Touches every database (FLUSHALL).
+    pub all_dbs: bool,
+    /// Has real key arguments.
+    pub has_keys: bool,
+    /// Subject to the current database's permission: keyspace, read or
+    /// write commands, and commands with keys.
+    pub restrict_db: bool,
 }
 
 pub struct Table {
@@ -191,6 +251,29 @@ pub struct Table {
 }
 
 pub static TABLE: LazyLock<Table> = LazyLock::new(Table::build);
+
+fn db_args_of(name: &str) -> DbArgs {
+    match name {
+        "SELECT" => DbArgs::Select,
+        "SWAPDB" => DbArgs::Swapdb,
+        "MOVE" => DbArgs::Move,
+        "COPY" => DbArgs::Copy,
+        _ => DbArgs::None,
+    }
+}
+
+/// Whether a command definition has a key spec for real keys.
+fn has_key_specs(def: &serde_json::Value) -> bool {
+    def.get("key_specs")
+        .and_then(|k| k.as_array())
+        .is_some_and(|specs| {
+            specs.iter().any(|s| {
+                !s.get("flags")
+                    .and_then(|f| f.as_array())
+                    .is_some_and(|f| f.iter().any(|x| x.as_str() == Some("NOT_KEY")))
+            })
+        })
+}
 
 fn channels_of(name: &str) -> Channels {
     match name {
@@ -225,6 +308,7 @@ impl Table {
                 .map(|c| category_flag(c.trim_start_matches('@')))
                 .fold(0, |a, b| a | b)
         };
+        let keyspace_flags = flags_of(&["keyspace", "read", "write"]);
         // Containers sort before their subcommands ("ACL" < "ACL|CAT").
         for name in names {
             let def = &defs[name];
@@ -232,16 +316,22 @@ impl Table {
                 .split_once('|')
                 .and_then(|(p, _)| table.by_name.get(p).copied());
             let id = table.cmds.len();
+            let cats = categories(def);
+            let has_keys = has_key_specs(def);
             table.cmds.push(CmdMeta {
                 id,
                 fullname: name.to_ascii_lowercase(),
-                categories: categories(def),
+                categories: cats,
                 parent,
                 subs: Vec::new(),
                 no_auth: has_flag(def, "NO_AUTH"),
                 channels: channels_of(name),
                 arity: def.get("arity").and_then(|a| a.as_i64()),
                 extra: None,
+                db_args: db_args_of(name),
+                all_dbs: has_flag(def, "ALL_DBS"),
+                has_keys,
+                restrict_db: has_keys || cats & keyspace_flags != 0,
             });
             if let Some(p) = parent {
                 table.cmds[p].subs.push(id);
@@ -257,6 +347,7 @@ impl Table {
             if cats & category_flag("fast") == 0 {
                 cats |= category_flag("slow");
             }
+            let has_keys = !matches!(e.keys, ExtraKeys::None);
             table.cmds.push(CmdMeta {
                 id,
                 fullname: e.name.to_ascii_lowercase(),
@@ -267,6 +358,10 @@ impl Table {
                 channels: Channels::None,
                 arity: None,
                 extra: Some(e),
+                db_args: DbArgs::None,
+                all_dbs: false,
+                has_keys,
+                restrict_db: has_keys || cats & keyspace_flags != 0,
             });
             table.by_name.insert(e.name.to_string(), id);
         }

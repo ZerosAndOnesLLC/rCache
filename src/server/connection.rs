@@ -94,6 +94,9 @@ pub struct Connection {
     client_id: u64,
     db_index: usize,
     authenticated: bool,
+    /// Authenticated at some point (Valkey's ever_authenticated): until
+    /// then, replies are limited to UNAUTHENTICATED_REPLY_LIMIT bytes.
+    ever_authenticated: bool,
     auth_username: String,
     /// The ACL definition of `auth_username`, refreshed when users change.
     acl_user: crate::command::acl::UserHandle,
@@ -115,6 +118,10 @@ pub struct Connection {
     /// Memory of the watched keys and of the subscriptions.
     watch_mem: usize,
     sub_mem: usize,
+    /// The database queued commands will run in, following queued SELECTs
+    /// (Valkey's transaction_db_id): database permissions are checked
+    /// against it at queue time.
+    tx_db: usize,
     tx_error: bool,
     /// WATCHed (db, key)s and their versions when first watched.
     watch_keys: std::collections::HashMap<(usize, Bytes), Option<u64>>,
@@ -187,6 +194,20 @@ enum ReplyMode {
 
 /// Commands a CLIENT PAUSE WRITE holds back: writes and anything that may
 /// propagate (PUBLISH, PFCOUNT, scripts not flagged `no-writes`).
+/// Output a client that never authenticated may have pending (Valkey's
+/// REPLY_BUFFER_SIZE_UNAUTHENTICATED_CLIENT).
+const UNAUTHENTICATED_REPLY_LIMIT: usize = 1024;
+/// Size Valkey accounts for a reply placed in its reply list.
+const REPLY_LIST_BLOCK: usize = 16 * 1024;
+/// DEBUG CLIENT-ENFORCE-REPLY-LIST: account every reply as a reply-list
+/// block, as Valkey does when it forces replies into the list.
+static ENFORCE_REPLY_LIST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_enforce_reply_list(on: bool) {
+    ENFORCE_REPLY_LIST.store(on, Ordering::Relaxed);
+}
+
 fn pausable_on_write_pause(cmd: &str, args: &[Bytes]) -> bool {
     match cmd {
         "PFCOUNT" | "PUBLISH" | "SPUBLISH" => true,
@@ -333,6 +354,7 @@ impl Connection {
             tx_mem: 0,
             watch_mem: 0,
             sub_mem: 0,
+            tx_db: 0,
             tx_error: false,
             watch_keys: std::collections::HashMap::new(),
             tracking: None,
@@ -347,6 +369,7 @@ impl Connection {
             monitoring: false,
             last_aof_offset: 0,
             close_after_reply: false,
+            ever_authenticated: authenticated,
             handle,
             reply_mode: ReplyMode::On,
             suppress_reply: false,
@@ -907,6 +930,20 @@ impl Connection {
                 self.state
                     .commands_processed
                     .fetch_add(1, Ordering::Relaxed);
+                if !self.authenticated && !self.ever_authenticated {
+                    // A client that never authenticated may not make the
+                    // server hold more than a little output for it.
+                    let size = reply.as_ref().map_or(0, |r| r.len());
+                    let size = if ENFORCE_REPLY_LIST.load(Ordering::Relaxed) {
+                        size.max(REPLY_LIST_BLOCK)
+                    } else {
+                        size
+                    };
+                    if size > UNAUTHENTICATED_REPLY_LIMIT {
+                        self.handle.kill();
+                        return Ok(Some(None));
+                    }
+                }
                 return Ok(Some(reply));
             }
         }
@@ -1195,6 +1232,16 @@ impl Connection {
                         self.tx_mem = 0;
                     }
                     self.tx_mem += args.iter().map(|a| a.len()).sum::<usize>();
+                    if cmd_name == "SELECT"
+                        && let Some(db) = std::str::from_utf8(&args[1])
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|&db| {
+                                db < crate::runtime_config::get().int("databases") as usize
+                            })
+                    {
+                        self.tx_db = db;
+                    }
                     self.tx_queue.push(args);
                     // Counted in INFO commandstats when EXEC runs it.
                     self.queued_cmd = true;
@@ -1411,6 +1458,7 @@ impl Connection {
             // Back to the default user, authenticated only if it needs no
             // password (Redis's clientSetDefaultAuth).
             self.authenticated = crate::command::acl::default_user_open();
+            self.ever_authenticated |= self.authenticated;
             self.acl_user.set("default");
             self.auth_username = "default".to_string();
             self.in_multi = false;
@@ -1419,6 +1467,8 @@ impl Connection {
             self.watch_keys.clear();
             self.db_index = 0;
             self.resp_version = 2;
+            self.handle
+                .set_flag(super::clients::flag::IMPORT_SOURCE, false);
             self.disable_tracking();
             if self.monitoring {
                 self.state.monitors.remove(self.client_id);
@@ -1514,7 +1564,11 @@ impl Connection {
         if crate::command::hotkeys::enabled() {
             crate::command::hotkeys::record(ctx.db_index, &ctx.args);
         }
+        let import_source = crate::storage::pause::ImportSourceGuard::new(
+            self.handle.has_flag(super::clients::flag::IMPORT_SOURCE),
+        );
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        drop(import_source);
         match crate::command::CommandRegistry::take_rejection() {
             Some(true) => self.unknown_cmd = true,
             Some(false) => self.rejected = true,
@@ -1896,6 +1950,27 @@ impl Connection {
                 }
                 RespValue::ok()
             }
+            // Valkey's import mode: an import-source client sees expired
+            // keys and its writes are not subject to expiry.
+            "IMPORT-SOURCE" if arity(3) => {
+                match String::from_utf8_lossy(&args[2])
+                    .to_ascii_uppercase()
+                    .as_str()
+                {
+                    "ON" if !crate::storage::pause::import_mode() => {
+                        RespValue::error("ERR Server is not in import mode")
+                    }
+                    "ON" => {
+                        self.handle.set_flag(flag::IMPORT_SOURCE, true);
+                        RespValue::ok()
+                    }
+                    "OFF" => {
+                        self.handle.set_flag(flag::IMPORT_SOURCE, false);
+                        RespValue::ok()
+                    }
+                    _ => RespValue::error("ERR syntax error"),
+                }
+            }
             "UNBLOCK" if args.len() == 3 || args.len() == 4 => {
                 let Some(id) = std::str::from_utf8(&args[2])
                     .ok()
@@ -1938,6 +2013,7 @@ impl Connection {
                     "UNBLOCK <clientid> [TIMEOUT|ERROR]",
                     "NO-EVICT (ON|OFF)",
                     "NO-TOUCH (ON|OFF)",
+                    "IMPORT-SOURCE (ON|OFF)",
                     "HELP",
                 ]
                 .iter()
@@ -1945,7 +2021,7 @@ impl Connection {
                 .collect(),
             ),
             "ID" | "GETNAME" | "SETNAME" | "SETINFO" | "INFO" | "REPLY" | "NO-EVICT"
-            | "NO-TOUCH" | "UNBLOCK" | "UNPAUSE" | "CAPA" => bad_arity(),
+            | "NO-TOUCH" | "IMPORT-SOURCE" | "UNBLOCK" | "UNPAUSE" | "CAPA" => bad_arity(),
             _ => RespValue::error(format!(
                 "ERR unknown subcommand or wrong number of arguments for 'client|{}' command",
                 sub.to_lowercase()
@@ -1998,15 +2074,22 @@ impl Connection {
             ("SCRIPT", Some("KILL")) => Some(run::kill(true)),
             ("FUNCTION", Some("KILL")) => Some(run::kill(false)),
             ("FUNCTION", Some("STATS")) => Some(functions::busy_stats()),
+            // The script holds the dataset, so only SHUTDOWN NOSAVE works:
+            // the server exits at once, the hard way Valkey's UNKILLABLE
+            // reply suggests.
+            ("SHUTDOWN", _) if args[1..].iter().any(|a| a.eq_ignore_ascii_case(b"NOSAVE")) => {
+                tracing::warn!("SHUTDOWN NOSAVE while a script is busy: exiting now");
+                std::process::exit(0);
+            }
             (
                 "AUTH" | "HELLO" | "MULTI" | "DISCARD" | "WATCH" | "UNWATCH" | "QUIT" | "RESET"
-                | "REPLCONF" | "SHUTDOWN",
+                | "REPLCONF",
                 _,
             ) => None,
             _ => Some(RespValue::error(if is_eval {
-                "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
+                "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE."
             } else {
-                "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
+                "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE."
             })),
         }
     }
@@ -2609,6 +2692,7 @@ impl Connection {
 
     fn auth_success(&mut self, username: String) {
         self.authenticated = true;
+        self.ever_authenticated = true;
         self.acl_user.set(&username);
         super::clients::ClientHandle::set_text(&self.handle.user, &username);
         self.auth_username = username;
@@ -2634,8 +2718,15 @@ impl Connection {
         if self.state.registry.validate(args).is_err() {
             return Ok(());
         }
+        // Queued commands are checked against the database they will run
+        // in; EXEC itself against the current one.
+        let db = if self.in_multi && cmd_name != "EXEC" {
+            self.tx_db
+        } else {
+            self.db_index
+        };
         let result = match &user {
-            Some(u) => acl::check(u, cmd_name, args),
+            Some(u) => acl::check(u, cmd_name, args, db),
             None => Err(acl::Refusal::command(cmd_name)),
         };
         result.map_err(|r| {
@@ -2654,7 +2745,7 @@ impl Connection {
         use crate::command::acl;
         let user = self.acl_user.get().cloned();
         let result = match &user {
-            Some(u) => acl::check(u, cmd_name, args),
+            Some(u) => acl::check(u, cmd_name, args, self.db_index),
             None => Err(acl::Refusal::command(cmd_name)),
         };
         result.map_err(|r| {
@@ -2918,52 +3009,10 @@ impl Connection {
             return RespValue::error("ERR MULTI calls can not be nested");
         }
         self.in_multi = true;
+        self.tx_db = self.db_index;
         self.tx_queue.clear();
         self.tx_error = false;
         RespValue::ok()
-    }
-
-    /// Check EXEC's conditions (Valkey 9.2) against the current database:
-    /// `Ok(false)` when one doesn't match, `Err` with the abort reason when
-    /// they are malformed or compare a non-string value.
-    fn exec_conditions_match(
-        store: &mut crate::storage::Store,
-        db_index: usize,
-        args: &[Bytes],
-    ) -> Result<bool, String> {
-        use crate::command::command_info::{ExecCondition, exec_conditions};
-        use crate::storage::RedisObject;
-        let conditions =
-            exec_conditions(args).ok_or_else(|| "invalid check condition syntax".to_string())?;
-        let db = store.db_mut(db_index);
-        for (cond, pos) in conditions {
-            let value = db.get_quiet(&args[pos]);
-            let matches = match cond {
-                ExecCondition::IfEq | ExecCondition::IfNe => {
-                    let equal = match value {
-                        None => false,
-                        Some(RedisObject::String(v)) => v == &args[pos + 1],
-                        Some(_) => {
-                            return Err(
-                                "WRONGTYPE Operation against a key holding the wrong kind of value"
-                                    .to_string(),
-                            );
-                        }
-                    };
-                    if cond == ExecCondition::IfEq {
-                        equal
-                    } else {
-                        !equal
-                    }
-                }
-                ExecCondition::Nx => value.is_none(),
-                ExecCondition::Xx => value.is_some(),
-            };
-            if !matches {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     async fn handle_exec(&mut self, exec_args: &[Bytes]) -> RespValue {
@@ -3013,20 +3062,23 @@ impl Connection {
         }
         self.watch_keys.clear();
 
-        if exec_args.len() > 1 {
-            match Self::exec_conditions_match(&mut store, self.db_index, exec_args) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.tx_queue.clear();
-                    return RespValue::NullArray;
-                }
-                Err(reason) => {
-                    self.tx_queue.clear();
-                    return RespValue::error(format!(
-                        "EXECABORT Transaction discarded because of: {}",
-                        reason
-                    ));
-                }
+        // EXEC conditions (IFEQ / IFNE / NX / XX): the transaction runs only
+        // if all of them hold in the current database.
+        match crate::command::transaction::exec_conditions_hold(
+            store.db_mut(self.db_index),
+            &exec_args[1..],
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.tx_queue.clear();
+                return RespValue::NullArray;
+            }
+            Err(e) => {
+                self.tx_queue.clear();
+                return RespValue::error(format!(
+                    "EXECABORT Transaction discarded because of: {}",
+                    e
+                ));
             }
         }
 
@@ -3081,7 +3133,11 @@ impl Connection {
                 if crate::command::hotkeys::enabled() {
                     crate::command::hotkeys::record(ctx.db_index, &ctx.args);
                 }
+                let import_source = crate::storage::pause::ImportSourceGuard::new(
+                    self.handle.has_flag(super::clients::flag::IMPORT_SOURCE),
+                );
                 let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
+                drop(import_source);
                 if crate::command::hotkeys::enabled() {
                     match name.as_str() {
                         "FLUSHALL" => crate::command::hotkeys::purge(None),
@@ -3261,6 +3317,19 @@ fn compute_key_version(db: &mut crate::storage::Database, key: &Bytes) -> Option
             6u8.hash(&mut hasher);
             let s = serde_json::to_string(v).unwrap_or_default();
             s.hash(&mut hasher);
+        }
+        crate::storage::RedisObject::PathHash(tree) => {
+            7u8.hash(&mut hasher);
+            tree.path_count().hash(&mut hasher);
+            for (path, payload) in tree.iter() {
+                path.hash(&mut hasher);
+                let mut entries: Vec<(&Bytes, &Bytes)> = payload.iter().collect();
+                entries.sort_by_key(|(k, _)| *k);
+                for (k, v) in entries {
+                    k.hash(&mut hasher);
+                    v.hash(&mut hasher);
+                }
+            }
         }
     }
 

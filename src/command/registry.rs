@@ -207,6 +207,10 @@ impl CommandRegistry {
         self.register("GETDEL", super::strings::cmd_getdel, 2);
         self.register("GETEX", super::strings::cmd_getex, -2);
         self.register("GETSET", super::strings::cmd_getset, 3);
+        self.register("MSETEX", super::strings_ext::cmd_msetex, -4);
+        self.register("DELEX", super::strings_ext::cmd_delex, 4);
+        self.register("DELIFEQ", super::strings_ext::cmd_delifeq, 3);
+        self.register("INCREX", super::strings_ext::cmd_increx, -2);
 
         // === Key management ===
         self.register("EXPIRE", super::keys::cmd_expire, -3);
@@ -266,7 +270,7 @@ impl CommandRegistry {
         // === Set commands ===
         self.register("SADD", super::set::cmd_sadd, -3);
         self.register("SREM", super::set::cmd_srem, -3);
-        self.register("SISMEMBER", super::set::cmd_sismember, 3);
+        self.register("SISMEMBER", super::set::cmd_sismember, -3);
         self.register("SMISMEMBER", super::set::cmd_smismember, -3);
         self.register("SMEMBERS", super::set::cmd_smembers, 2);
         self.register("SCARD", super::set::cmd_scard, 2);
@@ -295,6 +299,20 @@ impl CommandRegistry {
         self.register("HINCRBY", super::hash::cmd_hincrby, 4);
         self.register("HINCRBYFLOAT", super::hash::cmd_hincrbyfloat, 4);
         self.register("HRANDFIELD", super::hash::cmd_hrandfield, -2);
+
+        // === Path hash commands (Valkey 9.2) ===
+        self.register("PHSET", super::path_hash::cmd_phset, -7);
+        self.register("PHMSET", super::path_hash::cmd_phmset, -7);
+        self.register("PHGET", super::path_hash::cmd_phget, -4);
+        self.register("PHMGET", super::path_hash::cmd_phmget, -6);
+        self.register("PHGETALL", super::path_hash::cmd_phgetall, 3);
+        self.register("PHDEL", super::path_hash::cmd_phdel, -3);
+        self.register("PHPATHEXISTS", super::path_hash::cmd_phpathexists, 3);
+        self.register("PHPATHDEL", super::path_hash::cmd_phpathdel, -3);
+        self.register("PHPATHCOUNT", super::path_hash::cmd_phpathcount, -2);
+        self.register("PHPATHSCAN", super::path_hash::cmd_phpathscan, -3);
+        self.register("PHPREFIXES", super::path_hash::cmd_phprefixes, -3);
+        self.register("PHSCAN", super::path_hash::cmd_phscan, -4);
 
         // === Sorted set commands ===
         self.register("ZADD", super::sorted_set::cmd_zadd, -4);
@@ -341,7 +359,7 @@ impl CommandRegistry {
         self.register("REPLICAOF", super::replication::cmd_replicaof, 3);
         self.register("SLAVEOF", super::replication::cmd_replicaof, 3); // alias
         self.register("REPLCONF", super::replication::cmd_replconf, -1);
-        self.register("PSYNC", super::replication::cmd_psync, 3);
+        self.register("PSYNC", super::replication::cmd_psync, -3);
         self.register("WAIT", super::replication::cmd_wait, 3);
 
         // === Stream commands ===
@@ -350,6 +368,8 @@ impl CommandRegistry {
         self.register("XRANGE", super::stream::cmd_xrange, -4);
         self.register("XREVRANGE", super::stream::cmd_xrevrange, -4);
         self.register("XDEL", super::stream::cmd_xdel, -3);
+        self.register("XDELEX", super::stream::cmd_xdelex, -5);
+        self.register("XACKDEL", super::stream::cmd_xackdel, -6);
         self.register("XTRIM", super::stream::cmd_xtrim, -4);
         self.register("XREAD", super::stream::cmd_xread, -4);
         self.register("XINFO", super::stream::cmd_xinfo, -2);
@@ -396,7 +416,7 @@ impl CommandRegistry {
         self.register("GEOPOS", super::geo::cmd_geopos, -2);
         self.register("GEODIST", super::geo::cmd_geodist, -4);
         self.register("GEOSEARCH", super::geo::cmd_geosearch, -7);
-        self.register("GEOSEARCHSTORE", super::geo::cmd_geosearchstore, -7);
+        self.register("GEOSEARCHSTORE", super::geo::cmd_geosearchstore, -8);
         self.register("GEOHASH", super::geo::cmd_geohash, -2);
 
         // === Server commands expansion ===
@@ -407,11 +427,11 @@ impl CommandRegistry {
         self.register("LOLWUT", super::server_cmds::cmd_lolwut, -1);
         self.register("HELLO", super::server_cmds::cmd_hello, -1);
         self.register("RESET", super::server_cmds::cmd_reset, 1);
-        self.register("DEBUG", super::server_cmds::cmd_debug, -1);
+        self.register("DEBUG", super::server_cmds::cmd_debug, -2);
 
         // === Persistence commands ===
         self.register("SAVE", super::persistence_cmds::cmd_save, 1);
-        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, 1);
+        self.register("BGSAVE", super::persistence_cmds::cmd_bgsave, -1);
         self.register("LASTSAVE", super::persistence_cmds::cmd_lastsave, 1);
         self.register("BGREWRITEAOF", super::persistence_cmds::cmd_bgrewriteaof, 1);
 
@@ -435,7 +455,7 @@ impl CommandRegistry {
         self.register("PUNSUBSCRIBE", super::stubs::cmd_punsubscribe_stub, -1);
         self.register("PUBLISH", super::stubs::cmd_publish, 3);
         self.register("PUBSUB", super::stubs::cmd_pubsub_stub, -2);
-        self.register("QUIT", super::stubs::cmd_quit_stub, 1);
+        self.register("QUIT", super::stubs::cmd_quit_stub, -1);
 
         // === Deprecated aliases (Group 2) ===
         self.register("HMSET", super::hash::cmd_hmset, -4);
@@ -464,7 +484,7 @@ impl CommandRegistry {
 
         // === Other missing commands (Group 4) ===
         self.register("XSETID", super::stream::cmd_xsetid, -3);
-        self.register("MOVE", super::keys::cmd_move, 3);
+        self.register("MOVE", super::keys::cmd_move, -3);
         self.register("ROLE", super::replication::cmd_role, 1);
         self.register("SHUTDOWN", super::server_cmds::cmd_shutdown, -1);
         self.register("DUMP", super::keys::cmd_dump, 2);
@@ -480,7 +500,7 @@ impl CommandRegistry {
         self.register("SUNSUBSCRIBE", super::stubs::cmd_sunsubscribe_stub, -1);
         self.register("COMMANDLOG", super::commandlog::cmd_commandlog, -2);
         self.register("HOTKEYS", super::hotkeys::cmd_hotkeys, -2);
-        self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, -3);
+        self.register("PFDEBUG", super::hyperloglog::cmd_pfdebug, 3);
         self.register("PFSELFTEST", super::stubs::cmd_pfselftest, 1);
         self.register("FAILOVER", super::stubs::cmd_failover, -1);
         self.register("SYNC", super::stubs::cmd_sync, 1);
@@ -494,16 +514,19 @@ impl CommandRegistry {
         // === Latency (Phase 11) ===
         self.register("LATENCY", super::advanced::cmd_latency, -2);
 
-        // === Per-field hash expiration stubs (Phase 11) ===
-        self.register("HEXPIRE", super::advanced::cmd_hexpire, -4);
-        self.register("HPEXPIRE", super::advanced::cmd_hpexpire, -4);
-        self.register("HEXPIREAT", super::advanced::cmd_hexpireat, -4);
-        self.register("HPEXPIREAT", super::advanced::cmd_hpexpireat, -4);
-        self.register("HPERSIST", super::advanced::cmd_hpersist, -3);
-        self.register("HTTL", super::advanced::cmd_httl, -3);
-        self.register("HPTTL", super::advanced::cmd_hpttl, -3);
-        self.register("HEXPIRETIME", super::advanced::cmd_hexpiretime, -3);
-        self.register("HPEXPIRETIME", super::advanced::cmd_hpexpiretime, -3);
+        // === Hash field expiration ===
+        self.register("HEXPIRE", super::hash_expire::cmd_hexpire, -6);
+        self.register("HPEXPIRE", super::hash_expire::cmd_hpexpire, -6);
+        self.register("HEXPIREAT", super::hash_expire::cmd_hexpireat, -6);
+        self.register("HPEXPIREAT", super::hash_expire::cmd_hpexpireat, -6);
+        self.register("HPERSIST", super::hash_expire::cmd_hpersist, -5);
+        self.register("HTTL", super::hash_expire::cmd_httl, -5);
+        self.register("HPTTL", super::hash_expire::cmd_hpttl, -5);
+        self.register("HEXPIRETIME", super::hash_expire::cmd_hexpiretime, -5);
+        self.register("HPEXPIRETIME", super::hash_expire::cmd_hpexpiretime, -5);
+        self.register("HSETEX", super::hash_expire::cmd_hsetex, -6);
+        self.register("HGETEX", super::hash_expire::cmd_hgetex, -5);
+        self.register("HGETDEL", super::hash_expire::cmd_hgetdel, -5);
 
         // === LCS (Phase 11) ===
         self.register("LCS", super::advanced::cmd_lcs, -3);
@@ -561,5 +584,29 @@ impl CommandRegistry {
             super::ratelimit::cmd_ratelimit_acquire,
             4,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Registered arities must match Valkey's command table: a stricter
+    /// arity rejects valid calls, a looser one lets malformed calls through.
+    #[test]
+    fn arities_match_the_command_table() {
+        let registry = CommandRegistry::new();
+        let mut mismatches = Vec::new();
+        for (name, &arity) in registry.arities() {
+            let Some(def) = crate::command::command_info::table().get(name) else {
+                continue; // rCache-only command
+            };
+            let expected = def.get("arity").and_then(|a| a.as_i64()).unwrap_or(0) as i32;
+            if expected != arity {
+                mismatches.push(format!("{name}: registered {arity}, table {expected}"));
+            }
+        }
+        mismatches.sort();
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }
 }

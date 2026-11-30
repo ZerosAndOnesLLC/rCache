@@ -64,16 +64,17 @@ defrag, logging, `save`, ...) is accepted and reported but has no effect.
 
 | Feature | rCache | Notes |
 |---|---|---|
-| Strings | Yes | All `SET` options, `GETEX`, `LCS` |
+| Strings | Yes | All `SET` options (incl. `IFEQ`/`IFNE`), `GETEX`, `LCS`, `MSETEX`, `INCREX`, `DELEX`, `DELIFEQ` |
 | Lists | Yes | |
-| Sets | Yes | |
+| Sets | Yes | `SISMEMBER ... XX` |
 | Hashes | Yes | |
-| Sorted sets | Yes | |
-| Streams and consumer groups | Yes | Pending entries are not persisted |
+| Sorted sets | Yes | `ZRANGE` family `XX` |
+| Streams and consumer groups | Yes | `XDELEX`, `XACKDEL`, `XREAD ... +`; pending entries are not persisted |
 | Bitmaps and `BITFIELD` | Yes | |
 | HyperLogLog | Yes | Dense encoding only |
-| Geospatial | Yes | |
-| Per-field hash expiration (`HEXPIRE`) | Accepted | |
+| Geospatial | Yes | `GEOSEARCH ... BYPOLYGON` |
+| Per-field hash expiration | Yes | `HSETEX`, `HGETEX`, `HGETDEL`, `HEXPIRE` family, `HPERSIST`, `HTTL` family; active expiry, AOF/RDB/`DUMP` |
+| Path hashes (Valkey 9.2 `PH*`) | Yes | All 12 commands; `pathhash` type, encoding, ACL category and `p` notification class; RDB type 23 / `DUMP` version 81 as in Valkey |
 | Compact encodings (listpack, intset) | No | `OBJECT ENCODING` reports Redis names |
 
 ## Blocking commands
@@ -90,11 +91,13 @@ defrag, logging, `save`, ...) is accepted and reported but has no effect.
 | Feature | rCache | Notes |
 |---|---|---|
 | `MULTI` / `EXEC` / `DISCARD` / `WATCH` | Yes | |
-| `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` | Yes | Lua 5.4 sandbox |
-| `SCRIPT LOAD` / `EXISTS` / `FLUSH` | Yes | |
-| `SCRIPT KILL`, `lua-time-limit` | No | |
-| `FUNCTION LOAD` / `LIST` / `DELETE` / `FLUSH`, `FCALL` | Yes | Persisted in the AOF, not in RDB |
-| `FUNCTION DUMP` / `RESTORE` | No | |
+| `EXEC` conditions (`IFEQ`, `IFNE`, `NX`, `XX`) | Yes | Valkey 9.2; condition keys need read permission |
+| `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO` | Yes | Lua 5.1 sandbox with Valkey's `server` API (alias `redis`) and `os.clock()` |
+| `SCRIPT LOAD` / `EXISTS` / `FLUSH` / `SHOW` | Yes | |
+| EVAL script cache eviction | Yes | At most 500 EVAL-created scripts (LRU), `maxmemory-scripts`, INFO `evicted_scripts` |
+| `SCRIPT KILL`, `FUNCTION KILL`, `busy-reply-threshold` | Yes | `SHUTDOWN NOSAVE` exits while a script is busy |
+| `SCRIPT DEBUG` (Lua debugger) | No | Accepted; scripts run normally |
+| `FUNCTION LOAD` / `LIST` / `DELETE` / `FLUSH` / `DUMP` / `RESTORE`, `FCALL` | Yes | |
 
 ## Persistence
 
@@ -129,8 +132,10 @@ defrag, logging, `save`, ...) is accepted and reported but has no effect.
 | Read/write key patterns `%R~` / `%W~` | Yes | |
 | Channel patterns `&pattern` | Yes | `PSUBSCRIBE` patterns must be granted literally; `acl-pubsub-default` |
 | Selectors `(...)`, `clearselectors` | Yes | |
-| `ACL GETUSER` / `LIST` canonical rules | Yes | Same rule strings as Redis |
-| `ACL LOG`, `ACL DRYRUN`, `ACL SAVE` / `LOAD`, ACL file | Yes | `--aclfile`, `--user` |
+| Database permissions `db=`, `alldbs`, `resetdbs` | Yes | Valkey 9.2: checked for the current database, `SELECT`/`SWAPDB`/`MOVE`/`COPY ... DB` targets and `FLUSHALL`; also in `MULTI` (after queued `SELECT`s) and scripts |
+| Roles (`ACL SETROLE` / `GETROLE` / `DELROLE` / `ROLES`, `role=`, `resetroles`) | Yes | Valkey 9.2; role selectors add to the user's; role changes apply to holders immediately |
+| `ACL GETUSER` / `LIST` canonical rules | Yes | Same rule strings as Valkey (`databases` and `roles` fields; `sanitize-payload` flags accepted but not shown) |
+| `ACL LOG`, `ACL DRYRUN`, `ACL DIGEST`, `ACL SAVE` / `LOAD`, ACL file | Yes | `--aclfile`, `--user`, `--role`; ACL LOAD disconnects only affected clients |
 | Disconnecting clients of deleted users / revoked channels | Yes | |
 | Categories of rCache-only commands | Yes | `@json`, `@bloom`, `@cms`, `@topk`, `@ratelimit` plus `@read`/`@write`/`@fast`/`@slow` |
 
@@ -155,6 +160,6 @@ defrag, logging, `save`, ...) is accepted and reported but has no effect.
 | Cuckoo filters (`CF.*`) | No | |
 | Rate limiting (`RATELIMIT.*`) | Yes | Sliding window and token bucket |
 | HTTP API and Prometheus metrics | Yes | No CORS headers |
-| Keyspace notifications | Yes | All Redis 7.2 classes (`KEg$lshzxetmdnA`); module (`d`) events are never emitted |
+| Keyspace notifications | Yes | All Valkey 9.2 classes (`KEg$lshzxetmdnpA`); module (`d`) events are never emitted; an expiry already in the past gives an `expired` event |
 | Namespaces (`NAMESPACE`) | Accepted | Does not isolate keys yet |
 | Time series (`TS.*`), vector search (`VEC.*`) | No | Planned |

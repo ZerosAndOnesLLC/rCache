@@ -244,6 +244,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 let rss = rss_bytes();
                 let maxmemory = rc.maxmemory() as u64;
                 let (funcs, libs) = crate::scripting_engine::functions::counts();
+                let (vm_eval, scripts_eval) = crate::scripting_engine::eval::memory();
+                let (vm_functions, scripts_functions) =
+                    crate::scripting_engine::functions::memory();
                 let _ = write!(
                     out,
                     "# Memory\r\nused_memory:{used}\r\nused_memory_human:{}\r\nused_memory_rss:{rss}\r\n\
@@ -252,7 +255,12 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      maxmemory_policy:{}\r\nmem_fragmentation_ratio:{:.2}\r\nmem_not_counted_for_evict:0\r\n\
                      mem_clients_slaves:0\r\nmem_clients_normal:{}\r\nmem_allocator:rust\r\n\
                      lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n\
-                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n",
+                     used_memory_lua:{vm_eval}\r\nused_memory_vm_eval:{vm_eval}\r\nused_memory_lua_human:{}\r\n\
+                     used_memory_scripts_eval:{scripts_eval}\r\n\
+                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n\
+                     used_memory_vm_functions:{vm_functions}\r\nused_memory_vm_total:{}\r\n\
+                     used_memory_vm_total_human:{}\r\nused_memory_functions:{scripts_functions}\r\n\
+                     used_memory_scripts:{}\r\nused_memory_scripts_human:{}\r\n",
                     human(used),
                     human(rss),
                     human(peak),
@@ -260,9 +268,14 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     rc.maxmemory_policy(),
                     if used > 0 { rss as f64 / used as f64 } else { 1.0 },
                     state.clients.total_memory(),
+                    human(vm_eval as u64),
                     crate::scripting_engine::eval::cached_script_count(),
                     funcs,
                     libs,
+                    vm_eval + vm_functions,
+                    human((vm_eval + vm_functions) as u64),
+                    scripts_eval + scripts_functions,
+                    human((scripts_eval + scripts_functions) as u64),
                 );
             }
             "persistence" => {
@@ -281,6 +294,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 let (cycles_ps, cycle_us, ops, in_kbps, out_kbps) =
                     super::eventloop::instantaneous();
                 let (hits, misses, expired, evicted) = store.key_stats();
+                let expired_fields: u64 = (0..store.db_count())
+                    .map(|i| store.db(i).expired_fields())
+                    .sum();
                 let tracking = state.tracking().totals();
                 let acl_denied = crate::command::acl::denied_counts();
                 let _ = write!(
@@ -290,8 +306,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      instantaneous_input_kbps:{in_kbps:.2}\r\ninstantaneous_output_kbps:{out_kbps:.2}\r\n\
                      rejected_connections:{}\r\nrejected_priority_connections:{}\r\nsync_full:0\r\n\
                      sync_partial_ok:0\r\nsync_partial_err:0\r\n\
-                     expired_keys:{expired}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
-                     evicted_keys:{evicted}\r\nevicted_clients:{}\r\nkeyspace_hits:{hits}\r\n\
+                     expired_keys:{expired}\r\nexpired_fields:{expired_fields}\r\nexpired_stale_perc:0.00\r\n\
+                     expired_time_cap_reached_count:0\r\n\
+                     evicted_keys:{evicted}\r\nevicted_clients:{}\r\nevicted_scripts:{}\r\nkeyspace_hits:{hits}\r\n\
                      keyspace_misses:{misses}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\
                      pubsubshard_channels:{}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
                      migrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\n\
@@ -300,7 +317,8 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
                      client_query_buffer_limit_disconnections:{}\r\nclient_output_buffer_limit_disconnections:{}\r\n\
                      acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\n\
-                     acl_access_denied_channel:{}\r\neventloop_cycles:{}\r\neventloop_duration_sum:{}\r\n\
+                     acl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\n\
+                     acl_access_denied_db:{}\r\neventloop_cycles:{}\r\neventloop_duration_sum:{}\r\n\
                      eventloop_duration_cmd_sum:{}\r\ninstantaneous_eventloop_cycles_per_sec:{cycles_ps}\r\n\
                      instantaneous_eventloop_duration_usec:{cycle_us}\r\n",
                     state.connections_total.load(Ordering::Relaxed),
@@ -310,6 +328,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     super::admission::REJECTED.load(Ordering::Relaxed),
                     super::admission::REJECTED_PRIORITY.load(Ordering::Relaxed),
                     super::clients::EVICTED_CLIENTS.load(Ordering::Relaxed),
+                    crate::scripting_engine::eval::evicted_scripts(),
                     extra.pubsub_channels,
                     extra.pubsub_patterns,
                     extra.pubsubshard_channels,
@@ -321,10 +340,11 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.commands_processed.load(Ordering::Relaxed),
                     super::clients::QBUF_LIMIT_DISCONNECTIONS.load(Ordering::Relaxed),
                     super::clients::OBUF_DISCONNECTIONS.load(Ordering::Relaxed),
-                    acl_denied.0,
-                    acl_denied.1,
-                    acl_denied.2,
-                    acl_denied.3,
+                    acl_denied.auth,
+                    acl_denied.cmd,
+                    acl_denied.key,
+                    acl_denied.channel,
+                    acl_denied.db,
                     super::eventloop::CYCLES.load(Ordering::Relaxed),
                     super::eventloop::DURATION_US.load(Ordering::Relaxed),
                     super::eventloop::CMD_DURATION_US.load(Ordering::Relaxed),
@@ -431,10 +451,11 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     if !db.is_empty() {
                         let _ = write!(
                             out,
-                            "db{}:keys={},expires={},avg_ttl=0\r\n",
+                            "db{}:keys={},expires={},avg_ttl=0,keys_with_volatile_items={}\r\n",
                             i,
                             db.len(),
-                            db.expires_len()
+                            db.expires_len(),
+                            db.keys_with_volatile_items()
                         );
                     }
                 }

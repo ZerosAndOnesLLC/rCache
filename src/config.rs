@@ -43,6 +43,9 @@ pub struct Config {
     /// Other `--name value` settings, applied to the runtime configuration
     /// at startup (any parameter CONFIG SET knows, immutable ones too).
     pub extra: Vec<(String, String)>,
+    /// `lua-enable-insecure-api` (alias `lua-enable-deprecated-api`):
+    /// expose setfenv/getfenv/newproxy to scripts.
+    pub lua_enable_insecure_api: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -115,6 +118,7 @@ impl Default for Config {
                 ..Default::default()
             },
             extra: Vec::new(),
+            lua_enable_insecure_api: false,
         }
     }
 }
@@ -353,6 +357,38 @@ impl Config {
                             std::process::exit(1);
                         }
                         config.acl.users.push(def);
+                    }
+                }
+                "--lua-enable-insecure-api" | "--lua-enable-deprecated-api" => {
+                    i += 1;
+                    if i < args.len() {
+                        config.lua_enable_insecure_api = args[i].eq_ignore_ascii_case("yes");
+                    }
+                }
+                "--role" => {
+                    // One role definition: `name rule rule ...` (a config
+                    // `role` line without the keyword).
+                    i += 1;
+                    if i < args.len() {
+                        let def = crate::command::acl::split_config_args(args[i].as_bytes())
+                            .unwrap_or_default();
+                        let checked = if def.is_empty() {
+                            Err("Error in role declaration: missing role name".to_string())
+                        } else {
+                            crate::command::acl::validate_config_role(
+                                &def,
+                                &config.acl.roles,
+                                config.acl.pubsub_default_all,
+                            )
+                        };
+                        if let Err(e) = checked {
+                            eprintln!(
+                                "\n*** FATAL CONFIG ERROR ***\n>>> 'role {}'\n{}",
+                                args[i], e
+                            );
+                            std::process::exit(1);
+                        }
+                        config.acl.roles.push(def);
                     }
                 }
                 "--slowlog-max-len" => {

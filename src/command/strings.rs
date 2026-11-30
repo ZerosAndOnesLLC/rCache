@@ -19,12 +19,8 @@ fn parse_int(obj: &RedisObject) -> Result<i64, RespValue> {
 
 fn parse_float(obj: &RedisObject) -> Result<f64, RespValue> {
     match obj {
-        RedisObject::String(b) => {
-            let s = std::str::from_utf8(b)
-                .map_err(|_| RespValue::error("ERR value is not a valid float"))?;
-            s.parse::<f64>()
-                .map_err(|_| RespValue::error("ERR value is not a valid float"))
-        }
+        RedisObject::String(b) => super::parse::long_double(b)
+            .ok_or_else(|| RespValue::error("ERR value is not a valid float")),
         _ => Err(RespValue::wrong_type()),
     }
 }
@@ -42,10 +38,7 @@ fn parse_arg_int(b: &Bytes) -> Result<i64, RespValue> {
 
 #[inline]
 fn parse_arg_float(b: &Bytes) -> Result<f64, RespValue> {
-    let s =
-        std::str::from_utf8(b).map_err(|_| RespValue::error("ERR value is not a valid float"))?;
-    s.parse::<f64>()
-        .map_err(|_| RespValue::error("ERR value is not a valid float"))
+    super::parse::long_double(b).ok_or_else(|| RespValue::error("ERR value is not a valid float"))
 }
 
 fn get_string<'a>(
@@ -60,48 +53,21 @@ fn get_string<'a>(
 }
 
 pub fn cmd_set(ctx: &mut CommandContext) -> RespValue {
+    use super::ext_args::{self as ext, ExtCmd};
     let key = ctx.args[1].clone();
     let value = ctx.args[2].clone();
-
-    // Absolute expiry in Unix ms, from EX/PX/EXAT/PXAT.
-    let mut expire_ms: Option<i64> = None;
-    let mut nx = false;
-    let mut xx = false;
-    let mut keepttl = false;
-    let mut get = false;
-
-    let mut i = 3;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_ascii_uppercase();
-        let unit = match opt.as_str() {
-            "EX" => Some((true, true)),
-            "PX" => Some((false, true)),
-            "EXAT" => Some((true, false)),
-            "PXAT" => Some((false, false)),
-            _ => None,
-        };
-        if let Some((seconds, relative)) = unit {
-            if expire_ms.is_some() || keepttl || i + 1 >= ctx.args.len() {
-                return RespValue::error("ERR syntax error");
-            }
-            i += 1;
-            match super::parse::expire_at_ms(&ctx.args[i], seconds, relative, "set") {
-                Ok(ms) => expire_ms = Some(ms),
-                Err(e) => return e,
-            }
-        } else {
-            match opt.as_str() {
-                "NX" if !xx => nx = true,
-                "XX" if !nx => xx = true,
-                "KEEPTTL" if expire_ms.is_none() => keepttl = true,
-                "GET" => get = true,
-                _ => return RespValue::error("ERR syntax error"),
-            }
-        }
-        i += 1;
-    }
+    let opts = match ext::parse(&ctx.args, 3, ctx.args.len(), ExtCmd::Set) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let expire_ms = match opts.expire_at_ms("set") {
+        Ok(ms) => ms,
+        Err(e) => return e,
+    };
+    let get = opts.has(ext::GET);
 
     let db = ctx.db();
+    // GET replies with the old value whatever happens next.
     let old_value = if get {
         match db.get(&key) {
             Some(RedisObject::String(b)) => Some(RespValue::bulk_string(b.clone())),
@@ -112,31 +78,65 @@ pub fn cmd_set(ctx: &mut CommandContext) -> RespValue {
         None
     };
 
-    let db = ctx.db();
-    if (nx && db.exists(&key)) || (xx && !db.exists(&key)) {
+    db.expire_if_needed(&key);
+    let existing = db.peek(&key);
+    let found = existing.is_some();
+    if let Some(cmp) = &opts.compare {
+        let equal = match existing {
+            Some(RedisObject::String(cur)) => cur == cmp,
+            Some(_) if !get => return RespValue::wrong_type(),
+            _ => false,
+        };
+        let proceed = if opts.has(ext::IFEQ) {
+            found && equal
+        } else {
+            !equal
+        };
+        if !proceed {
+            return old_value.unwrap_or(RespValue::Null);
+        }
+    }
+    if (opts.has(ext::NX) && found) || (opts.has(ext::XX) && !found) {
         return old_value.unwrap_or(RespValue::Null);
     }
 
-    if keepttl {
+    if let Some(ms) = expire_ms
+        && already_expired(db, ms)
+    {
+        if found {
+            db.delete_as_expired(&key);
+        }
+        return old_value.unwrap_or(RespValue::ok());
+    }
+
+    if opts.has(ext::KEEPTTL) || expire_ms.is_some() {
         db.set_keep_ttl(key.clone(), RedisObject::String(value));
     } else {
         db.set(key.clone(), RedisObject::String(value));
     }
     db.notify(notify::STRING, "set", &key);
     if let Some(ms) = expire_ms {
-        set_expire_or_delete(db, &key, ms);
+        db.set_expire(&key, crate::storage::clock::unix_ms_to_instant(ms));
+        db.discount_change();
         db.notify(notify::GENERIC, "expire", &key);
     }
 
     old_value.unwrap_or(RespValue::ok())
 }
 
-/// Apply an absolute expiry; a time already in the past deletes the key
-/// (except while loading the AOF, where expiry is deferred). Returns true
-/// if the key was deleted.
+/// Valkey's checkAlreadyExpired: an absolute time not in the future, except
+/// while loading the AOF (where the logged DEL follows).
+pub(crate) fn already_expired(db: &crate::storage::Database, ms: i64) -> bool {
+    ms <= crate::storage::clock::now_unix_ms()
+        && !db.is_loading()
+        && !crate::storage::pause::import_mode()
+}
+
+/// Apply an absolute expiry; a time already in the past deletes the key as
+/// expired. Returns true if the key was deleted.
 fn set_expire_or_delete(db: &mut crate::storage::Database, key: &Bytes, ms: i64) -> bool {
-    if ms <= crate::storage::clock::now_unix_ms() && !db.is_loading() {
-        db.remove(key);
+    if already_expired(db, ms) {
+        db.delete_as_expired(key);
         true
     } else {
         db.set_expire(key, crate::storage::clock::unix_ms_to_instant(ms));
@@ -184,7 +184,9 @@ fn setex_generic(ctx: &mut CommandContext, seconds: bool, cmd: &str) -> RespValu
     let db = ctx.db();
     db.set(key.clone(), RedisObject::String(value));
     db.notify(notify::STRING, "set", &key);
-    set_expire_or_delete(db, &key, ms);
+    // A relative time is always in the future.
+    db.set_expire(&key, crate::storage::clock::unix_ms_to_instant(ms));
+    db.discount_change();
     db.notify(notify::GENERIC, "expire", &key);
     RespValue::ok()
 }
@@ -471,37 +473,19 @@ pub fn cmd_getdel(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_getex(ctx: &mut CommandContext) -> RespValue {
+    use super::ext_args::{self as ext, ExtCmd};
     let key = ctx.args[1].clone();
 
-    // Validate options before touching the key (Redis replies with the
-    // syntax/expire error even when the key is missing).
-    let mut expire_ms: Option<i64> = None;
-    let mut persist = false;
-    let mut i = 2;
-    while i < ctx.args.len() {
-        let opt = String::from_utf8_lossy(&ctx.args[i]).to_ascii_uppercase();
-        let unit = match opt.as_str() {
-            "EX" => Some((true, true)),
-            "PX" => Some((false, true)),
-            "EXAT" => Some((true, false)),
-            "PXAT" => Some((false, false)),
-            _ => None,
-        };
-        match unit {
-            Some((seconds, relative))
-                if expire_ms.is_none() && !persist && i + 1 < ctx.args.len() =>
-            {
-                i += 1;
-                match super::parse::expire_at_ms(&ctx.args[i], seconds, relative, "getex") {
-                    Ok(ms) => expire_ms = Some(ms),
-                    Err(e) => return e,
-                }
-            }
-            None if opt == "PERSIST" && expire_ms.is_none() && !persist => persist = true,
-            _ => return RespValue::error("ERR syntax error"),
-        }
-        i += 1;
-    }
+    // Validate options before touching the key (the syntax/expire error is
+    // reported even when the key is missing).
+    let opts = match ext::parse(&ctx.args, 2, ctx.args.len(), ExtCmd::Get) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let expire_ms = match opts.expire_at_ms("getex") {
+        Ok(ms) => ms,
+        Err(e) => return e,
+    };
 
     let db = ctx.db();
     let result = match db.get(&key) {
@@ -510,13 +494,10 @@ pub fn cmd_getex(ctx: &mut CommandContext) -> RespValue {
         None => return RespValue::Null,
     };
     if let Some(ms) = expire_ms {
-        let event = if set_expire_or_delete(db, &key, ms) {
-            "del"
-        } else {
-            "expire"
-        };
-        db.notify(notify::GENERIC, event, &key);
-    } else if persist && db.persist(&key) {
+        if !set_expire_or_delete(db, &key, ms) {
+            db.notify(notify::GENERIC, "expire", &key);
+        }
+    } else if opts.has(ext::PERSIST) && db.persist(&key) {
         db.notify(notify::GENERIC, "persist", &key);
     }
     result

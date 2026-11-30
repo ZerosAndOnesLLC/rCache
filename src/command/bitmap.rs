@@ -103,10 +103,15 @@ pub fn cmd_getbit(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_bitcount(ctx: &mut CommandContext) -> RespValue {
-    // BITCOUNT key [start end [BYTE|BIT]] — arguments are validated before
-    // the key is looked up, as in Redis.
+    // BITCOUNT key [start [end [BYTE|BIT]]] — arguments are validated
+    // before the key is looked up. Without an end the range runs to the
+    // last byte (Valkey 8).
     let range = match ctx.args.len() {
         2 => None,
+        3 => match super::parse::int(&ctx.args[2]) {
+            Some(start) => Some((start, None, false)),
+            None => return RespValue::error("ERR value is not an integer or out of range"),
+        },
         4 | 5 => {
             let (Some(start), Some(end)) = (
                 super::parse::int(&ctx.args[2]),
@@ -124,7 +129,7 @@ pub fn cmd_bitcount(ctx: &mut CommandContext) -> RespValue {
                 Some(u) if u == "BIT" => true,
                 Some(_) => return RespValue::error("ERR syntax error"),
             };
-            Some((start, end, bit))
+            Some((start, Some(end), bit))
         }
         _ => return RespValue::error("ERR syntax error"),
     };
@@ -146,6 +151,7 @@ pub fn cmd_bitcount(ctx: &mut CommandContext) -> RespValue {
     } else {
         data.len() as i64
     };
+    let end = end.unwrap_or(total - 1);
     let Some((s, e)) = normalize_range(start, end, total) else {
         return RespValue::integer(0);
     };
@@ -181,116 +187,97 @@ fn normalize_range(mut start: i64, mut end: i64, total: i64) -> Option<(i64, i64
 }
 
 pub fn cmd_bitpos(ctx: &mut CommandContext) -> RespValue {
-    let key = ctx.args[1].clone();
-    let target: u8 = match String::from_utf8_lossy(&ctx.args[2]).parse::<u8>() {
-        Ok(v) if v <= 1 => v,
-        _ => return RespValue::error("ERR bit is not an integer or out of range"),
+    // BITPOS key bit [start [end [BYTE|BIT]]]: everything is validated
+    // before the key is looked up, as in Valkey.
+    let bit: u8 = match super::parse::int(&ctx.args[2]) {
+        Some(0) => 0,
+        Some(1) => 1,
+        Some(_) => return RespValue::error("ERR The bit argument must be 1 or 0."),
+        None => return RespValue::error("ERR value is not an integer or out of range"),
+    };
+    let argc = ctx.args.len();
+    if argc > 6 {
+        return RespValue::error("ERR syntax error");
+    }
+    let int_arg = |i: usize| {
+        super::parse::int(&ctx.args[i])
+            .ok_or_else(|| RespValue::error("ERR value is not an integer or out of range"))
+    };
+    let start = if argc >= 4 {
+        match int_arg(3) {
+            Ok(v) => v,
+            Err(e) => return e,
+        }
+    } else {
+        0
+    };
+    let use_bit = if argc == 6 {
+        let unit = &ctx.args[5];
+        if unit.eq_ignore_ascii_case(b"BIT") {
+            true
+        } else if unit.eq_ignore_ascii_case(b"BYTE") {
+            false
+        } else {
+            return RespValue::error("ERR syntax error");
+        }
+    } else {
+        false
+    };
+    let end_arg = if argc >= 5 {
+        match int_arg(4) {
+            Ok(v) => Some(v),
+            Err(e) => return e,
+        }
+    } else {
+        None
     };
 
-    let db = ctx.db();
-    let data = match db.get(&key) {
+    let key = ctx.args[1].clone();
+    let data = match ctx.db().get(&key) {
         Some(RedisObject::String(b)) => b.clone(),
         Some(_) => return RespValue::wrong_type(),
-        None => {
-            return if target == 0 {
-                RespValue::integer(0)
-            } else {
-                RespValue::integer(-1)
-            };
-        }
+        // A missing key is an infinite run of zero bits.
+        None => return RespValue::integer(if bit == 1 { -1 } else { 0 }),
     };
 
-    if data.is_empty() {
-        return if target == 0 {
-            RespValue::integer(0)
-        } else {
-            RespValue::integer(-1)
-        };
+    let len = data.len() as i64;
+    let total = if use_bit { len * 8 } else { len };
+    let mut s = start;
+    let mut e = end_arg.unwrap_or(len - 1);
+    if s < 0 {
+        s += total;
     }
-
-    let use_bit =
-        ctx.args.len() > 5 && String::from_utf8_lossy(&ctx.args[5]).to_uppercase() == "BIT";
-    let has_end = ctx.args.len() > 4;
-
-    let (start_byte, end_byte) = if ctx.args.len() > 3 {
-        let start = match super::parse::int(&ctx.args[3]) {
-            Some(v) => v,
-            None => return RespValue::error("ERR value is not an integer or out of range"),
-        };
-        let end: i64 = if ctx.args.len() > 4 {
-            match super::parse::int(&ctx.args[4]) {
-                Some(v) => v,
-                None => return RespValue::error("ERR value is not an integer or out of range"),
-            }
-        } else {
-            -1
-        };
-
-        if use_bit {
-            // BIT mode
-            let total_bits = data.len() * 8;
-            let s = if start < 0 {
-                (total_bits as i64 + start).max(0) as usize
-            } else {
-                (start as usize).min(total_bits)
-            };
-            let e = if end < 0 {
-                (total_bits as i64 + end).max(0) as usize
-            } else {
-                (end as usize).min(total_bits - 1)
-            };
-
-            if s > e {
-                return RespValue::integer(-1);
-            }
-
-            for bit_pos in s..=e {
-                let byte_idx = bit_pos / 8;
-                let bit_idx = 7 - (bit_pos % 8);
-                if byte_idx < data.len() {
-                    let bit = (data[byte_idx] >> bit_idx) & 1;
-                    if bit == target {
-                        return RespValue::integer(bit_pos as i64);
-                    }
-                }
-            }
-            return RespValue::integer(-1);
-        }
-
-        let len = data.len() as i64;
-        let s = if start < 0 {
-            (len + start).max(0) as usize
-        } else {
-            (start as usize).min(data.len())
-        };
-        let e = if end < 0 {
-            (len + end).max(0) as usize
-        } else {
-            (end as usize).min(data.len() - 1)
-        };
-        (s, e)
-    } else {
-        (0, data.len() - 1)
-    };
-
-    if start_byte > end_byte {
+    if e < 0 {
+        e += total;
+    }
+    s = s.max(0);
+    e = e.max(0);
+    if e >= total {
+        e = total - 1;
+    }
+    if s > e {
         return RespValue::integer(-1);
     }
-
-    for byte_idx in start_byte..=end_byte {
-        for bit_idx in (0..8).rev() {
-            let bit = (data[byte_idx] >> bit_idx) & 1;
-            if bit == target {
-                return RespValue::integer((byte_idx * 8 + (7 - bit_idx)) as i64);
-            }
+    // The range in bits.
+    let (sb, eb) = if use_bit { (s, e) } else { (s * 8, e * 8 + 7) };
+    let skip = if bit == 1 { 0x00 } else { 0xFF };
+    let mut pos = sb;
+    while pos <= eb {
+        let byte = data[(pos / 8) as usize];
+        if pos % 8 == 0 && pos + 7 <= eb && byte == skip {
+            pos += 8;
+            continue;
         }
+        if (byte >> (7 - pos % 8)) & 1 == bit {
+            return RespValue::integer(pos);
+        }
+        pos += 1;
     }
-
-    // If looking for 0 and no end specified, return next bit after data
-    if target == 0 && !has_end {
-        return RespValue::integer((data.len() * 8) as i64);
+    // Looking for a clear bit without an explicit end: the string is
+    // zero-padded to the right.
+    if bit == 0 && end_arg.is_none() {
+        return RespValue::integer(eb + 1);
     }
-
     RespValue::integer(-1)
 }
 

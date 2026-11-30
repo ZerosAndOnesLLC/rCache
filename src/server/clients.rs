@@ -29,6 +29,7 @@ pub mod flag {
     pub const TRACKING_BCAST: u32 = 1 << 9; // B
     pub const CLOSE_AFTER_REPLY: u32 = 1 << 10; // c
     pub const PRIORITY: u32 = 1 << 11; // H
+    pub const IMPORT_SOURCE: u32 = 1 << 12; // I
 }
 
 /// Flags in CLIENT LIST order.
@@ -44,6 +45,7 @@ const FLAG_LETTERS: &[(u32, char)] = &[
     (flag::READONLY, 'r'),
     (flag::NO_EVICT, 'e'),
     (flag::NO_TOUCH, 'T'),
+    (flag::IMPORT_SOURCE, 'I'),
     (flag::PRIORITY, 'H'),
 ];
 

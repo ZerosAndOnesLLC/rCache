@@ -100,9 +100,15 @@ pub fn cmd_srem(ctx: &mut CommandContext) -> RespValue {
 pub fn cmd_sismember(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
     let member = ctx.args[2].clone();
+    // SISMEMBER key member [XX]: with XX a missing key replies -1.
+    let xx = match ctx.args.len() {
+        3 => false,
+        4 if ctx.args[3].eq_ignore_ascii_case(b"XX") => true,
+        _ => return RespValue::error("ERR syntax error"),
+    };
     match get_set(ctx, &key) {
         Ok(Some(set)) => RespValue::integer(if set.contains(&member) { 1 } else { 0 }),
-        Ok(None) => RespValue::integer(0),
+        Ok(None) => RespValue::integer(if xx { -1 } else { 0 }),
         Err(e) => e,
     }
 }

@@ -1,4 +1,5 @@
 use super::encoding::{self, HashValue, ListValue, SetValue};
+use super::path_hash::PathHashValue;
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -13,6 +14,7 @@ pub enum RedisObject {
     SortedSet(SortedSetData),
     Stream(StreamData),
     Json(serde_json::Value),
+    PathHash(PathHashValue),
 }
 
 impl RedisObject {
@@ -25,6 +27,7 @@ impl RedisObject {
             RedisObject::SortedSet(_) => "zset",
             RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
+            RedisObject::PathHash(_) => "pathhash",
         }
     }
 
@@ -36,9 +39,11 @@ impl RedisObject {
             RedisObject::List(l) => l.encoding(),
             RedisObject::Set(s) => s.encoding(),
             RedisObject::Hash(h) => h.encoding(),
+            RedisObject::SortedSet(z) if z.converted => "btree",
             RedisObject::SortedSet(z) => encoding::zset_encoding(z.hw_len, z.hw_elem),
             RedisObject::Stream(_) => "stream",
             RedisObject::Json(_) => "json",
+            RedisObject::PathHash(_) => "pathhash",
         }
     }
 }
@@ -58,7 +63,7 @@ impl RedisObject {
             }
             RedisObject::Hash(h) => {
                 let items: usize = h.iter().map(|(k, v)| k.len() + v.len() + 48).sum();
-                items + 64
+                items + 64 + h.ttl_memory()
             }
             RedisObject::SortedSet(z) => {
                 let items: usize = z.members.keys().map(|k| k.len() + 56).sum();
@@ -81,6 +86,7 @@ impl RedisObject {
                 // Rough estimate without serializing
                 estimate_json_size(v)
             }
+            RedisObject::PathHash(p) => p.estimate_memory(),
         }
     }
 }
@@ -110,6 +116,10 @@ pub struct SortedSetData {
     pub hw_len: u32,
     /// Longest member ever added.
     pub hw_elem: u32,
+    /// Converted from listpack when it grew past the limits in force at
+    /// the time (Valkey converts on write, so a later, larger limit does not
+    /// turn it back).
+    pub converted: bool,
 }
 
 /// A key for the score-ordered BTreeSet: (score, member) for unique ordering.
@@ -149,6 +159,16 @@ impl SortedSetData {
             scores: BTreeSet::new(),
             hw_len: 0,
             hw_elem: 0,
+            converted: false,
+        }
+    }
+
+    /// Record a conversion if the history exceeds the current limits.
+    #[inline]
+    fn check_conversion(&mut self) {
+        if !self.converted {
+            let (entries, value) = crate::runtime_config::get().zset_listpack_limits();
+            self.converted = self.hw_len as i64 > entries || self.hw_elem as i64 > value;
         }
     }
 
@@ -159,6 +179,7 @@ impl SortedSetData {
         self.hw_elem = self
             .hw_elem
             .max(u32::try_from(max_member_len).unwrap_or(u32::MAX));
+        self.check_conversion();
     }
 
     /// Forget the history: the encoding is decided by the content alone, as
@@ -166,6 +187,7 @@ impl SortedSetData {
     pub fn reset_encoding(&mut self) {
         self.hw_len = 0;
         self.hw_elem = 0;
+        self.converted = false;
         let max_member = self.members.keys().map(|m| m.len()).max().unwrap_or(0);
         self.size_hint(self.members.len(), max_member);
     }
@@ -187,6 +209,7 @@ impl SortedSetData {
             self.hw_len = self
                 .hw_len
                 .max(u32::try_from(self.members.len()).unwrap_or(u32::MAX));
+            self.check_conversion();
             true
         }
     }

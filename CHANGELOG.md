@@ -18,6 +18,32 @@
 - **Pipelined replies are written together** instead of one write per
   command.
 
+- **Path hashes (Valkey 9.2)** — the `pathhash` type and its commands:
+  `PHSET`, `PHMSET`, `PHGET`, `PHMGET`, `PHGETALL`, `PHDEL`, `PHPATHEXISTS`,
+  `PHPATHDEL` (exact or `WITHSUBPATHS`), `PHPATHCOUNT`, `PHPATHSCAN`,
+  `PHPREFIXES` (stored ancestors of a path, deepest first, with `LENGTHS`,
+  `WITHVALUES`/`FIELDS`, `COUNT`, `EXCLUDESELF`, `MAXPATHLEN`) and `PHSCAN`.
+  Replies, errors and dirty accounting follow Valkey 9.2.1; `TYPE`,
+  `OBJECT ENCODING`, `SCAN ... TYPE pathhash`, the `@pathhash` ACL category,
+  the `p` keyspace-notification class, `COPY`, `MEMORY USAGE`, `DUMP`/`RESTORE`,
+  RDB and AOF all support it. Paths live in an ordered index, so prefix
+  operations only visit matching paths. `DUMP` payloads and RDB files holding
+  path hashes use Valkey's format (RDB type 23, version 81, `VALKEY081` magic)
+  and load in Valkey 9.2 and back; snapshots without path hashes are unchanged.
+  `SCAN TYPE` now matches type names case-insensitively and rejects unknown
+  names, as Valkey does.
+
+- **Valkey 9 data-type commands** — per-field hash expiration (`HSETEX`,
+  `HGETEX`, `HGETDEL`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`,
+  `HPERSIST`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`) with active
+  expiry of fields, `hexpired` notifications, `expired_fields` and
+  `keys_with_volatile_items` in INFO, and TTLs kept by RENAME/MOVE/COPY,
+  `DUMP`/`RESTORE` (Valkey's `RDB_TYPE_HASH_2`, interchangeable with Valkey),
+  RDB and AOF. Also `MSETEX`, `INCREX`, `DELEX`, `DELIFEQ`, `SET ... IFEQ/IFNE`,
+  `SISMEMBER ... XX`, `MOVE ... REPLACE`, the `ZRANGE` family's `XX`,
+  `XDELEX`, `XACKDEL`, `XREAD ... +`, `GEOSEARCH`/`GEOSEARCHSTORE ... BYPOLYGON`,
+  `BITCOUNT key start`, `HSCAN ... NOVALUES`, `ZSCAN ... NOSCORES`,
+  `rdb-version-check`, and `import-mode` with `CLIENT IMPORT-SOURCE`.
 - **Keyspace notifications** — `CONFIG SET notify-keyspace-events` now publishes
   `__keyspace@<db>__:<key>` / `__keyevent@<db>__:<event>` messages with the
   event names, classes and order of Redis 7.2, including `new`, `expired`,
@@ -48,6 +74,42 @@
   nothing); existing connections stay open. `bind` accepts Redis's
   space-separated list with optional `-addr` entries.
 
+- **Valkey 9.2 scripting** — script errors use Valkey's wording (`Unknown
+  command called from script`, `server.log() requires ...`, `Could not find
+  scripting engine`, `Script killed by user with FUNCTION KILL.`, ...);
+  `SCRIPT SHOW`; `os.clock()`; `XREAD`/`XREADGROUP ... BLOCK` and `WAITAOF`
+  run (without blocking) inside scripts, and the commands a script may not
+  call follow the command table's `noscript` flags; `server.log()` writes one
+  `<lua>`-tagged record; registering two functions whose names differ only
+  in case is refused. EVAL-created scripts are capped at 500 (least recently
+  used evicted, `SCRIPT LOAD`ed ones kept) and by `maxmemory-scripts`, with
+  `evicted_scripts` and the `used_memory_vm_*` / `used_memory_scripts*` INFO
+  fields. `lua-enable-insecure-api` (alias `lua-enable-deprecated-api`) is a
+  real setting that resets the EVAL interpreter when changed. `FUNCTION
+  FLUSH` starts a fresh interpreter.
+
+- **Valkey 9.2 ACL** — roles: `ACL SETROLE` / `GETROLE` / `DELROLE` / `ROLES`,
+  `role=a,b` and `resetroles` on users, `role` lines in the ACL file and
+  `--role`; a user is allowed a command if one of its own or its roles'
+  selectors allows it, and role changes reach holders immediately.
+  Database permissions: `db=0,1`, `alldbs`, `resetdbs` (current database,
+  `SELECT` / `SWAPDB` / `MOVE` / `COPY ... DB` targets, `FLUSHALL`; tracked
+  through `SELECT`s queued in `MULTI` and in scripts), `database` ACL LOG
+  entries and `acl_access_denied_db`. `ACL DIGEST`; `databases` and `roles`
+  in `ACL GETUSER`; roles first in `ACL LIST`. The deprecated
+  `sanitize-payload` flags are accepted and no longer shown. `ACL LOAD`
+  only disconnects clients whose user is gone or lost channel access, and
+  a shorter `acllog-max-len` trims the log on the next entry.
+- **EXEC conditions** — `EXEC [IFEQ key value | IFNE key value | NX key |
+  XX key] ...` runs the transaction only if every condition holds (null
+  reply otherwise); the condition keys need read permission.
+- **Keyspace notifications** — the `p` class (path hashes) and Valkey's
+  `AnKE` ordering in CONFIG GET; `EXPIRE`, `SET` and `GETEX` with a time
+  already past emit `expired` (was `del`) and count as expired keys.
+- **Unauthenticated output limit** — a client that never authenticated is
+  disconnected rather than sent more than 1KB of output, as in Valkey
+  (`DEBUG CLIENT-ENFORCE-REPLY-LIST` is supported for the test suite).
+
 ### Security fixes
 - `client-output-buffer-limit` is enforced: a pub/sub or MONITOR client that
   stops reading is disconnected instead of queueing messages without bound,
@@ -77,6 +139,23 @@
   16 KB per request, as in Redis.
 
 ### Fixes
+- Valkey 9 behaviour for data types: an expiry already in the past (`SET`,
+  `GETEX`, `EXPIRE` family) deletes the key as an expiration (`expired`
+  event, `expired_keys`); sorted sets report `btree` instead of `skiplist`
+  and stay `btree` once converted; lex ranges over mixed scores, score bounds
+  (no empty bound, hex floats), `BITPOS` argument checks, `INCRBYFLOAT` NaN
+  and overflow errors, `SWAPDB`/`MOVE`/`RESTORE` errors, SCAN option errors,
+  compact collections returned whole by `SSCAN`/`HSCAN`/`ZSCAN`, and
+  `MEMORY USAGE` counting the key.
+- More than about 8000 cached scripts or functions failed with "out of Lua
+  stack": compiled functions are now kept in a Lua table instead of one mlua
+  handle each.
+- A script spinning inside a coroutine could not be stopped by `SCRIPT KILL`
+  (the interrupt hook did not reach coroutines).
+- `SHUTDOWN NOSAVE` hung while a script was busy; it now exits the server
+  (other `SHUTDOWN` forms get `BUSY`).
+- The scripting interpreters start from a collected heap and collect more
+  eagerly, keeping an idle EVAL interpreter around 60KB.
 - Script errors raised by `return redis.call(...)` now end with
   ` script: <sha>, on @user_script:<line>.` like Redis, and EVAL errors name
   the script by its bare SHA1 (was `f_<sha>`).

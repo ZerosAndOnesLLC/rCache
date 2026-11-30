@@ -129,6 +129,9 @@ pub struct RuntimeConfig {
     client_query_buffer_limit: AtomicUsize,
     proto_max_bulk_len: AtomicI64,
     latency_tracking: AtomicBool,
+    /// zset-max-listpack-entries / -value, read when a sorted set grows.
+    zset_max_listpack_entries: AtomicI64,
+    zset_max_listpack_value: AtomicI64,
     values: RwLock<BTreeMap<&'static str, String>>,
 }
 
@@ -501,6 +504,7 @@ impl RuntimeConfig {
         put("appendfsync", cfg.appendfsync.clone());
         put("hz", cfg.hz.to_string());
         put("protected-mode", yn(cfg.protected_mode));
+        put("lua-enable-insecure-api", yn(cfg.lua_enable_insecure_api));
         put("maxclients", cfg.maxclients.to_string());
         // rCache has no automatic snapshots.
         put("save", String::new());
@@ -529,6 +533,8 @@ impl RuntimeConfig {
             client_query_buffer_limit: AtomicUsize::new(num("client-query-buffer-limit") as usize),
             proto_max_bulk_len: AtomicI64::new(num("proto-max-bulk-len")),
             latency_tracking: AtomicBool::new(v.get("latency-tracking").is_none_or(|s| s == "yes")),
+            zset_max_listpack_entries: AtomicI64::new(num("zset-max-listpack-entries")),
+            zset_max_listpack_value: AtomicI64::new(num("zset-max-listpack-value")),
             values: RwLock::new(BTreeMap::new()),
         };
         if let Some(obuf) = v.get("client-output-buffer-limit")
@@ -602,6 +608,14 @@ impl RuntimeConfig {
 
     pub fn client_query_buffer_limit(&self) -> usize {
         self.client_query_buffer_limit.load(Ordering::Relaxed)
+    }
+
+    /// (zset-max-listpack-entries, zset-max-listpack-value).
+    pub fn zset_listpack_limits(&self) -> (i64, i64) {
+        (
+            self.zset_max_listpack_entries.load(Ordering::Relaxed),
+            self.zset_max_listpack_value.load(Ordering::Relaxed),
+        )
     }
 
     /// latency-tracking: per-command latency histograms are kept.
@@ -873,6 +887,13 @@ impl RuntimeConfig {
                 "proto-max-bulk-len" => self.proto_max_bulk_len.store(n(), Ordering::Relaxed),
                 "latency-tracking" => self.latency_tracking.store(v == "yes", Ordering::Relaxed),
                 "save" => SAVING_DISABLED.store(v.is_empty(), Ordering::Relaxed),
+                "zset-max-listpack-entries" => {
+                    self.zset_max_listpack_entries.store(n(), Ordering::Relaxed)
+                }
+                "zset-max-listpack-value" => {
+                    self.zset_max_listpack_value.store(n(), Ordering::Relaxed)
+                }
+                "import-mode" => crate::storage::pause::set_import_mode(v == "yes"),
                 "notify-keyspace-events" => crate::notification::set_flags(notify.unwrap_or(0)),
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))
