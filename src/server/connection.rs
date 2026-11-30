@@ -1226,11 +1226,11 @@ impl Connection {
             }
         };
 
-        // Evict before write commands; refuse them if still over maxmemory.
-        // Scripts are not refused here: they check OOM against their flags
-        // and each command they call.
-        if is_write {
-            let cfg = crate::runtime_config::get();
+        // Evict before every command while maxmemory is set (as Redis does);
+        // refuse writes if still over the limit. Scripts are not refused
+        // here: they check OOM against their flags and each command they call.
+        let cfg = crate::runtime_config::get();
+        if is_write || cfg.maxmemory() > 0 {
             let over = store
                 .check_memory_limit(
                     cfg.maxmemory(),
@@ -1243,7 +1243,7 @@ impl Connection {
             // Keys evicted ahead of the command are invalidated before its
             // reply.
             self.process_tracking(&mut store, false);
-            if over && !is_script_command(&cmd_name) {
+            if over && is_write && !is_script_command(&cmd_name) {
                 self.rejected = true;
                 return RespValue::error("OOM command not allowed when used memory > 'maxmemory'.");
             }
