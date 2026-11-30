@@ -11,7 +11,7 @@
 //! Writing produces exactly the types Redis 7.2 writes (RDB version 11).
 
 use bytes::Bytes;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 
 use super::listpack::{self, ListpackBuilder, LpEntry};
@@ -274,13 +274,13 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
         RDB_TYPE_LIST_QUICKLIST | RDB_TYPE_LIST_QUICKLIST_2 => read_quicklist(r, rdbtype)?,
         RDB_TYPE_SET => {
             let n = r.length()?;
-            let mut set = HashSet::with_capacity(cap(n));
+            let mut set = indexmap::IndexSet::with_capacity(cap(n));
             for _ in 0..n {
                 if !set.insert(r.string()?) {
                     return Err(invalid("duplicate set members detected"));
                 }
             }
-            RedisObject::Set(set.into())
+            RedisObject::Set(set.into_iter().collect())
         }
         RDB_TYPE_SET_INTSET => {
             let blob = r.string()?;
@@ -288,20 +288,19 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
             RedisObject::Set(
                 ints.into_iter()
                     .map(|v| Bytes::from(v.to_string()))
-                    .collect::<HashSet<_>>()
-                    .into(),
+                    .collect(),
             )
         }
         RDB_TYPE_SET_LISTPACK => {
             let blob = r.string()?;
             let entries = listpack::parse(&blob).ok_or_else(|| invalid("bad set listpack"))?;
-            let mut set = HashSet::with_capacity(entries.len());
+            let mut set = indexmap::IndexSet::with_capacity(entries.len());
             for e in entries {
                 if !set.insert(e.to_bytes()) {
                     return Err(invalid("duplicate set members detected"));
                 }
             }
-            RedisObject::Set(set.into())
+            RedisObject::Set(set.into_iter().collect())
         }
         RDB_TYPE_ZSET | RDB_TYPE_ZSET_2 => {
             let n = r.length()?;
@@ -349,7 +348,7 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
         }
         RDB_TYPE_HASH => {
             let n = r.length()?;
-            let mut hash = HashMap::with_capacity(cap(n));
+            let mut hash = indexmap::IndexMap::with_capacity(cap(n));
             for _ in 0..n {
                 let field = r.string()?;
                 let value = r.string()?;
@@ -357,7 +356,7 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
                     return Err(invalid("duplicate hash fields detected"));
                 }
             }
-            RedisObject::Hash(hash.into())
+            RedisObject::Hash(hash.into_iter().collect())
         }
         RDB_TYPE_HASH_ZIPMAP => {
             let blob = r.string()?;
@@ -411,13 +410,13 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
 }
 
 fn hash_from_pairs(pairs: Vec<(Bytes, Bytes)>) -> io::Result<RedisObject> {
-    let mut hash = HashMap::with_capacity(pairs.len());
+    let mut hash = indexmap::IndexMap::with_capacity(pairs.len());
     for (f, v) in pairs {
         if hash.insert(f, v).is_some() {
             return Err(invalid("duplicate hash fields detected"));
         }
     }
-    Ok(RedisObject::Hash(hash.into()))
+    Ok(RedisObject::Hash(hash.into_iter().collect()))
 }
 
 fn read_quicklist(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<RedisObject> {
