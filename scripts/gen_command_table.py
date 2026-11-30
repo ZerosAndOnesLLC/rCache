@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Generate src/command/command_table.json from Redis's command definitions.
+"""Generate src/command/command_table.json from Valkey's command definitions.
 
-Redis 7.2 describes every command in src/commands/*.json (BSD-3-Clause; see
+Valkey describes every command in src/commands/*.json (BSD-3-Clause; see
 THIRD_PARTY_NOTICES.md). rCache uses this metadata for COMMAND INFO / DOCS /
 GETKEYS and ACL categories. Usage:
 
-    python3 scripts/gen_command_table.py <redis-7.2-source-dir>
+    python3 scripts/gen_command_table.py <valkey-source-dir>   # currently 9.2.1
 """
 import json
 import sys
