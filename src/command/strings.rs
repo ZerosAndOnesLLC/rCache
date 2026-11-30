@@ -117,6 +117,15 @@ pub fn cmd_set(ctx: &mut CommandContext) -> RespValue {
         return old_value.unwrap_or(RespValue::Null);
     }
 
+    // An expiry already in the past: the key just goes away (an `expired`
+    // event if it existed), as in Valkey.
+    if let Some(ms) = expire_ms
+        && ms <= crate::storage::clock::now_unix_ms()
+        && !db.is_loading()
+    {
+        db.expire_now(&key);
+        return old_value.unwrap_or(RespValue::ok());
+    }
     if keepttl {
         db.set_keep_ttl(key.clone(), RedisObject::String(value));
     } else {
@@ -510,12 +519,12 @@ pub fn cmd_getex(ctx: &mut CommandContext) -> RespValue {
         None => return RespValue::Null,
     };
     if let Some(ms) = expire_ms {
-        let event = if set_expire_or_delete(db, &key, ms) {
-            "del"
+        if ms <= crate::storage::clock::now_unix_ms() && !db.is_loading() {
+            db.expire_now(&key);
         } else {
-            "expire"
-        };
-        db.notify(notify::GENERIC, event, &key);
+            db.set_expire(&key, crate::storage::clock::unix_ms_to_instant(ms));
+            db.notify(notify::GENERIC, "expire", &key);
+        }
     } else if persist && db.persist(&key) {
         db.notify(notify::GENERIC, "persist", &key);
     }

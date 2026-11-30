@@ -483,8 +483,8 @@ impl RuntimeConfig {
     /// before any is applied. Returns the Redis error text on failure.
     pub fn set(&self, pairs: &[(String, String)]) -> Result<(), String> {
         let mut validated: Vec<(&'static Param, String)> = Vec::with_capacity(pairs.len());
-        // Parsed notify-keyspace-events flags: the normalized string drops
-        // `n` when `A` is set (as in Redis), so it can't be re-parsed.
+        // Parsed notify-keyspace-events flags, applied once every value
+        // has been validated.
         let mut notify_flags = None;
         for (name, raw) in pairs {
             let Some(p) = param(name) else {

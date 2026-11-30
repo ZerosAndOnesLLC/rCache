@@ -110,8 +110,7 @@ fn expire_generic(ctx: &mut CommandContext, cmd: &str, seconds: bool, relative: 
     }
 
     if when <= clock::now_unix_ms() && !db.is_loading() {
-        db.remove(&key);
-        db.notify(notify::GENERIC, "del", &key);
+        db.expire_now(&key);
     } else {
         db.set_expire(&key, clock::unix_ms_to_instant(when));
         db.notify(notify::GENERIC, "expire", &key);
