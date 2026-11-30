@@ -2,7 +2,7 @@ mod acl_clients;
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
 pub(crate) mod clients;
-mod connection;
+pub(crate) mod connection;
 mod info;
 pub(crate) mod listener;
 pub(crate) mod migrate;
@@ -175,6 +175,7 @@ impl SharedState {
         self.commands_processed.store(0, Ordering::Relaxed);
         self.connections_total.store(0, Ordering::Relaxed);
         crate::command::acl::reset_counts();
+        crate::scripting_engine::eval::reset_stats();
         self.store.lock().await.reset_stats();
     }
 
@@ -318,6 +319,8 @@ impl Server {
                 // CONFIG SET hz takes effect on the next cycle.
                 let hz = crate::runtime_config::get().int("hz").clamp(1, 500) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
+                // maxmemory-scripts lowered (or maxmemory changed) at runtime.
+                crate::scripting_engine::eval::evict_over_memory_limit();
                 let mut store = expire_state.store.lock().await;
                 manager.run_cycle(&mut store);
                 crate::notification::flush(&expire_state, &mut store).await;

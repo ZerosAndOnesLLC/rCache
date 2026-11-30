@@ -70,7 +70,7 @@ pub fn parse_flags(classes: &str) -> Option<u32> {
     Some(flags)
 }
 
-/// Normalized class string for CONFIG GET (Redis' keyspaceEventsFlagsToString).
+/// Normalized class string for CONFIG GET (Valkey's keyspaceEventsFlagsToString).
 pub fn flags_to_string(flags: u32) -> String {
     let mut s = String::new();
     if flags & ALL == ALL {
@@ -88,14 +88,18 @@ pub fn flags_to_string(flags: u32) -> String {
             (STREAM, 't'),
             (MODULE, 'd'),
             (PATH_HASH, 'p'),
-            (NEW, 'n'),
         ] {
             if flags & bit != 0 {
                 s.push(c);
             }
         }
     }
-    for (bit, c) in [(KEYSPACE, 'K'), (KEYEVENT, 'E'), (KEY_MISS, 'm')] {
+    for (bit, c) in [
+        (NEW, 'n'),
+        (KEYSPACE, 'K'),
+        (KEYEVENT, 'E'),
+        (KEY_MISS, 'm'),
+    ] {
         if flags & bit != 0 {
             s.push(c);
         }
@@ -205,8 +209,10 @@ mod tests {
         assert_eq!(f("gKE"), "gKE");
         assert_eq!(f("$lshzxeKE"), "$lshzxeKE");
         assert_eq!(f("KA"), "AK");
+        assert_eq!(f("AKEmn"), "AnKEm");
+        assert_eq!(f("KEAn"), "AnKE");
+        assert_eq!(f("pKE"), "pKE");
         assert_eq!(f("EA"), "AE");
-        assert_eq!(f("AKEmn"), "AKEm");
         assert_eq!(f("nE"), "nE");
         assert_eq!(f(""), "");
         assert!(parse_flags("Kq").is_none());

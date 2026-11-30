@@ -432,6 +432,10 @@ pub fn cmd_debug(ctx: &mut CommandContext) -> RespValue {
         "RELOAD" => RespValue::ok(),
         "LOADAOF" => RespValue::ok(),
         "OBJECT" => RespValue::ok(),
+        "CLIENT-ENFORCE-REPLY-LIST" if ctx.args.len() == 3 => {
+            crate::server::connection::set_enforce_reply_list(ctx.args[2].as_ref() != b"0");
+            RespValue::ok()
+        }
         _ => RespValue::error(format!("ERR unknown subcommand '{}'", subcmd)),
     }
 }

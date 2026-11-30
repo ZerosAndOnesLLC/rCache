@@ -507,6 +507,13 @@ pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, St
     // Commands whose keys Redis extracts with a dedicated function (their
     // key specs are incomplete or have variable flags).
     match full.as_str() {
+        // execGetKeys: the keys EXEC's conditions read.
+        "EXEC" => {
+            return Ok(super::transaction::exec_condition_key_positions(args)
+                .into_iter()
+                .map(|i| (i, flag_list(&["RO", "ACCESS"])))
+                .collect());
+        }
         "SORT" | "SORT_RO" => {
             let mut keys = vec![(1, flag_list(&["RO", "ACCESS"]))];
             let mut store = None;

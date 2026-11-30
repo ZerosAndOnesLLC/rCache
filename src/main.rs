@@ -34,6 +34,7 @@ async fn main() {
     if let Some(pass) = config.requirepass.as_deref() {
         command::acl::set_default_password(Some(pass));
     }
+    command::acl::set_databases(config.databases);
     if let Err(e) = command::acl::init(&config.acl) {
         eprintln!("ACL configuration error: {}", e);
         std::process::exit(1);

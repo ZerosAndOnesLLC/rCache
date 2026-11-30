@@ -29,6 +29,6 @@ mod stream;
 mod strings;
 mod strings_ext;
 mod stubs;
-mod transaction;
+pub(crate) mod transaction;
 
 pub use registry::{CommandContext, CommandRegistry};

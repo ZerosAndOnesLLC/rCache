@@ -80,11 +80,13 @@ fn sort_generic(ctx: &mut CommandContext, readonly: bool) -> RespValue {
     let mut gets: Vec<Bytes> = Vec::new();
 
     let args = ctx.args.clone();
+    let db = ctx.db_index;
     // BY / GET patterns read arbitrary keys: the user needs read access to
     // every key (computed once, when first needed).
     let mut full_read: Option<bool> = None;
-    let mut may_read_all =
-        || *full_read.get_or_insert_with(|| crate::command::acl::current_unrestricted_read(&args));
+    let mut may_read_all = || {
+        *full_read.get_or_insert_with(|| crate::command::acl::current_unrestricted_read(&args, db))
+    };
     let mut j = 2;
     while j < args.len() {
         let left = args.len() - j - 1;

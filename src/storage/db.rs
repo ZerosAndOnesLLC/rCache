@@ -344,6 +344,18 @@ impl Database {
         !self.expires.is_empty() && self.expire_lazily(key)
     }
 
+    /// Delete `key` because a command gave it an expiry time already in the
+    /// past (Valkey's deleteExpiredKeyFromOverwriteAndPropagate): counted as
+    /// expired and notified as an `expired` event. Returns true if it existed.
+    pub fn expire_now(&mut self, key: &Bytes) -> bool {
+        if self.remove(key).is_none() {
+            return false;
+        }
+        self.expired_count += 1;
+        self.notify(notify::EXPIRED, "expired", key);
+        true
+    }
+
     /// Remove a key chosen by the eviction policy.
     pub fn evict(&mut self, key: &Bytes) {
         if self.remove_implicit(key).is_some() {

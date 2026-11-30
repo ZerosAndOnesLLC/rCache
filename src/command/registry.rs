@@ -424,7 +424,7 @@ impl CommandRegistry {
         // These are intercepted in connection.rs but registered for COMMAND INFO.
         self.register("AUTH", super::stubs::cmd_auth_stub, -2);
         self.register("MULTI", super::stubs::cmd_multi_stub, 1);
-        self.register("EXEC", super::stubs::cmd_exec_stub, 1);
+        self.register("EXEC", super::stubs::cmd_exec_stub, -1);
         self.register("DISCARD", super::stubs::cmd_discard_stub, 1);
         self.register("WATCH", super::stubs::cmd_watch_stub, -2);
         self.register("UNWATCH", super::stubs::cmd_unwatch_stub, 1);
@@ -471,7 +471,7 @@ impl CommandRegistry {
         self.register("RESTORE-ASKING", super::keys::cmd_restore, -4);
         self.register("MIGRATE", super::stubs::cmd_migrate_stub, -6);
         self.register("MONITOR", super::stubs::cmd_monitor, 1);
-        self.register("WAITAOF", super::stubs::cmd_waitaof, 3);
+        self.register("WAITAOF", super::stubs::cmd_waitaof, 4);
         self.register("EVAL_RO", super::scripting::cmd_eval, -3);
         self.register("EVALSHA_RO", super::scripting::cmd_evalsha, -3);
         self.register("SPUBLISH", super::stubs::cmd_spublish, 3);

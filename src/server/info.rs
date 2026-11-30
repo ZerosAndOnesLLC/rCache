@@ -170,6 +170,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 let rss = rss_bytes();
                 let maxmemory = rc.maxmemory() as u64;
                 let (funcs, libs) = crate::scripting_engine::functions::counts();
+                let (vm_eval, scripts_eval) = crate::scripting_engine::eval::memory();
+                let (vm_functions, scripts_functions) =
+                    crate::scripting_engine::functions::memory();
                 let _ = write!(
                     out,
                     "# Memory\r\nused_memory:{used}\r\nused_memory_human:{}\r\nused_memory_rss:{rss}\r\n\
@@ -177,16 +180,26 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      used_memory_dataset:{dataset}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\n\
                      maxmemory_policy:{}\r\nmem_fragmentation_ratio:{:.2}\r\nmem_not_counted_for_evict:0\r\nmem_allocator:rust\r\n\
                      lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n\
-                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n",
+                     used_memory_lua:{vm_eval}\r\nused_memory_vm_eval:{vm_eval}\r\nused_memory_lua_human:{}\r\n\
+                     used_memory_scripts_eval:{scripts_eval}\r\n\
+                     number_of_cached_scripts:{}\r\nnumber_of_functions:{}\r\nnumber_of_libraries:{}\r\n\
+                     used_memory_vm_functions:{vm_functions}\r\nused_memory_vm_total:{}\r\n\
+                     used_memory_vm_total_human:{}\r\nused_memory_functions:{scripts_functions}\r\n\
+                     used_memory_scripts:{}\r\nused_memory_scripts_human:{}\r\n",
                     human(used),
                     human(rss),
                     human(peak),
                     human(maxmemory),
                     rc.maxmemory_policy(),
                     if used > 0 { rss as f64 / used as f64 } else { 1.0 },
+                    human(vm_eval as u64),
                     crate::scripting_engine::eval::cached_script_count(),
                     funcs,
                     libs,
+                    vm_eval + vm_functions,
+                    human((vm_eval + vm_functions) as u64),
+                    scripts_eval + scripts_functions,
+                    human((scripts_eval + scripts_functions) as u64),
                 );
             }
             "persistence" => {
@@ -213,8 +226,16 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
                      instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:0\r\ntotal_net_output_bytes:0\r\n\
                      rejected_connections:0\r\nsync_full:0\r\nsync_partial_ok:0\r\nsync_partial_err:0\r\n\
-                     expired_keys:{expired}\r\nexpired_fields:{expired_fields}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
-                     evicted_keys:{evicted}\r\nevicted_clients:0\r\nkeyspace_hits:{hits}\r\n\
+                     expired_keys:{expired}
+expired_fields:{expired_fields}
+expired_stale_perc:0.00
+expired_time_cap_reached_count:0
+\
+                     evicted_keys:{evicted}
+evicted_clients:0
+evicted_scripts:{}
+keyspace_hits:{hits}
+\
                      keyspace_misses:{misses}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\
                      pubsubshard_channels:{}\r\nlatest_fork_usec:0\r\ntotal_forks:0\r\n\
                      migrate_cached_sockets:0\r\nslave_expires_tracked_keys:0\r\nactive_defrag_hits:0\r\n\
@@ -223,9 +244,11 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
                      client_query_buffer_limit_disconnections:0\r\nclient_output_buffer_limit_disconnections:0\r\n\
                      acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\n\
-                     acl_access_denied_channel:{}\r\n",
+                     acl_access_denied_channel:{}\r\nacl_access_denied_tls_cert:0\r\n\
+                     acl_access_denied_db:{}\r\n",
                     state.connections_total.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
+                    crate::scripting_engine::eval::evicted_scripts(),
                     extra.pubsub_channels,
                     extra.pubsub_patterns,
                     extra.pubsubshard_channels,
@@ -235,10 +258,11 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     state.total_error_replies.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
-                    acl_denied.0,
-                    acl_denied.1,
-                    acl_denied.2,
-                    acl_denied.3,
+                    acl_denied.auth,
+                    acl_denied.cmd,
+                    acl_denied.key,
+                    acl_denied.channel,
+                    acl_denied.db,
                 );
             }
             "replication" => out.push_str(

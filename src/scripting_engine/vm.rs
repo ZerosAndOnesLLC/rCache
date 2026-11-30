@@ -26,7 +26,8 @@ const SERVER_NAME: &str = "rcache";
 /// reporting where an error happened.
 const PRELUDE_CHUNK: &str = "=rcache";
 
-pub(crate) const KILLED_MSG: &str = "ERR Script killed by user with SCRIPT KILL...";
+const KILLED_EVAL_MSG: &str = "ERR Script killed by user with SCRIPT KILL.";
+const KILLED_FUNCTION_MSG: &str = "ERR Script killed by user with FUNCTION KILL.";
 
 /// Limits checked by the instruction-count hook while code runs.
 pub(crate) struct Limits {
@@ -41,6 +42,8 @@ pub(crate) struct HookCtl {
     /// Set once the hook aborted the current run; the run cannot be resumed
     /// by catching the error with pcall.
     tripped: AtomicBool,
+    /// The functions interpreter (FUNCTION KILL) rather than EVAL's.
+    is_functions: bool,
 }
 
 impl HookCtl {
@@ -62,12 +65,35 @@ impl HookCtl {
             .as_ref()
             .is_some_and(|k| k.load(Ordering::SeqCst))
         {
-            return Some(KILLED_MSG);
+            return Some(if self.is_functions {
+                KILLED_FUNCTION_MSG
+            } else {
+                KILLED_EVAL_MSG
+            });
         }
         if limits.deadline.is_some_and(|d| Instant::now() >= d) {
             return Some(limits.timeout_msg);
         }
         None
+    }
+}
+
+/// A compiled function kept in its interpreter's function table instead of
+/// as an mlua handle: every live handle pins a slot of a Lua stack limited
+/// to about 8000 entries, while the script and library caches can hold many
+/// more functions. Dropping it frees the table entry (lazily, see
+/// `ScriptVm::store_function`).
+pub(crate) struct StoredFunction {
+    id: i64,
+    dropped: Arc<Mutex<Vec<i64>>>,
+}
+
+impl Drop for StoredFunction {
+    fn drop(&mut self) {
+        self.dropped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(self.id);
     }
 }
 
@@ -87,11 +113,18 @@ pub(crate) struct ScriptVm {
     /// Message handler turning errors into Redis error tables.
     pub handler: Function,
     pub hook: Arc<HookCtl>,
+    /// id -> function, for `StoredFunction`s.
+    funcs: Table,
+    next_func: std::sync::atomic::AtomicI64,
+    /// Ids of dropped `StoredFunction`s whose entries are still in `funcs`.
+    dropped: Arc<Mutex<Vec<i64>>>,
+    /// Runs since the last incremental GC step (see `gc_tick`).
+    runs: std::sync::atomic::AtomicU32,
 }
 
-fn allow_deprecated_api() -> bool {
+pub(crate) fn allow_deprecated_api() -> bool {
     crate::runtime_config::try_get()
-        .and_then(|c| c.value("lua-enable-deprecated-api"))
+        .and_then(|c| c.value("lua-enable-insecure-api"))
         .is_some_and(|v| v.eq_ignore_ascii_case("yes"))
 }
 
@@ -109,7 +142,10 @@ impl ScriptVm {
         globals.raw_set("cmsgpack", super::cmsgpack::create(&lua)?)?;
         globals.raw_set("struct", super::structlib::create(&lua)?)?;
 
-        let hook = Arc::new(HookCtl::default());
+        let hook = Arc::new(HookCtl {
+            is_functions,
+            ..HookCtl::default()
+        });
         let natives = natives(&lua, hook.clone(), is_functions)?;
         let out: Table = lua
             .load(include_str!("prelude.lua"))
@@ -120,7 +156,9 @@ impl ScriptVm {
         lua.set_globals(proxy)?;
 
         let ctl = hook.clone();
-        lua.set_hook(
+        // A global hook: coroutines created by scripts inherit it, so a
+        // script spinning inside a coroutine can still be killed.
+        lua.set_global_hook(
             HookTriggers::new().every_nth_instruction(100_000),
             move |_lua, _debug| match ctl.check() {
                 Some(msg) => {
@@ -131,6 +169,16 @@ impl ScriptVm {
             },
         )?;
 
+        // Start from a collected heap (the prelude leaves garbage behind),
+        // and start each GC cycle once the heap grows by half rather than
+        // doubling: the sandbox makes the live heap large compared to the
+        // garbage a script run leaves, so the default would let an idle
+        // interpreter's memory swing by tens of kilobytes.
+        lua.gc_collect()?;
+        lua.gc_set_mode(mlua::state::GcMode::Incremental(
+            mlua::state::GcIncParams::default().pause(150),
+        ));
+
         Ok(Self {
             internal: out.raw_get("I")?,
             globals: out.raw_get("G")?,
@@ -139,8 +187,48 @@ impl ScriptVm {
             xpcall: out.raw_get("xpcall")?,
             handler: lua.create_function(error_handler)?,
             hook,
+            funcs: lua.create_table()?,
+            next_func: std::sync::atomic::AtomicI64::new(1),
+            dropped: Arc::default(),
+            runs: std::sync::atomic::AtomicU32::new(0),
             lua,
         })
+    }
+
+    /// Called after every script run: like Valkey, every 50 runs give the
+    /// garbage collector some extra steps, so memory used by many small
+    /// scripts is reclaimed steadily rather than in large collections.
+    pub(crate) fn gc_tick(&self) {
+        const GC_CYCLE_PERIOD: u32 = 50;
+        if self.runs.fetch_add(1, Ordering::Relaxed) + 1 < GC_CYCLE_PERIOD {
+            return;
+        }
+        self.runs.store(0, Ordering::Relaxed);
+        for _ in 0..GC_CYCLE_PERIOD {
+            if self.lua.gc_step().unwrap_or(true) {
+                break;
+            }
+        }
+    }
+
+    /// Keep `f` in the function table (first clearing the entries of
+    /// dropped functions).
+    pub(crate) fn store_function(&self, f: Function) -> mlua::Result<StoredFunction> {
+        let dropped = std::mem::take(&mut *self.dropped.lock().unwrap_or_else(|e| e.into_inner()));
+        for id in dropped {
+            self.funcs.raw_set(id, Value::Nil)?;
+        }
+        let id = self.next_func.fetch_add(1, Ordering::Relaxed);
+        self.funcs.raw_set(id, f)?;
+        Ok(StoredFunction {
+            id,
+            dropped: self.dropped.clone(),
+        })
+    }
+
+    /// The function behind `f`, which must come from this interpreter.
+    pub(crate) fn function(&self, f: &StoredFunction) -> mlua::Result<Function> {
+        self.funcs.raw_get(f.id)
     }
 
     /// Compile a chunk with Redis's chunk name (`@user_script` or
@@ -157,6 +245,10 @@ impl ScriptVm {
     }
 }
 
+/// Reference point for `os.clock()`.
+static CLOCK_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+
 /// Native helpers handed to the prelude.
 fn natives(lua: &Lua, hook: Arc<HookCtl>, is_functions: bool) -> mlua::Result<Table> {
     let n = lua.create_table()?;
@@ -165,6 +257,13 @@ fn natives(lua: &Lua, hook: Arc<HookCtl>, is_functions: bool) -> mlua::Result<Ta
     n.raw_set("valkey_version", VALKEY_VERSION)?;
     n.raw_set("valkey_version_num", VALKEY_VERSION_NUM)?;
     n.raw_set("server_name", SERVER_NAME)?;
+    // os.clock(): seconds elapsed on a monotonic clock since the process
+    // started using scripts. Lua's version measures CPU time; for a script
+    // timing its own (single-threaded, non-blocking) work the two agree.
+    n.raw_set(
+        "os_clock",
+        lua.create_function(|_, ()| Ok(CLOCK_EPOCH.elapsed().as_secs_f64()))?,
+    )?;
     n.raw_set(
         "error_table",
         lua.create_function(|lua, s: mlua::LuaString| error_table(lua, &s.to_string_lossy()))?,
@@ -191,21 +290,31 @@ fn natives(lua: &Lua, hook: Arc<HookCtl>, is_functions: bool) -> mlua::Result<Ta
         lua.create_function(|lua, args: MultiValue| {
             let fail = |m: &str| Ok((false, Value::Table(error_table(lua, m)?)));
             if args.len() < 2 {
-                return fail("redis.log() requires two arguments or more.");
+                return fail("server.log() requires two arguments or more.");
             }
             let Some(level) = as_number(&args[0]) else {
                 return fail("First argument must be a number (log level).");
             };
             if !(0.0..=3.0).contains(&level) {
-                return fail("Invalid debug level.");
+                return fail("Invalid log level.");
             }
-            let mut parts = Vec::new();
-            for v in args.iter().skip(1) {
+            // Like Valkey: arguments that are not strings or numbers are
+            // skipped (but every argument after the first is still preceded
+            // by a space), each stops at a NUL, and line breaks become spaces
+            // so a script cannot forge log records. Logged with the module
+            // tag `<lua> `.
+            let mut msg = String::from("<lua> ");
+            for (j, v) in args.iter().enumerate().skip(1) {
                 if let Some(s) = lua.coerce_string(v.clone())? {
-                    parts.push(s.to_string_lossy());
+                    if j != 1 {
+                        msg.push(' ');
+                    }
+                    let bytes = s.as_bytes();
+                    let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
+                    msg.push_str(&String::from_utf8_lossy(&bytes[..end]));
                 }
             }
-            let msg = parts.join(" ");
+            let msg = msg.replace(['\r', '\n'], " ");
             match level as i64 {
                 0 => tracing::debug!("{}", msg),
                 1 => tracing::debug!("{}", msg),
@@ -322,4 +431,32 @@ fn error_handler(lua: &Lua, err: Value) -> mlua::Result<Table> {
         break;
     }
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More stored functions than mlua could hold as handles (its reference
+    /// stack tops out near 8000 slots), and dropped ones are cleared.
+    #[test]
+    fn stored_functions_scale_and_are_released() {
+        let vm = ScriptVm::new(false).unwrap();
+        let mut stored = Vec::new();
+        for i in 0..20_000 {
+            let f = vm
+                .compile(format!("return {i}").as_bytes(), "@user_script")
+                .unwrap();
+            stored.push(vm.store_function(f).unwrap());
+        }
+        let f = vm.function(&stored[12_345]).unwrap();
+        assert_eq!(f.call::<i64>(()).unwrap(), 12_345);
+        drop(f);
+        stored.truncate(10);
+        let f = vm.compile(b"return 'x'", "@user_script").unwrap();
+        let x = vm.store_function(f).unwrap();
+        assert_eq!(vm.funcs.raw_len(), 10);
+        assert_eq!(vm.function(&x).unwrap().call::<String>(()).unwrap(), "x");
+        assert_eq!(vm.function(&stored[3]).unwrap().call::<i64>(()).unwrap(), 3);
+    }
 }
