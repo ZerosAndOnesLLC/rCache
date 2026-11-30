@@ -1,118 +1,151 @@
 # rCache
 
-A high-performance, Redis/Valkey-compatible in-memory data store written in Rust.
+[![CI](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/ci.yml/badge.svg)](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/ci.yml)
+[![Security audit](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/audit.yml/badge.svg)](https://github.com/ZerosAndOnesLLC/rCache/actions/workflows/audit.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+**rCache is an open-source, Redis-compatible in-memory data store written in Rust.** It speaks the
+Redis wire protocol (RESP2 and RESP3), so existing Redis and Valkey clients, libraries and
+`redis-cli` connect to it unchanged. It is MIT licensed and maintained by Zeros And Ones LLC.
+
+Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
+[commands](https://zerosandonesllc.github.io/rCache/commands.html) · Compatibility matrix:
+[FEATURES.md](FEATURES.md)
 
 ## Features
 
-- **287 commands** — 85%+ wire compatibility with Redis 7.2+ / Valkey 8+
-- **60-80% faster** than Valkey on point operations (SET, GET, LPUSH, ZADD, etc.)
-- **All core data types** — Strings, Lists, Sets, Hashes, Sorted Sets, Streams, JSON
-- **Pub/Sub** — Channel and pattern subscriptions with RESP3 push messages
-- **Transactions** — Atomic MULTI/EXEC with WATCH optimistic locking
-- **Persistence** — RDB snapshots + AOF with three fsync modes. The AOF is replayed through the
-  normal command handlers, logs expiries as absolute times, applies `MULTI`/`EXEC` blocks atomically,
-  and tolerates a truncated tail; `BGREWRITEAOF` compacts it to one `RESTORE` per key
-- **Memory management** — LRU, LFU, random, and TTL-based eviction policies
-- **Lua scripting** — EVAL/EVALSHA with sandboxed Lua 5.4 runtime
-- **ACL** — Per-user command/key/channel permissions
-- **RESP2 + RESP3** — Full protocol support with per-connection negotiation
-- **Blocking operations** — BLPOP/BRPOP/BZPOPMIN with async wake-on-push
-- **TLS** — Built-in via rustls (no OpenSSL dependency)
-- **HTTP API** — REST endpoints + Prometheus metrics (`/metrics`)
-- **Keyspace notifications** — Configurable event publishing on key mutations
+- **Redis 7.2+ / Valkey 8 wire compatibility** — RESP2 and RESP3 (`HELLO 3`), with Redis 7 reply
+  shapes in RESP3 (maps, sets, doubles)
+- **Core data types** — strings, lists, sets, hashes, sorted sets, streams (with consumer groups),
+  bitmaps, HyperLogLog, geospatial indexes
+- **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
+  `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
+- **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
+- **Pub/Sub** — channels and patterns, RESP3 push messages
+- **Persistence** — RDB snapshots and an append-only file (AOF) with `always`, `everysec` and `no`
+  fsync policies. AOF replay runs through the normal command handlers, logs expiries as absolute
+  times, applies `MULTI`/`EXEC` blocks atomically and tolerates a truncated tail. `BGREWRITEAOF`
+  compacts the file; `WAITAOF` waits for durable writes
+- **Key migration** — `DUMP`, `RESTORE`, `MIGRATE` (between rCache instances)
+- **Memory limits and eviction** — LRU, LFU, random and TTL-based policies
+- **Lua scripting and functions** — `EVAL`/`EVALSHA` (sandboxed Lua 5.4), `FUNCTION LOAD`/`FCALL`
+- **ACL** — per-user command, key-pattern and channel permissions
+- **Client-side caching** — `CLIENT TRACKING` with invalidation messages
+- **TLS** — built in via rustls, no OpenSSL dependency
+- **HTTP API** — REST endpoints for keys and commands, plus Prometheus metrics at `/metrics`
+- **Observability** — `MONITOR`, `SLOWLOG`, per-command latency statistics
 
 ### Beyond Redis
 
-- **JSON data type** — JSON.SET/GET/DEL with JSONPath queries
-- **Time series** — TS.CREATE/ADD/RANGE with aggregation and retention
-- **Vector search** — VEC.CREATE/ADD/SEARCH with cosine/L2/IP distance metrics
-- **Probabilistic structures** — Bloom filters, Count-Min Sketch, Top-K
-- **Rate limiting** — RATELIMIT.CHECK (sliding window) and RATELIMIT.ACQUIRE (token bucket)
-- **Multi-tenancy** — NAMESPACE isolation with independent keyspaces
-- **Data compression** — Transparent LZ4 for large values
+- **JSON data type** — `JSON.SET`, `JSON.GET`, `JSON.DEL` and related commands with simple paths
+  (`$.a.b`, `[N]`)
+- **Probabilistic structures** — Bloom filters (`BF.*`), Count-Min Sketch (`CMS.*`), Top-K (`TOPK.*`)
+- **Rate limiting** — `RATELIMIT.CHECK` (sliding window) and `RATELIMIT.ACQUIRE` (token bucket)
 
-## Quick Start
+## Quick start
 
 ```bash
-# Build
+# Build (requires a recent stable Rust toolchain)
 cargo build --release
 
-# Run (default port 6379)
+# Run on the default port 6379
 ./target/release/rcache
 
-# Run with options
-./target/release/rcache --port 6380 --requirepass secret --http-port 8080
+# Run with authentication, the HTTP API and an append-only file
+./target/release/rcache --port 6380 --requirepass secret --http-port 8080 --appendonly yes
 
 # Connect with any Redis client
-redis-cli -p 6380
+redis-cli -p 6380 -a secret
 ```
+
+Prebuilt binaries for Linux (x86_64, aarch64) and macOS (x86_64, Apple silicon) are attached to
+each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 
 ## Configuration
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--bind` | 0.0.0.0 | Bind address |
-| `--port` | 6379 | RESP protocol port |
-| `--requirepass` | (none) | Password for AUTH |
-| `--protected-mode` | yes | When enabled and no auth is configured, only loopback clients are accepted |
-| `--databases` | 16 | Number of databases |
-| `--maxclients` | 10000 | Max concurrent connections |
-| `--maxmemory` | 0 (unlimited) | Memory limit in bytes |
-| `--maxmemory-policy` | noeviction | Eviction policy (noeviction, allkeys-lru, volatile-lru, allkeys-lfu, volatile-lfu, allkeys-random, volatile-random, volatile-ttl) |
-| `--http-port` | (disabled) | HTTP API + metrics port |
+| `--bind` | `0.0.0.0` | Bind address |
+| `--port` | `6379` | RESP protocol port |
+| `--requirepass` | (none) | Password for `AUTH` |
+| `--protected-mode` | `yes` | With no password set, accept loopback clients only |
+| `--databases` | `16` | Number of databases |
+| `--maxclients` | `10000` | Maximum concurrent connections |
+| `--maxmemory` | `0` (unlimited) | Memory limit in bytes |
+| `--maxmemory-policy` | `noeviction` | `noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
+| `--maxmemory-samples` | `5` | Keys sampled per eviction |
+| `--lfu-log-factor` | `10` | LFU counter growth factor |
+| `--lfu-decay-time` | `1` | LFU counter decay period in minutes |
+| `--dbfilename` | `dump.rdb` | RDB snapshot file (relative path) |
+| `--appendonly` | `no` | Enable the append-only file |
+| `--appendfilename` | `appendonly.aof` | AOF file (relative path) |
+| `--appendfsync` | `everysec` | AOF fsync policy: `always`, `everysec`, `no` |
+| `--http-port` | (disabled) | HTTP API and metrics port |
 | `--tls-port` | (disabled) | TLS port |
-| `--tls-cert-file` | (none) | TLS certificate PEM file |
-| `--tls-key-file` | (none) | TLS private key PEM file |
-| `--appendonly` | no | Enable AOF persistence |
-| `--appendfsync` | everysec | AOF fsync policy (always, everysec, no) |
-| `--dbfilename` | dump.rdb | RDB snapshot filename |
-| `--notify-keyspace-events` | (disabled) | Keyspace notification flags (KEg$lshzxetA) |
-| `--compression-threshold` | 1024 | Compress values larger than N bytes (0 = disabled) |
+| `--tls-cert-file` | (none) | TLS certificate (PEM) |
+| `--tls-key-file` | (none) | TLS private key (PEM) |
+| `--slowlog-log-slower-than` | `10000` | Slow log threshold in microseconds (`-1` disables) |
+| `--slowlog-max-len` | `128` | Slow log length |
 
 ## HTTP API
 
 When `--http-port` is set:
 
 ```bash
-# Health check
-curl http://localhost:8080/health
-
-# Get/Set/Delete keys
-curl http://localhost:8080/api/v1/mykey
+curl http://localhost:8080/health                       # liveness (no auth)
+curl http://localhost:8080/api/v1/mykey                 # GET a key
 curl -X PUT -d "myvalue" http://localhost:8080/api/v1/mykey
 curl -X DELETE http://localhost:8080/api/v1/mykey
-
-# Execute any command
 curl -X POST -H "Content-Type: application/json" \
   -d '{"command": ["SET", "key", "value", "EX", "60"]}' \
-  http://localhost:8080/api/v1/command
-
-# Prometheus metrics
-curl http://localhost:8080/metrics
+  http://localhost:8080/api/v1/command                  # any command
+curl http://localhost:8080/metrics                      # Prometheus metrics
 ```
 
-## Benchmark
+When a password or ACL users are configured, send `Authorization: Bearer <password>`.
 
-100k requests, 50 concurrent connections (same host):
+## Differences from Redis
 
-| Command | rCache | Valkey 8.1.3 | Delta |
-|---------|--------|--------------|-------|
-| SET | 171,821 rps | 29,700 rps | +479% |
-| GET | 173,010 rps | 105,708 rps | +64% |
-| LPUSH | 179,211 rps | 102,459 rps | +75% |
-| ZADD | 178,571 rps | 100,301 rps | +78% |
-| HSET | 177,620 rps | 104,384 rps | +70% |
-| MSET | 153,610 rps | 96,154 rps | +60% |
-| PING | 173,611 rps | 98,425 rps | +76% |
+- `DUMP` payloads and RDB files use rCache's own encoding; they move between rCache instances but
+  not to or from Redis
+- Replication and cluster mode are not implemented yet (the commands are accepted for client
+  compatibility); see the roadmap
+- Lua scripts run on Lua 5.4 rather than Redis's Lua 5.1
+- When several clients block on one key, every element goes to exactly one client, but service
+  order is not strictly first-come-first-served
 
-See [FEATURES.md](FEATURES.md) for a full feature comparison matrix.
+## Roadmap
 
-## CI & Releases
+Planned, not implemented yet. Some of these commands or flags are accepted today without effect:
 
-- **Pull requests** run checks only, on a GitHub-hosted `ubuntu-latest` runner: `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test`. No release builds or artifacts.
-- **Merges to `main`** don't re-run CI; the PR checks already covered the change.
-- **Releases** are cut with `gh release create v<version> --generate-notes`. This repo has no release build workflow, so a release triggers no CI.
+- Replication (`REPLICAOF`, `PSYNC`, `WAIT`) and cluster mode
+- Keyspace notifications (`notify-keyspace-events`)
+- Per-field hash expiration (`HEXPIRE` family)
+- Transparent value compression (`--compression-enabled` is parsed but not applied)
+- Namespace isolation (`NAMESPACE` commands exist but do not isolate keys)
+- Time series (`TS.*`) and vector similarity search (`VEC.*`)
+- Cuckoo filters (`CF.*`), JSONPath wildcards and filters
+- Compact memory encodings (listpack, intset)
+
+Benchmarks are being re-measured with a reproducible setup and will be published with the method.
+
+## CI and releases
+
+- **Pull requests** run `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and
+  `cargo test` on `ubuntu-latest`.
+- **Security audit** checks dependencies against the RustSec advisory database on pull requests
+  that change dependencies and weekly.
+- **Dependabot** opens weekly update pull requests for Cargo crates and GitHub Actions.
+- **Releases**: publishing a GitHub release (`gh release create v<version> --generate-notes`)
+  builds Linux and macOS binaries and attaches them with SHA-256 checksums. The tag must match the
+  version in `Cargo.toml`.
+- **Website** is rebuilt and deployed to GitHub Pages on every push to `main`.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately as described in
+[SECURITY.md](SECURITY.md).
 
 ## License
 
-MIT License - Copyright (c) 2026 Zeros And Ones LLC
+MIT License. Copyright (c) 2026 Zeros And Ones LLC.

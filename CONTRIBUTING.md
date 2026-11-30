@@ -15,8 +15,12 @@ cargo test
 2. Make your changes
 3. Run `cargo check` — fix all errors and warnings
 4. Run `cargo test` — all tests must pass
-5. Bump the version in `Cargo.toml` (patch for fixes, minor for features, major for breaking changes)
-6. Submit a pull request
+5. Run `cargo clippy --all-targets -- -D warnings` and `cargo fmt --all`
+6. Add an entry under **Unreleased** in `CHANGELOG.md`
+7. Submit a pull request
+
+Versions are bumped only when a release is cut (major for breaking changes, minor for features,
+patch for fixes), not in individual pull requests.
 
 ## Code Style
 

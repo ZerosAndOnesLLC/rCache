@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: If you use rCache in your work, please cite it as below.
+title: rCache
+type: software
+abstract: >-
+  rCache is an open-source, Redis-compatible in-memory data store written in Rust. It implements
+  the Redis wire protocol (RESP2 and RESP3), core data types, blocking commands, transactions,
+  Lua scripting, ACLs, TLS and RDB/AOF persistence.
+authors:
+  - name: Zeros And Ones LLC
+    email: support@zerosandones.us
+repository-code: https://github.com/ZerosAndOnesLLC/rCache
+url: https://zerosandonesllc.github.io/rCache/
+license: MIT
+version: 0.11.9
+keywords:
+  - redis
+  - valkey
+  - rust
+  - in-memory database
+  - key-value store
+  - cache

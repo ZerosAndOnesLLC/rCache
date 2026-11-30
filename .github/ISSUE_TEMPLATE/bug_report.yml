@@ -1,0 +1,45 @@
+name: Bug report
+description: Something behaves differently from Redis/Valkey or crashes
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security issues: do not file them here. Email support@zerosandones.us (see SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: rCache version
+      description: Output of `rcache --version` or the release tag / commit
+      placeholder: v0.11.9
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands (redis-cli or client code) and server flags
+      placeholder: |
+        rcache --appendonly yes
+        redis-cli SET k v
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What Redis 7.2 / Valkey 8 returns for the same commands, if known
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What rCache returned, including errors and logs
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      placeholder: Ubuntu 24.04 x86_64, client redis-py 5.x

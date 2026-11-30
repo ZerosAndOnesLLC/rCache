@@ -1,0 +1,23 @@
+name: Feature or command request
+description: Ask for a Redis/Valkey command, option or behaviour rCache does not support yet
+labels: [enhancement]
+body:
+  - type: input
+    id: command
+    attributes:
+      label: Command or feature
+      placeholder: CLIENT PAUSE, HEXPIRE, replication, ...
+    validations:
+      required: true
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What do you need it for?
+      description: The client, framework or workload that depends on it
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Compatibility notes
+      description: Links to the Redis/Valkey documentation or behaviour details
