@@ -1699,7 +1699,7 @@ impl Connection {
             pubsub_channels,
             pubsub_patterns,
             pubsubshard_channels,
-            tcp_port: self.state.config.port,
+            tcp_port: crate::runtime_config::get().int("port") as u16,
         };
         self.text_reply(super::info::build(&self.state, store, &sections, &extra))
     }

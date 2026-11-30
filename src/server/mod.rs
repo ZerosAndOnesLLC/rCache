@@ -4,6 +4,7 @@ pub(crate) mod blocking;
 pub(crate) mod clients;
 mod connection;
 mod info;
+pub(crate) mod listener;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
 pub(crate) mod pubsub;
@@ -198,9 +199,7 @@ impl Server {
     }
 
     pub async fn run(self) -> Result<(), Box<dyn std::error::Error>> {
-        let addr = format!("{}:{}", self.config.bind, self.config.port);
-        let listener = TcpListener::bind(&addr).await?;
-        tracing::info!("Listening on {}", addr);
+        let listeners = listener::bind_all(&self.config.bind, self.config.port)?;
 
         let aof_writer = if self.config.aof_enabled {
             let path = std::path::Path::new(&self.config.aof_filename);
@@ -426,61 +425,17 @@ impl Server {
             });
         }
 
-        loop {
-            let (socket, addr) = listener.accept().await?;
-            let state = Arc::clone(&state);
-
-            // Protected mode: refuse non-loopback clients when no auth is set.
-            if protected_mode_reject(addr.ip()) {
-                tracing::warn!("Protected mode: rejecting connection from {}", addr);
-                let mut socket = socket;
-                tokio::spawn(async move {
-                    use tokio::io::AsyncWriteExt;
-                    let _ = socket.write_all(PROTECTED_MODE_ERROR).await;
-                    let _ = socket.shutdown().await;
-                });
-                continue;
-            }
-
-            let permit = match semaphore.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    tracing::warn!("Max clients reached, rejecting {}", addr);
-                    continue;
-                }
-            };
-
-            let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
-            state.connections_total.fetch_add(1, Ordering::Relaxed);
-            state.connected_clients.fetch_add(1, Ordering::Relaxed);
-
-            tokio::spawn(async move {
-                tracing::debug!("New connection from {} (client_id={})", addr, client_id);
-                let local = connection::LocalEnd::of(&socket);
-                let stream = connection::MaybeTls::Plain(socket);
-                let mut conn = connection::Connection::new(
-                    stream,
-                    state.clone(),
-                    client_id,
-                    Some(addr),
-                    local,
-                );
-                if let Err(e) = conn.handle().await {
-                    tracing::debug!("Connection {} error: {}", addr, e);
-                }
-                state.connected_clients.fetch_sub(1, Ordering::Relaxed);
-                drop(permit);
-                tracing::debug!("Connection {} closed", addr);
-            });
-        }
+        // Client listeners; CONFIG SET port/bind replaces them at runtime.
+        let listeners = listener::Listeners::start(&state, semaphore, listeners)?;
+        crate::runtime_config::set_listen_hook(Box::new(move |bind: &str, port: u16| {
+            listeners.rebind(bind, port).map_err(|e| {
+                tracing::warn!("CONFIG SET could not listen on {}:{}: {}", bind, port, e);
+            })
+        }));
+        std::future::pending::<()>().await;
+        Ok(())
     }
 }
-
-/// RESP error sent to a client rejected by protected mode.
-const PROTECTED_MODE_ERROR: &[u8] =
-    b"-DENIED rCache is running in protected mode because protected mode is enabled \
-and no authentication is configured. Connect from the loopback interface, set a \
-password (requirepass / ACL), or disable protected mode with '--protected-mode no'.\r\n";
 
 /// Whether a peer should be refused under protected mode: it is enabled, no
 /// authentication is configured, and the peer is not on the loopback interface.

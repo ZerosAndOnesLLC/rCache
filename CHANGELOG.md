@@ -28,6 +28,11 @@
 - **Redis test-suite scripts** — `scripts/redis-suite/` runs the Redis 7.2 Tcl
   suite against rCache, including units the harness must start itself (ACL).
 
+- **`CONFIG SET port` / `bind` at runtime** — rCache listens on the new
+  address before applying anything (a failure, e.g. a port in use, changes
+  nothing); existing connections stay open. `bind` accepts Redis's
+  space-separated list with optional `-addr` entries.
+
 ### Security fixes
 - Category rules granted or denied almost nothing: `+@all` allowed no
   commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,

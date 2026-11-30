@@ -65,8 +65,8 @@ const fn pa(name: &'static str, aliases: &'static [&'static str], kind: Kind) ->
 
 static PARAMS: &[Param] = &[
     // Immutable at runtime.
-    p("port", Kind::Int(0, 65535), false),
-    p("bind", Kind::Str, false),
+    p("port", Kind::Int(0, 65535), true),
+    p("bind", Kind::Str, true),
     p("databases", Kind::Int(1, i32::MAX as i64), false),
     p("dir", Kind::Str, false),
     p("dbfilename", Kind::Str, false),
@@ -254,7 +254,18 @@ pub fn get() -> &'static RuntimeConfig {
 }
 
 /// Fixed at startup in rCache, though Redis can change them at runtime.
-const RUNTIME_ONLY_IN_REDIS: &[&str] = &["appendonly", "port", "bind", "tls-port"];
+const RUNTIME_ONLY_IN_REDIS: &[&str] = &["appendonly", "tls-port"];
+
+/// Replaces the client listeners (CONFIG SET port / bind); `Err` leaves
+/// them unchanged.
+pub type ListenHook = Box<dyn Fn(&str, u16) -> Result<(), ()> + Send + Sync>;
+
+static LISTEN_HOOK: OnceLock<ListenHook> = OnceLock::new();
+
+/// Installed by the server once it listens.
+pub fn set_listen_hook(hook: ListenHook) {
+    let _ = LISTEN_HOOK.set(hook);
+}
 
 /// Returned by CONFIG GET only when asked for by exact name (Redis's
 /// HIDDEN_CONFIG), never through a pattern.
@@ -563,6 +574,38 @@ impl RuntimeConfig {
             validated.push((p, canonical));
         }
 
+        // Port / bind changes take effect by listening anew before anything
+        // is applied, so a failure leaves every setting as it was.
+        let new_of = |name: &str| {
+            validated
+                .iter()
+                .find(|(p, _)| p.name == name)
+                .map(|(_, v)| v.clone())
+        };
+        let (new_port, new_bind) = (new_of("port"), new_of("bind"));
+        let port_changed = new_port
+            .as_deref()
+            .is_some_and(|v| self.value("port").as_deref() != Some(v));
+        let bind_changed = new_bind
+            .as_deref()
+            .is_some_and(|v| self.value("bind").as_deref() != Some(v));
+        if (port_changed || bind_changed)
+            && let Some(hook) = LISTEN_HOOK.get()
+        {
+            let port: u16 = new_port
+                .or_else(|| self.value("port"))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let bind = new_bind.or_else(|| self.value("bind")).unwrap_or_default();
+            if hook(&bind, port).is_err() {
+                return Err(if port_changed {
+                    "ERR CONFIG SET failed (possibly related to argument 'port') - Unable to listen on this port. Check server logs.".to_string()
+                } else {
+                    "ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses.".to_string()
+                });
+            }
+        }
+
         let mut values = self
             .values
             .write()
@@ -666,10 +709,11 @@ mod tests {
         );
         // Startup-only here but runtime in Redis: the current value is a
         // no-op, a change is refused.
-        let port = c.value("port").unwrap();
-        assert!(c.set(&[pair("port", &port)]).is_ok());
+        let aof = c.value("appendonly").unwrap();
+        assert!(c.set(&[pair("appendonly", &aof)]).is_ok());
+        let other = if aof == "yes" { "no" } else { "yes" };
         assert!(
-            c.set(&[pair("port", "1")])
+            c.set(&[pair("appendonly", other)])
                 .unwrap_err()
                 .contains("can't change")
         );
