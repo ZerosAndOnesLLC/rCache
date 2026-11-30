@@ -211,9 +211,10 @@ fn denies_oom(name: &str) -> bool {
 }
 
 /// Whether the server is over `maxmemory`.
-pub(crate) fn over_maxmemory(store: &Store) -> bool {
+pub(crate) fn over_maxmemory() -> bool {
+    // Same measure as the server's own maxmemory check (allocated bytes).
     let max = crate::runtime_config::try_get().map_or(0, |c| c.maxmemory());
-    max > 0 && store.total_used_memory() > max
+    max > 0 && crate::memory::used() > max
 }
 
 /// How a script may run, decided by `prepare`.
@@ -238,9 +239,29 @@ pub(crate) struct RunState {
     start_time: Instant,
 }
 
-/// Run one command for `redis.call` / `redis.pcall`. `Err` is a script-level
-/// rejection (the command did not run).
+/// Run one command for `redis.call` / `redis.pcall`, counting it in the
+/// script's command and error statistics. `Err` is a script-level rejection
+/// (the command did not run).
 fn call_command(
+    store: &mut Store,
+    state: &mut RunState,
+    args: Vec<Bytes>,
+) -> Result<RespValue, String> {
+    use super::stats::{self, Outcome};
+    let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+    let known = command_arity(&name).is_some().then_some(name.as_str());
+    let started = Instant::now();
+    let result = call_command_unrecorded(store, state, args);
+    let usec = started.elapsed().as_micros() as u64;
+    match &result {
+        Ok(RespValue::Error(e)) => stats::record(known, Outcome::Failed(e), usec),
+        Ok(_) => stats::record(known, Outcome::Ok, usec),
+        Err(msg) => stats::record(known, Outcome::Rejected(&stats::error_text(msg)), 0),
+    }
+    result
+}
+
+fn call_command_unrecorded(
     store: &mut Store,
     state: &mut RunState,
     args: Vec<Bytes>,
@@ -565,6 +586,7 @@ fn error_reply(val: &Value, name: &str) -> RespValue {
 
 /// Run a compiled script or function against the store.
 pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespValue {
+    super::stats::reset();
     let kill = Arc::new(AtomicBool::new(false));
     let dirty = Arc::new(AtomicBool::new(false));
     // Effects are only logged when the calling command itself is propagated.
@@ -646,10 +668,10 @@ pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespVa
 
 /// Checks Redis applies before running a script with the given flags
 /// (`scriptPrepareForRun`).
-pub(crate) fn prepare(store: &Store, flags: u32, ro: bool) -> Result<RunMode, RespValue> {
+pub(crate) fn prepare(flags: u32, ro: bool) -> Result<RunMode, RespValue> {
     use super::shebang::{FLAG_ALLOW_OOM, FLAG_EVAL_COMPAT, FLAG_NO_CLUSTER, FLAG_NO_WRITES};
     let compat = flags & FLAG_EVAL_COMPAT != 0;
-    let oom = over_maxmemory(store);
+    let oom = over_maxmemory();
     if !compat {
         let cluster = crate::runtime_config::try_get()
             .and_then(|c| c.value("cluster-enabled"))

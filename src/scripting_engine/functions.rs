@@ -722,7 +722,7 @@ pub(crate) fn fcall_command(ctx: &mut CommandContext) -> RespValue {
                 Ok(n) => n,
                 Err(e) => return e,
             };
-        let mode = match run::prepare(store, f.flags, ro) {
+        let mode = match run::prepare(f.flags, ro) {
             Ok(r) => r,
             Err(e) => return e,
         };

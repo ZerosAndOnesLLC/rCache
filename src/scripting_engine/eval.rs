@@ -123,7 +123,7 @@ pub(crate) fn eval_command(ctx: &mut CommandContext) -> RespValue {
             }
         };
         let script = &engine.scripts[&sha];
-        let mode = match run::prepare(ctx.store, script.flags, ro) {
+        let mode = match run::prepare(script.flags, ro) {
             Ok(r) => r,
             Err(e) => return e,
         };

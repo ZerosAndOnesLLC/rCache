@@ -170,6 +170,8 @@ pub struct LatencyStats {
     pub max_us: u64,
     /// Calls that returned an error (INFO commandstats failed_calls).
     pub failed: u64,
+    /// Calls refused before running (INFO commandstats rejected_calls).
+    pub rejected: u64,
 }
 
 /// A slow log entry.

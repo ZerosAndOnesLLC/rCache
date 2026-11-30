@@ -251,11 +251,12 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                         let s = &stats[name];
                         let _ = write!(
                             out,
-                            "cmdstat_{}:calls={},usec={},usec_per_call={:.2},rejected_calls=0,failed_calls={}\r\n",
+                            "cmdstat_{}:calls={},usec={},usec_per_call={:.2},rejected_calls={},failed_calls={}\r\n",
                             name.to_lowercase(),
                             s.count,
                             s.total_us,
                             if s.count > 0 { s.total_us as f64 / s.count as f64 } else { 0.0 },
+                            s.rejected,
                             s.failed,
                         );
                     }

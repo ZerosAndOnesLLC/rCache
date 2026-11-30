@@ -25,6 +25,7 @@ pub(crate) mod functions;
 mod rdb_string;
 pub(crate) mod run;
 mod shebang;
+pub(crate) mod stats;
 mod structlib;
 mod vm;
 

@@ -1,0 +1,110 @@
+//! Statistics for commands run from scripts (`redis.call` / `redis.pcall`).
+//!
+//! Redis counts these in INFO commandstats and errorstats as they happen.
+//! Scripts run synchronously on the calling thread, so the current run's
+//! counts are kept in a thread-local and drained by the connection once the
+//! script command returns.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+/// Counters for one command called from a script.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CallCounts {
+    pub calls: u64,
+    pub failed: u64,
+    pub rejected: u64,
+    pub usec: u64,
+}
+
+/// What the script's commands did, drained after the script command.
+#[derive(Debug, Default)]
+pub(crate) struct ScriptStats {
+    /// Upper-case command name -> counters.
+    pub commands: HashMap<String, CallCounts>,
+    /// Error replies already counted (each with its code, e.g. `ERR ...`).
+    pub errors: Vec<String>,
+}
+
+/// Errors kept for matching the script's final reply; older ones are only
+/// counted.
+const KEEP_ERRORS: usize = 16;
+
+#[derive(Default)]
+struct Pending {
+    stats: ScriptStats,
+    /// Errors seen beyond KEEP_ERRORS, by code.
+    overflow: HashMap<String, u64>,
+}
+
+thread_local! {
+    static PENDING: RefCell<Pending> = RefCell::new(Pending::default());
+}
+
+/// How a command called from a script ended.
+pub(crate) enum Outcome<'a> {
+    /// It ran and replied normally.
+    Ok,
+    /// It ran and replied with this error.
+    Failed(&'a str),
+    /// The script layer refused it with this error (it never ran).
+    Rejected(&'a str),
+}
+
+/// Forget anything left over (a script run that nobody drained).
+pub(crate) fn reset() {
+    PENDING.with(|p| *p.borrow_mut() = Pending::default());
+}
+
+/// Record one call. `name` is `None` for an unknown command, which only
+/// counts its error.
+pub(crate) fn record(name: Option<&str>, outcome: Outcome<'_>, usec: u64) {
+    PENDING.with(|p| {
+        let mut p = p.borrow_mut();
+        let error = match outcome {
+            Outcome::Ok => None,
+            Outcome::Failed(e) | Outcome::Rejected(e) => Some(e),
+        };
+        if let Some(name) = name {
+            let c = p.stats.commands.entry(name.to_string()).or_default();
+            match outcome {
+                Outcome::Rejected(_) => c.rejected += 1,
+                Outcome::Failed(_) => {
+                    c.calls += 1;
+                    c.failed += 1;
+                    c.usec += usec;
+                }
+                Outcome::Ok => {
+                    c.calls += 1;
+                    c.usec += usec;
+                }
+            }
+        }
+        if let Some(e) = error {
+            if p.stats.errors.len() < KEEP_ERRORS {
+                p.stats.errors.push(e.to_string());
+            } else {
+                let code = e.split(' ').next().unwrap_or("ERR").to_string();
+                *p.overflow.entry(code).or_default() += 1;
+            }
+        }
+    });
+}
+
+/// Take the counts gathered since the last drain, plus counts of errors not
+/// kept individually (code -> count).
+pub(crate) fn drain() -> (ScriptStats, HashMap<String, u64>) {
+    PENDING.with(|p| {
+        let p = std::mem::take(&mut *p.borrow_mut());
+        (p.stats, p.overflow)
+    })
+}
+
+/// An error raised to Lua as `msg` (`-CODE text`, or bare text meaning
+/// `ERR text`), as it appears in a reply.
+pub(crate) fn error_text(msg: &str) -> String {
+    match msg.strip_prefix('-') {
+        Some(rest) => rest.to_string(),
+        None => format!("ERR {msg}"),
+    }
+}

@@ -122,6 +122,13 @@ pub struct Connection {
     reply_mode: ReplyMode,
     // Suppress the reply of the command being processed (CLIENT REPLY OFF/SKIP).
     suppress_reply: bool,
+    /// The current command was refused before running (rejected_calls).
+    rejected: bool,
+    /// Statistics from commands the current command's scripts ran.
+    script_stats: Vec<(
+        crate::scripting_engine::stats::ScriptStats,
+        std::collections::HashMap<String, u64>,
+    )>,
     // Execution time of the last run of the current command, excluding time
     // spent blocked (set by run_command).
     last_exec_us: Option<u64>,
@@ -293,6 +300,8 @@ impl Connection {
             handle,
             reply_mode: ReplyMode::On,
             suppress_reply: false,
+            rejected: false,
+            script_stats: Vec::new(),
             last_exec_us: None,
             qbuf_trimmed: false,
         }
@@ -495,6 +504,7 @@ impl Connection {
                 self.handle.touch();
 
                 self.suppress_reply = false;
+                self.rejected = false;
                 self.last_exec_us = None;
                 let start = std::time::Instant::now();
                 let response = self.execute_command(args.clone()).await;
@@ -520,22 +530,52 @@ impl Connection {
                     &response,
                     RespValue::Error(e) if e.starts_with("NOAUTH") || e.starts_with("WRONGPASS")
                 );
+                // Errors from commands run by scripts are counted where they
+                // happened; a script reply carrying one is not counted again.
+                let mut counted_errors: Vec<String> = Vec::new();
+                let script_stats = std::mem::take(&mut self.script_stats);
                 if !auth_rejected {
                     let mut stats = self.state.latency_stats.lock().await;
+                    for (run, _) in &script_stats {
+                        for (name, c) in &run.commands {
+                            let entry = stats.entry(name.clone()).or_default();
+                            entry.count += c.calls;
+                            entry.failed += c.failed;
+                            entry.rejected += c.rejected;
+                            entry.total_us += c.usec;
+                        }
+                    }
                     let entry = stats.entry(cmd_name.to_string()).or_default();
-                    entry.count += 1;
-                    entry.total_us += elapsed_us;
-                    if matches!(response, RespValue::Error(_)) {
-                        entry.failed += 1;
-                    }
-                    if entry.min_us == 0 || elapsed_us < entry.min_us {
-                        entry.min_us = elapsed_us;
-                    }
-                    if elapsed_us > entry.max_us {
-                        entry.max_us = elapsed_us;
+                    if self.rejected {
+                        entry.rejected += 1;
+                    } else {
+                        entry.count += 1;
+                        entry.total_us += elapsed_us;
+                        if matches!(response, RespValue::Error(_)) {
+                            entry.failed += 1;
+                        }
+                        if entry.min_us == 0 || elapsed_us < entry.min_us {
+                            entry.min_us = elapsed_us;
+                        }
+                        if elapsed_us > entry.max_us {
+                            entry.max_us = elapsed_us;
+                        }
                     }
                 }
-                if let RespValue::Error(e) = &response {
+                for (run, overflow) in script_stats {
+                    for e in &run.errors {
+                        self.state.record_error(e);
+                    }
+                    for (code, n) in overflow {
+                        for _ in 0..n {
+                            self.state.record_error(&code);
+                        }
+                    }
+                    counted_errors.extend(run.errors);
+                }
+                if let RespValue::Error(e) = &response
+                    && !counted_errors.iter().any(|c| e.starts_with(c.as_str()))
+                {
                     self.state.record_error(e);
                 }
 
@@ -1093,10 +1133,12 @@ impl Connection {
             }
         };
 
-        // Check memory eviction before write commands
+        // Evict before write commands; refuse them if still over maxmemory.
+        // Scripts are not refused here: they check OOM against their flags
+        // and each command they call.
         if is_write {
             let cfg = crate::runtime_config::get();
-            if store
+            let over = store
                 .check_memory_limit(
                     cfg.maxmemory(),
                     &cfg.maxmemory_policy(),
@@ -1104,8 +1146,9 @@ impl Connection {
                     cfg.lfu_log_factor(),
                     cfg.lfu_decay_time(),
                 )
-                .is_err()
-            {
+                .is_err();
+            if over && !is_script_command(&cmd_name) {
+                self.rejected = true;
                 return RespValue::error("OOM command not allowed when used memory > 'maxmemory'.");
             }
         }
@@ -1125,6 +1168,10 @@ impl Connection {
         crate::command::acl::set_current_user(&self.auth_username);
         let exec_start = std::time::Instant::now();
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        if is_script_command(&cmd_name) {
+            self.script_stats
+                .push(crate::scripting_engine::stats::drain());
+        }
         self.last_exec_us = Some(exec_start.elapsed().as_micros() as u64);
         if is_write {
             crate::memory::used(); // record the peak
@@ -2440,6 +2487,7 @@ impl Connection {
             ));
         }
         self.tx_error |= self.in_multi;
+        self.rejected = true;
         RespValue::error(error)
     }
 
@@ -2529,6 +2577,10 @@ impl Connection {
                     start_time: self.state.start_time,
                 };
                 let result = execute_maybe_long(&self.state.registry, &name, &mut ctx);
+                if is_script_command(&name) {
+                    self.script_stats
+                        .push(crate::scripting_engine::stats::drain());
+                }
                 self.db_index = ctx.db_index;
                 result
             };
@@ -2745,11 +2797,7 @@ fn execute_maybe_long(
     cmd_name: &str,
     ctx: &mut CommandContext,
 ) -> RespValue {
-    let is_script = matches!(
-        cmd_name,
-        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
-    );
-    if is_script
+    if is_script_command(cmd_name)
         && tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
@@ -2757,4 +2805,12 @@ fn execute_maybe_long(
     } else {
         registry.execute(ctx)
     }
+}
+
+/// Commands that run Lua scripts or functions.
+fn is_script_command(cmd_name: &str) -> bool {
+    matches!(
+        cmd_name,
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
+    )
 }
