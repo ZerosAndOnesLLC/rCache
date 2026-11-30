@@ -88,12 +88,16 @@ The full list of recognised commands is generated from the source on the
 
 | Feature | rCache | Notes |
 |---|---|---|
-| ACL users, passwords (SHA-256) | Yes | |
-| Command and category permissions | Yes | |
-| Key patterns `~pattern` | Yes | |
-| Read/write key patterns `%R~` / `%W~` | No | |
-| Channel patterns `&pattern` | Yes | |
-| `ACL DRYRUN`, `ACL SAVE` / `LOAD` | No | |
+| ACL users, passwords (SHA-256) | Yes | `>pass`, `#hash`, `<pass`, `!hash`, `nopass`, `resetpass` |
+| Command and category permissions | Yes | All Redis 7.2 categories, applied in order; subcommand rules (`-config\|set`, `+client\|id`) and first-arg rules (`+select\|0`) |
+| Key patterns `~pattern` | Yes | Every key of a command is checked, using Redis's key specs |
+| Read/write key patterns `%R~` / `%W~` | Yes | |
+| Channel patterns `&pattern` | Yes | `PSUBSCRIBE` patterns must be granted literally; `acl-pubsub-default` |
+| Selectors `(...)`, `clearselectors` | Yes | |
+| `ACL GETUSER` / `LIST` canonical rules | Yes | Same rule strings as Redis |
+| `ACL LOG`, `ACL DRYRUN`, `ACL SAVE` / `LOAD`, ACL file | Yes | `--aclfile`, `--user` |
+| Disconnecting clients of deleted users / revoked channels | Yes | |
+| Categories of rCache-only commands | Yes | `@json`, `@bloom`, `@cms`, `@topk`, `@ratelimit` plus `@read`/`@write`/`@fast`/`@slow` |
 
 ## Replication and cluster
 

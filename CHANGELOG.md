@@ -8,7 +8,44 @@
   event names, classes and order of Redis 7.2, including `new`, `expired`,
   `evicted` and `keymiss`. Disabled by default at no cost.
 
+- **ACL with Redis 7.2 semantics** — the ACL was rewritten to follow Redis's
+  `acl.c`. Command categories come from Redis's command table (so `+@all`,
+  `-@dangerous`, `+@read` cover every command and subcommand), rules apply in
+  order, subcommand rules (`-command|docs`), first-arg rules (`+select|0`),
+  selectors, `%R~`/`%W~` key permissions checked per key spec, pattern-aware
+  channel permissions, `ACL GETUSER`/`LIST` with Redis's canonical rule
+  strings, `ACL LOG`, `ACL DRYRUN`, `ACL LOAD`/`SAVE` with `--aclfile`,
+  `--user`, `--acl-pubsub-default`, `--acllog-max-len` and the
+  `acl_access_denied_*` INFO counters. rCache-only commands get categories
+  (`@json`, `@bloom`, `@cms`, `@topk`, `@ratelimit`, plus read/write and
+  fast/slow). Checks run on precomputed per-user command bitmaps; a user with
+  `+@all ~* &*` (the default user) skips them entirely.
+
+### Security fixes
+- Category rules granted or denied almost nothing: `+@all` allowed no
+  commands, `allcommands -@dangerous` still allowed `CONFIG`, `DEBUG`,
+  `SHUTDOWN`, `FLUSHALL`, and `-command|docs` style rules were not
+  understood. All of these now behave as in Redis.
+- Key permissions are checked for every key of every command (and with the
+  read/write split of its key specs), in scripts, in `MULTI` (again at `EXEC`)
+  and when a blocked command is woken up; `SORT ... BY/GET` patterns require
+  read access to all keys.
+- Deleting a user (`ACL DELUSER`, `ACL LOAD`) disconnects its clients;
+  revoking channel permissions disconnects affected subscribers.
+- `requirepass` no longer bypasses the ACL: it sets the default user's
+  password, so disabling or changing the default user takes effect for
+  `AUTH`, `HELLO` and the HTTP API.
+- Clients that have not authenticated are limited to 10 arguments of up to
+  16 KB per request, as in Redis.
+
 ### Fixes
+- `AUTH` with too many arguments is a syntax error; `AUTH <password>` with no
+  password configured returns Redis's error text. `HELLO` applies only the
+  last `AUTH`/`SETNAME` option, sets the name only after authentication and
+  rejects unknown options. `RESET` returns the client to the default user.
+- `COMMAND GETKEYS` follows Redis's key extraction for `BITFIELD`,
+  `GEORADIUS*` (last `STORE` wins), `XREAD`/`XREADGROUP` (a group or consumer
+  named `STREAMS`) and `MIGRATE ... AUTH/AUTH2 ... KEYS`.
 - `CONFIG GET notify-keyspace-events` returns the normalized form (`KA` → `AK`).
 - (P)SUBSCRIBE / (P)UNSUBSCRIBE confirmations are delivered under
   `CLIENT REPLY OFF|SKIP`, also in RESP2, as in Redis 7.2.
