@@ -3,6 +3,7 @@ pub mod db;
 mod expiry;
 pub mod pause;
 mod store;
+pub mod stream;
 pub mod types;
 
 pub use db::Database;

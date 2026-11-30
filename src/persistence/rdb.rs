@@ -444,8 +444,10 @@ pub(crate) fn read_value(
                     cursor = c;
                     fields.push((k, v));
                 }
-                stream.entries.insert(StreamId { ms, seq }, fields);
+                stream.load_entry(StreamId { ms, seq }, fields);
             }
+            // The counters are not persisted: assume no entry was deleted.
+            stream.entries_added = stream.len() as u64;
 
             // Read consumer groups
             let (group_count, c) = read_bounded_count(data, cursor, "stream groups")?;

@@ -103,6 +103,53 @@ fn state_snapshot(db: &Database, key: &Bytes) -> Vec<Vec<Bytes>> {
     out
 }
 
+/// XADD/XTRIM as Redis propagates them: the ID actually generated replaces
+/// `*`/`ms-*`, and an approximate trim (`~`, possibly with `LIMIT`) becomes
+/// an exact `MAXLEN = <resulting length>`, since how much `~` trims depends
+/// on the node layout at the time.
+fn stream_trim_entry(args: &[Bytes], added_id: Option<&Bytes>, db: &Database) -> Vec<Bytes> {
+    let key = &args[1];
+    let mut out = vec![args[0].clone(), key.clone()];
+    let mut trim: Option<(Bytes, Bytes, bool)> = None;
+    let mut i = 2;
+    while i < args.len() {
+        if added_id.is_some() && args[i].as_ref() == b"*" {
+            break;
+        }
+        match upper(&args[i]).as_str() {
+            "NOMKSTREAM" if added_id.is_some() => out.push(args[i].clone()),
+            "MAXLEN" | "MINID" if i + 1 < args.len() => {
+                let mut j = i + 1;
+                let approx = args[j].as_ref() == b"~";
+                if (approx || args[j].as_ref() == b"=") && j + 1 < args.len() {
+                    j += 1;
+                }
+                trim = Some((args[i].clone(), args[j].clone(), approx));
+                i = j;
+            }
+            "LIMIT" if i + 1 < args.len() => i += 1,
+            _ => break,
+        }
+        i += 1;
+    }
+    if let Some((strategy, threshold, approx)) = trim {
+        if approx {
+            let len = match db.peek(key) {
+                Some(crate::storage::RedisObject::Stream(s)) => s.len(),
+                _ => 0,
+            };
+            out.extend([b("MAXLEN"), b("="), Bytes::from(len.to_string())]);
+        } else {
+            out.extend([strategy, b("="), threshold]);
+        }
+    }
+    if let Some(id) = added_id {
+        out.push(id.clone());
+        out.extend_from_slice(args.get(i + 1..).unwrap_or_default());
+    }
+    out
+}
+
 fn has_expiry_option(args: &[Bytes], from: usize) -> bool {
     args.iter()
         .skip(from)
@@ -241,6 +288,13 @@ pub fn aof_entries(
             }
         }
 
+        // Auto-generated IDs and approximate trims are not deterministic.
+        "XADD" => match result {
+            RespValue::BulkString(id) => vec![stream_trim_entry(args, Some(id), db)],
+            _ => Vec::new(),
+        },
+        "XTRIM" => vec![stream_trim_entry(args, None, db)],
+
         // Only write when storing their result.
         "SORT" | "GEORADIUS" | "GEORADIUSBYMEMBER" => {
             if args
@@ -351,6 +405,68 @@ mod tests {
         );
         assert_eq!(e[0], args(&["RESTORE", "k", "0", "payload", "REPLACE"]));
         assert_eq!(e[1], args(&["PERSIST", "k"]));
+    }
+
+    fn stream_db(len: u64) -> Database {
+        let mut db = Database::new();
+        let mut s = crate::storage::types::StreamData::new();
+        for ms in 1..=len {
+            s.append(
+                crate::storage::types::StreamId { ms, seq: 0 },
+                vec![(Bytes::from("f"), Bytes::from("v"))],
+            )
+            .unwrap();
+        }
+        db.set(Bytes::from("x"), RedisObject::Stream(s));
+        db
+    }
+
+    #[test]
+    fn xadd_logs_generated_id_and_exact_trim() {
+        let db = stream_db(3);
+        let id = RespValue::bulk_string(Bytes::from("3-0"));
+        let e = aof_entries(
+            "XADD",
+            &args(&["XADD", "x", "MAXLEN", "~", "1", "LIMIT", "5", "*", "f", "v"]),
+            &id,
+            &db,
+        );
+        assert_eq!(
+            e,
+            vec![args(&["XADD", "x", "MAXLEN", "=", "3", "3-0", "f", "v"])]
+        );
+        let e = aof_entries(
+            "XADD",
+            &args(&["XADD", "x", "NOMKSTREAM", "MINID", "2", "3-*", "f", "v"]),
+            &id,
+            &db,
+        );
+        assert_eq!(
+            e,
+            vec![args(&[
+                "XADD",
+                "x",
+                "NOMKSTREAM",
+                "MINID",
+                "=",
+                "2",
+                "3-0",
+                "f",
+                "v"
+            ])]
+        );
+    }
+
+    #[test]
+    fn approximate_xtrim_is_logged_as_exact_length() {
+        let db = stream_db(2);
+        let e = aof_entries(
+            "XTRIM",
+            &args(&["XTRIM", "x", "MINID", "~", "9"]),
+            &RespValue::integer(0),
+            &db,
+        );
+        assert_eq!(e, vec![args(&["XTRIM", "x", "MAXLEN", "=", "2"])]);
     }
 
     #[test]

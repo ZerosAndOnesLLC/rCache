@@ -269,13 +269,13 @@ impl CommandRegistry {
         self.register("XDEL", super::stream::cmd_xdel, -3);
         self.register("XTRIM", super::stream::cmd_xtrim, -4);
         self.register("XREAD", super::stream::cmd_xread, -4);
-        self.register("XINFO", super::stream::cmd_xinfo, -3);
+        self.register("XINFO", super::stream::cmd_xinfo, -2);
         self.register("XGROUP", super::stream::cmd_xgroup, -2);
         self.register("XREADGROUP", super::stream::cmd_xreadgroup, -7);
         self.register("XACK", super::stream::cmd_xack, -4);
         self.register("XPENDING", super::stream::cmd_xpending, -3);
         self.register("XCLAIM", super::stream::cmd_xclaim, -6);
-        self.register("XAUTOCLAIM", super::stream::cmd_xautoclaim, -7);
+        self.register("XAUTOCLAIM", super::stream::cmd_xautoclaim, -6);
 
         // === Blocking list ops (non-blocking stubs) ===
         self.register("BLPOP", super::list::cmd_blpop, -3);
@@ -359,12 +359,12 @@ impl CommandRegistry {
         self.register("RPOPLPUSH", super::list::cmd_rpoplpush, 3);
         self.register("BRPOPLPUSH", super::list::cmd_brpoplpush, 4);
         self.register("HSTRLEN", super::hash::cmd_hstrlen, 3);
-        self.register("GEORADIUS", super::stubs::cmd_georadius, -6);
-        self.register("GEORADIUSBYMEMBER", super::stubs::cmd_georadiusbymember, -5);
-        self.register("GEORADIUS_RO", super::stubs::cmd_georadius, -6);
+        self.register("GEORADIUS", super::geo::cmd_georadius, -6);
+        self.register("GEORADIUSBYMEMBER", super::geo::cmd_georadiusbymember, -5);
+        self.register("GEORADIUS_RO", super::geo::cmd_georadius_ro, -6);
         self.register(
             "GEORADIUSBYMEMBER_RO",
-            super::stubs::cmd_georadiusbymember,
+            super::geo::cmd_georadiusbymember_ro,
             -5,
         );
 
