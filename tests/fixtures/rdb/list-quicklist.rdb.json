@@ -1,0 +1,16 @@
+{
+"0": {
+"6c697374": {
+"type": "list",
+"value": [
+"37"
+],
+"has_ttl": false
+},
+"78": {
+"type": "string",
+"value": "37",
+"has_ttl": false
+}
+}
+}
