@@ -701,6 +701,9 @@ impl Connection {
 
         let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
 
+        // Clients woken by the previous command are served first.
+        self.state.blocking.wait_for_served().await;
+
         // Handle QUIT
         if cmd_name == "QUIT" {
             // Reply, then close; commands pipelined after QUIT are not run.

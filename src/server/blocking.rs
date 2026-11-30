@@ -8,7 +8,7 @@
 //! `Notify` permits, so a write landing between the attempt and the wait is
 //! never missed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -53,14 +53,52 @@ struct Inner {
     /// when the key is deleted (XREADGROUP: "blocked on nokey").
     by_key: HashMap<(usize, Bytes), Vec<(u64, bool)>>,
     clients: HashMap<u64, Arc<Waiter>>,
+    /// Clients woken by a key change whose retry has not finished yet. Other
+    /// clients' commands wait until this is empty, so blocked clients are
+    /// served before anything else runs (Redis serves them right after the
+    /// command that readied their keys).
+    serving: HashSet<u64>,
 }
 
-#[derive(Default)]
 pub struct BlockingRegistry {
     inner: Mutex<Inner>,
+    /// Number of clients in `serving`, observable without the lock.
+    serving_count: tokio::sync::watch::Sender<usize>,
 }
 
+impl Default for BlockingRegistry {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            serving_count: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+/// Longest a command waits for woken blocked clients to be served; a safety
+/// net only, as a woken client normally retries within microseconds.
+const SERVE_WAIT_LIMIT: Duration = Duration::from_secs(1);
+
 impl BlockingRegistry {
+    fn publish_serving(&self, inner: &Inner) {
+        let n = inner.serving.len();
+        self.serving_count.send_if_modified(|c| {
+            let changed = *c != n;
+            *c = n;
+            changed
+        });
+    }
+
+    /// Wait until no woken blocked client is still waiting for its turn.
+    /// Called before each top-level command of every client.
+    pub async fn wait_for_served(&self) {
+        if *self.serving_count.borrow() == 0 {
+            return;
+        }
+        let mut rx = self.serving_count.subscribe();
+        let _ = tokio::time::timeout(SERVE_WAIT_LIMIT, rx.wait_for(|n| *n == 0)).await;
+    }
+
     pub fn register(
         &self,
         client_id: u64,
@@ -87,6 +125,12 @@ impl BlockingRegistry {
 
     pub fn unregister(&self, client_id: u64, db: usize, keys: &[Bytes]) {
         if let Ok(mut inner) = self.inner.lock() {
+            // Leaving while holding a turn (timeout, kill, disconnect): hand
+            // it to the next client in line so the key is not left unserved.
+            if inner.serving.contains(&client_id) {
+                Self::wake_next(&mut inner, client_id, db, keys);
+                inner.serving.remove(&client_id);
+            }
             for key in keys {
                 let k = (db, key.clone());
                 if let Some(ids) = inner.by_key.get_mut(&k) {
@@ -97,6 +141,7 @@ impl BlockingRegistry {
                 }
             }
             inner.clients.remove(&client_id);
+            self.publish_serving(&inner);
         }
     }
 
@@ -104,20 +149,32 @@ impl BlockingRegistry {
     /// served one at a time in arrival order (like Redis); each passes the
     /// turn on with [`pass_on`](Self::pass_on) after its attempt.
     pub fn signal(&self, ready: &[(usize, Bytes)]) {
-        let Ok(inner) = self.inner.lock() else { return };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         for k in ready {
-            if let Some((id, _)) = inner.by_key.get(k).and_then(|w| w.first())
-                && let Some(w) = inner.clients.get(id)
+            if let Some(&(id, _)) = inner.by_key.get(k).and_then(|w| w.first())
+                && let Some(w) = inner.clients.get(&id)
             {
                 w.notify.notify_one();
+                inner.serving.insert(id);
             }
         }
+        self.publish_serving(&inner);
     }
 
     /// After `client_id`'s attempt, wake the next client queued behind it on
     /// each of `keys`, so every waiter gets a turn in order.
     pub fn pass_on(&self, client_id: u64, db: usize, keys: &[Bytes]) {
-        let Ok(inner) = self.inner.lock() else { return };
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        Self::wake_next(&mut inner, client_id, db, keys);
+        inner.serving.remove(&client_id);
+        self.publish_serving(&inner);
+    }
+
+    fn wake_next(inner: &mut Inner, client_id: u64, db: usize, keys: &[Bytes]) {
         for key in keys {
             let Some(waiters) = inner.by_key.get(&(db, key.clone())) else {
                 continue;
@@ -127,8 +184,11 @@ impl BlockingRegistry {
                 .skip_while(|(id, _)| *id != client_id)
                 .nth(1)
                 .map(|(id, _)| *id);
-            if let Some(w) = next.and_then(|id| inner.clients.get(&id)) {
+            if let Some(id) = next
+                && let Some(w) = inner.clients.get(&id)
+            {
                 w.notify.notify_one();
+                inner.serving.insert(id);
             }
         }
     }
