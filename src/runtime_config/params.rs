@@ -213,7 +213,7 @@ pub(super) static PARAMS: &[Param] = &[
     Param { name: "supervised", alias: None, kind: Kind::Enum(&["upstart", "systemd", "auto", "no"]), flags: IMMUTABLE, default: "no" },
     Param { name: "syslog-enabled", alias: None, kind: Kind::Bool, flags: IMMUTABLE, default: "no" },
     Param { name: "syslog-facility", alias: None, kind: Kind::Enum(&["user", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7"]), flags: IMMUTABLE, default: "local0" },
-    Param { name: "syslog-ident", alias: None, kind: Kind::Str, flags: IMMUTABLE, default: "valkey" },
+    Param { name: "syslog-ident", alias: None, kind: Kind::Str, flags: IMMUTABLE, default: "rcache" },
     Param { name: "tcp-backlog", alias: None, kind: Kind::Int(0, 2147483647), flags: IMMUTABLE, default: "511" },
     Param { name: "tcp-keepalive", alias: None, kind: Kind::Int(0, 2147483647), flags: NONE, default: "300" },
     Param { name: "timeout", alias: None, kind: Kind::Int(0, 2147483647), flags: NONE, default: "0" },

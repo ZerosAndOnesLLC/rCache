@@ -58,14 +58,17 @@ pub const REDIS_COMPAT_VERSION: &str = "7.2.4";
 /// Valkey release whose behaviour rCache follows.
 pub const VALKEY_COMPAT_VERSION: &str = "9.2.1";
 
-/// Name and version rCache gives in HELLO and LOLWUT: Valkey's, or with
-/// `extended-redis-compatibility yes` Redis's (as Valkey does). rCache
-/// identifies itself in INFO (`server_name`, `rcache_version`).
+/// Name and version rCache gives in HELLO and LOLWUT: `rcache` with the
+/// Valkey version it matches, or with `extended-redis-compatibility yes`
+/// Redis's (as Valkey does for old clients). INFO also reports
+/// `server_name` and `rcache_version`.
 pub fn wire_identity() -> (&'static str, &'static str) {
     if redis_compat() {
         ("redis", REDIS_COMPAT_VERSION)
     } else {
-        ("valkey", VALKEY_COMPAT_VERSION)
+        // rCache's own name, with the Valkey release whose behaviour it
+        // matches as the version (clients gate features on the version).
+        ("rcache", VALKEY_COMPAT_VERSION)
     }
 }
 
