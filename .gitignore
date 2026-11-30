@@ -25,3 +25,8 @@ target
 
 /target
 /_site
+
+# Server data files written when rcache runs from the repo directory
+/dump.rdb
+/appendonly.aof
+/appendonlydir/

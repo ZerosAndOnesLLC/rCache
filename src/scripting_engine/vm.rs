@@ -14,8 +14,13 @@ use super::convert::{as_number, error_message, error_table, number_arg};
 const SCRIPT_MEMORY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Version reported to scripts as `redis.REDIS_VERSION`.
-const REDIS_VERSION: &str = "7.2.0";
-const REDIS_VERSION_NUM: i64 = 0x0007_0200;
+const REDIS_VERSION: &str = "7.2.4";
+const REDIS_VERSION_NUM: i64 = 0x0007_0204;
+/// Valkey release whose behaviour rCache follows (`server.VALKEY_VERSION`).
+const VALKEY_VERSION: &str = "9.2.1";
+const VALKEY_VERSION_NUM: i64 = 0x0009_0201;
+/// `server.SERVER_NAME`.
+const SERVER_NAME: &str = "rcache";
 
 /// Chunk name of the sandbox prelude; frames from it are skipped when
 /// reporting where an error happened.
@@ -157,6 +162,9 @@ fn natives(lua: &Lua, hook: Arc<HookCtl>, is_functions: bool) -> mlua::Result<Ta
     let n = lua.create_table()?;
     n.raw_set("version", REDIS_VERSION)?;
     n.raw_set("version_num", REDIS_VERSION_NUM)?;
+    n.raw_set("valkey_version", VALKEY_VERSION)?;
+    n.raw_set("valkey_version_num", VALKEY_VERSION_NUM)?;
+    n.raw_set("server_name", SERVER_NAME)?;
     n.raw_set(
         "error_table",
         lua.create_function(|lua, s: mlua::LuaString| error_table(lua, &s.to_string_lossy()))?,

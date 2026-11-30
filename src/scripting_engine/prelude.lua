@@ -122,6 +122,9 @@ local function add_common(t)
     t.LOG_WARNING = 3
     t.REDIS_VERSION = N.version
     t.REDIS_VERSION_NUM = N.version_num
+    t.VALKEY_VERSION = N.valkey_version
+    t.VALKEY_VERSION_NUM = N.valkey_version_num
+    t.SERVER_NAME = N.server_name
 end
 add_common(redis)
 redis.REPL_NONE = 0
@@ -135,6 +138,8 @@ if not is_functions then
     redis.replicate_commands = function() return true end
 end
 G.redis = redis
+-- Valkey's name for the same API table.
+G.server = redis
 
 math.random = N.random
 math.randomseed = N.randomseed
@@ -266,7 +271,7 @@ if is_functions then
     end
     add_common(load_api)
     error_on_missing(load_api)
-    local load_env = error_on_missing({redis = load_api})
+    local load_env = error_on_missing({redis = load_api, server = load_api})
     deep_protect(load_env)
 
     -- The environment table every library function sees. Its __index is

@@ -12,7 +12,9 @@ if [ ! -d "$TREE/tests" ]; then
   mkdir -p "$TREE/src"
   cp -r "$REDIS_SRC/tests" "$TREE/tests"
   ln -sf "$HERE/redis-server-wrapper.py" "$TREE/src/redis-server"
-  for b in redis-cli redis-benchmark redis-check-aof redis-check-rdb; do
+  ln -sf "$HERE/redis-server-wrapper.py" "$TREE/src/valkey-server"
+  for b in redis-cli redis-benchmark redis-check-aof redis-check-rdb \
+           valkey-cli valkey-benchmark valkey-check-aof valkey-check-rdb; do
     [ -x "$REDIS_SRC/src/$b" ] && ln -sf "$REDIS_SRC/src/$b" "$TREE/src/$b"
   done
 fi
@@ -27,3 +29,7 @@ LOG=$WORK/harness-$(echo "$1" | tr / _).log
   --timeout "${TTMO:-60}" --tags "$DENY" --baseport $((30000 + (RANDOM % 800) * 32)) --dont-clean) \
   2>&1 | strip_ansi > "$LOG"
 summarize "$1" "$LOG"
+# Same columns as run-suite.sh's summary.tsv (crash/seconds not tracked here).
+printf "%s\t%s\t%s\t%s\t0\t0\tno\t0\t%s\n" "$1" "$(grep -c '^\[ok\]' "$LOG")" \
+  "$(grep -c '^\[err\]' "$LOG")" "$(grep -c '^\[exception\]' "$LOG")" \
+  "$(grep -c '^\[TIMEOUT\]' "$LOG")" >> "$WORK/harness-summary.tsv"

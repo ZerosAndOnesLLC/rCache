@@ -1,0 +1,100 @@
+name: Valkey test suite
+
+# Runs the Valkey Tcl test suite against rCache on the self-hosted runners and
+# fails on regressions against scripts/redis-suite/valkey-baseline.tsv.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  VALKEY_VERSION: "9.2.1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  valkey-suite:
+    name: Valkey suite
+    # Self-hosted runners execute PR code: never run for pull requests from
+    # forks (this repository is public).
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux, zo-local]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check runner tools
+        run: |
+          missing=""
+          for t in tclsh make gcc curl python3; do
+            command -v "$t" >/dev/null || missing="$missing $t"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing on this runner:$missing (e.g. apt install tcl build-essential curl python3)"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rCache
+        run: cargo build --release --locked
+
+      - name: Build Valkey (cached per runner)
+        id: valkey
+        run: |
+          root="$HOME/.cache/rcache-ci/valkey"
+          src="$root/valkey-$VALKEY_VERSION"
+          mkdir -p "$root"
+          # One build per runner machine, even with concurrent jobs.
+          exec 9>"$root/.lock"
+          flock 9
+          if [ ! -x "$src/src/valkey-server" ] || [ ! -x "$src/src/valkey-cli" ]; then
+            rm -rf "$src"
+            curl -fsSL "https://github.com/valkey-io/valkey/archive/refs/tags/$VALKEY_VERSION.tar.gz" \
+              | tar xz -C "$root"
+            make -C "$src" -j"$(nproc)" >"$root/build-$VALKEY_VERSION.log" 2>&1 \
+              || { tail -50 "$root/build-$VALKEY_VERSION.log"; exit 1; }
+          fi
+          echo "src=$src" >> "$GITHUB_OUTPUT"
+
+      - name: Run suite
+        env:
+          REDIS_SRC: ${{ steps.valkey.outputs.src }}
+          RCACHE_BIN: ${{ github.workspace }}/target/release/rcache
+          WORK: ${{ runner.temp }}/valkey-suite
+        run: |
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          scripts/redis-suite/run-suite.sh
+          # Units the harness must start itself (ACL, auth).
+          for u in unit/acl unit/acl-v2 unit/auth; do
+            scripts/redis-suite/harness.sh "$u"
+          done
+
+      - name: Compare with baseline
+        env:
+          WORK: ${{ runner.temp }}/valkey-suite
+        run: |
+          python3 scripts/redis-suite/compare.py scripts/redis-suite/valkey-baseline.tsv \
+            "$WORK/summary.tsv" "$WORK/harness-summary.tsv" | tee "$WORK/compare.txt"
+          {
+            echo '## Valkey test suite'
+            echo '```'
+            cat "$WORK/compare.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: valkey-suite-logs
+          path: |
+            ${{ runner.temp }}/valkey-suite/*.tsv
+            ${{ runner.temp }}/valkey-suite/*.log
+            ${{ runner.temp }}/valkey-suite/compare.txt
+          retention-days: 14
