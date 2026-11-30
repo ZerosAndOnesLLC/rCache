@@ -33,7 +33,16 @@ pub fn cmd_scan(ctx: &mut CommandContext) -> RespValue {
             "TYPE" => {
                 i += 1;
                 if i < ctx.args.len() {
-                    type_filter = Some(String::from_utf8_lossy(&ctx.args[i]).to_string());
+                    let name = String::from_utf8_lossy(&ctx.args[i]).to_string();
+                    // Valkey's object type names (getObjectTypeByName), plus
+                    // rCache's JSON documents.
+                    const TYPES: &[&str] = &[
+                        "string", "list", "set", "zset", "hash", "stream", "pathhash", "json",
+                    ];
+                    if !TYPES.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                        return RespValue::error(format!("ERR unknown type name '{name}'"));
+                    }
+                    type_filter = Some(name);
                 }
             }
             _ => {}
@@ -234,7 +243,7 @@ fn cursor_hash(b: &[u8]) -> u64 {
 /// to continue from (0 when done). Like Redis' SSCAN/HSCAN/ZSCAN, every
 /// element present for the whole iteration is returned at least once even
 /// if others are added or removed in between. MATCH filters after selection.
-fn scan_collection<'a, T>(
+pub(crate) fn scan_collection<'a, T>(
     items: impl Iterator<Item = (&'a Bytes, T)>,
     cursor: usize,
     count: usize,

@@ -10,6 +10,7 @@ mod json;
 mod keys;
 mod list;
 pub(crate) mod parse;
+mod path_hash;
 mod persistence_cmds;
 mod probabilistic;
 mod pubsub;

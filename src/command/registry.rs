@@ -275,6 +275,20 @@ impl CommandRegistry {
         self.register("HINCRBYFLOAT", super::hash::cmd_hincrbyfloat, 4);
         self.register("HRANDFIELD", super::hash::cmd_hrandfield, -2);
 
+        // === Path hash commands (Valkey 9.2) ===
+        self.register("PHSET", super::path_hash::cmd_phset, -7);
+        self.register("PHMSET", super::path_hash::cmd_phmset, -7);
+        self.register("PHGET", super::path_hash::cmd_phget, -4);
+        self.register("PHMGET", super::path_hash::cmd_phmget, -6);
+        self.register("PHGETALL", super::path_hash::cmd_phgetall, 3);
+        self.register("PHDEL", super::path_hash::cmd_phdel, -3);
+        self.register("PHPATHEXISTS", super::path_hash::cmd_phpathexists, 3);
+        self.register("PHPATHDEL", super::path_hash::cmd_phpathdel, -3);
+        self.register("PHPATHCOUNT", super::path_hash::cmd_phpathcount, -2);
+        self.register("PHPATHSCAN", super::path_hash::cmd_phpathscan, -3);
+        self.register("PHPREFIXES", super::path_hash::cmd_phprefixes, -3);
+        self.register("PHSCAN", super::path_hash::cmd_phscan, -4);
+
         // === Sorted set commands ===
         self.register("ZADD", super::sorted_set::cmd_zadd, -4);
         self.register("ZREM", super::sorted_set::cmd_zrem, -3);

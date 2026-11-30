@@ -2922,6 +2922,19 @@ fn compute_key_version(db: &mut crate::storage::Database, key: &Bytes) -> Option
             let s = serde_json::to_string(v).unwrap_or_default();
             s.hash(&mut hasher);
         }
+        crate::storage::RedisObject::PathHash(tree) => {
+            7u8.hash(&mut hasher);
+            tree.path_count().hash(&mut hasher);
+            for (path, payload) in tree.iter() {
+                path.hash(&mut hasher);
+                let mut entries: Vec<(&Bytes, &Bytes)> = payload.iter().collect();
+                entries.sort_by_key(|(k, _)| *k);
+                for (k, v) in entries {
+                    k.hash(&mut hasher);
+                    v.hash(&mut hasher);
+                }
+            }
+        }
     }
 
     Some(hasher.finish())

@@ -20,6 +20,7 @@ use crate::storage::types::{
     ConsumerData, ConsumerGroup, INVALID_ENTRIES_READ, PendingEntry, RedisObject, SortedSetData,
     StreamData, StreamId, StreamNode,
 };
+use crate::storage::{HashValue, PathHashValue};
 
 /// RDB format version written by this implementation (Redis 7.2).
 pub const RDB_VERSION: u16 = 11;
@@ -46,6 +47,16 @@ pub const RDB_TYPE_LIST_QUICKLIST_2: u8 = 18;
 pub const RDB_TYPE_STREAM_LISTPACKS_2: u8 = 19;
 pub const RDB_TYPE_SET_LISTPACK: u8 = 20;
 pub const RDB_TYPE_STREAM_LISTPACKS_3: u8 = 21;
+/// Valkey 9.2 path hash (RDB 81): path count, then per path its name, field
+/// count and field/value strings.
+pub const RDB_TYPE_PATH_HASH: u8 = 23;
+
+/// First RDB version that can hold a path hash (Valkey 9.2). Values of that
+/// type are dumped with this version, and snapshots holding one use it
+/// (with Valkey's `VALKEY` magic).
+pub const RDB_VERSION_PATH_HASH: u16 = 81;
+/// Valkey's own RDB versions (9.0 and later) that this codec reads.
+pub const VALKEY_RDB_VERSIONS: std::ops::RangeInclusive<u16> = 80..=RDB_VERSION_PATH_HASH;
 
 /// rCache-private value type for JSON documents (RedisJSON-like `JSON.*`
 /// commands). Redis assigns types 0–21 (7.4 adds 22–25 for hashes with field
@@ -57,7 +68,7 @@ pub const RCACHE_TYPE_JSON: u8 = 200;
 
 /// True when `t` is a value type this codec can decode.
 pub fn is_object_type(t: u8) -> bool {
-    matches!(t, 0..=7 | 9..=21 | RCACHE_TYPE_JSON)
+    matches!(t, 0..=7 | 9..=21 | RDB_TYPE_PATH_HASH | RCACHE_TYPE_JSON)
 }
 
 const RDB_ENCVAL: u8 = 3;
@@ -388,6 +399,7 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
         RDB_TYPE_STREAM_LISTPACKS | RDB_TYPE_STREAM_LISTPACKS_2 | RDB_TYPE_STREAM_LISTPACKS_3 => {
             return read_stream(r, rdbtype).map(|s| Some(RedisObject::Stream(s)));
         }
+        RDB_TYPE_PATH_HASH => return read_path_hash(r),
         RCACHE_TYPE_JSON => {
             let text = r.string()?;
             let value: serde_json::Value =
@@ -407,6 +419,32 @@ pub fn read_object(r: &mut Reader<'_>, rdbtype: u8) -> io::Result<Option<RedisOb
         _ => false,
     };
     Ok((!empty).then_some(obj))
+}
+
+/// A path hash body (`RDB_TYPE_PATH_HASH`). Duplicate paths or fields and
+/// empty payloads are corrupt, as in Valkey; no paths is an empty key.
+fn read_path_hash(r: &mut Reader<'_>) -> io::Result<Option<RedisObject>> {
+    let paths = r.length()?;
+    let mut tree = PathHashValue::new();
+    for _ in 0..paths {
+        let path = r.string()?;
+        let fields = r.length()?;
+        if fields == 0 {
+            return Err(invalid("Path hash path with empty payload"));
+        }
+        let mut payload = HashValue::new();
+        for _ in 0..fields {
+            let field = r.string()?;
+            let value = r.string()?;
+            if payload.insert(field, value).is_some() {
+                return Err(invalid("Duplicate pathhash payload field"));
+            }
+        }
+        if !tree.insert_payload(path, payload) {
+            return Err(invalid("Duplicate pathhash path"));
+        }
+    }
+    Ok((!tree.is_empty()).then_some(RedisObject::PathHash(tree)))
 }
 
 fn hash_from_pairs(pairs: Vec<(Bytes, Bytes)>) -> io::Result<RedisObject> {
@@ -778,6 +816,7 @@ fn object_type_with(value: &RedisObject) -> u8 {
         }
         RedisObject::Stream(_) => RDB_TYPE_STREAM_LISTPACKS_3,
         RedisObject::Json(_) => RCACHE_TYPE_JSON,
+        RedisObject::PathHash(_) => RDB_TYPE_PATH_HASH,
     }
 }
 
@@ -1022,6 +1061,17 @@ fn write_object(buf: &mut Vec<u8>, value: &RedisObject, t: u8, limits: &Limits) 
         RedisObject::Json(v) => {
             let text = serde_json::to_vec(v).map_err(|e| invalid(e.to_string()))?;
             write_string(buf, &text);
+        }
+        RedisObject::PathHash(tree) => {
+            write_len(buf, tree.path_count() as u64);
+            for (path, payload) in tree.iter() {
+                write_string(buf, path);
+                write_len(buf, payload.len() as u64);
+                for (f, v) in payload {
+                    write_string(buf, f);
+                    write_string(buf, v);
+                }
+            }
         }
     }
     Ok(())

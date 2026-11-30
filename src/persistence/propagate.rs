@@ -38,6 +38,8 @@ pub fn is_write_command(cmd: &str) -> bool {
             | "SADD" | "SREM" | "SPOP" | "SMOVE" | "SDIFFSTORE" | "SINTERSTORE" | "SUNIONSTORE"
             // hashes
             | "HSET" | "HMSET" | "HSETNX" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT"
+            // path hashes
+            | "PHSET" | "PHMSET" | "PHDEL" | "PHPATHDEL"
             // sorted sets
             | "ZADD" | "ZREM" | "ZINCRBY" | "ZPOPMIN" | "ZPOPMAX" | "ZMPOP" | "BZPOPMIN"
             | "BZPOPMAX" | "BZMPOP" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE"
