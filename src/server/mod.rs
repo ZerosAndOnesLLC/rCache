@@ -5,7 +5,9 @@ pub(crate) mod blocking;
 mod client_filter;
 pub(crate) mod clients;
 mod connection;
+pub(crate) mod eventloop;
 pub(crate) mod info;
+mod latency_hist;
 pub(crate) mod listener;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
@@ -42,6 +44,8 @@ pub struct LatencyStats {
     pub failed: u64,
     /// Calls refused before running (INFO commandstats rejected_calls).
     pub rejected: u64,
+    /// Latency distribution (INFO latencystats), while latency-tracking is on.
+    pub histogram: latency_hist::Histogram,
 }
 
 /// A named namespace containing its own store.
@@ -173,15 +177,37 @@ impl SharedState {
         ] {
             counter.store(0, Ordering::Relaxed);
         }
+        eventloop::reset();
         self.store.lock().await.reset_stats();
     }
 
     /// Count an error reply under its prefix (`ERR`, `WRONGTYPE`, ...).
     pub fn record_error(&self, msg: &str) {
+        self.record_error_from(msg, false);
+    }
+
+    /// Count an error reply; `custom` marks an error a script made up
+    /// (`server.error_reply`), whose codes are arbitrary: once 128 codes are
+    /// tracked, new custom ones are counted as `ERRORSTATS_OVERFLOW` so the
+    /// table can't grow without bound (as in Valkey).
+    pub fn record_error_from(&self, msg: &str, custom: bool) {
+        const ERRORSTATS_LIMIT: usize = 128;
         self.total_error_replies.fetch_add(1, Ordering::Relaxed);
-        let prefix = msg.split(' ').next().unwrap_or("ERR").to_string();
+        // The code is the first word (at most 32 bytes), else ERR.
+        let head = &msg[..msg.len().min(32)];
+        let prefix = head.split_once(' ').map_or("ERR", |(code, _)| code);
         if let Ok(mut stats) = self.error_stats.lock() {
-            *stats.entry(prefix).or_default() += 1;
+            let key = if custom && stats.len() >= ERRORSTATS_LIMIT && !stats.contains_key(prefix) {
+                "ERRORSTATS_OVERFLOW"
+            } else {
+                prefix
+            };
+            match stats.get_mut(key) {
+                Some(n) => *n += 1,
+                None => {
+                    stats.insert(key.to_string(), 1);
+                }
+            }
         }
     }
 }
@@ -315,6 +341,7 @@ impl Server {
                 let hz = crate::runtime_config::get().int("hz").clamp(1, 500) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
                 let mut store = expire_state.store.lock().await;
+                let tick = Instant::now();
                 manager.run_cycle(&mut store);
                 // Evict in the background too, so memory goes back under
                 // maxmemory without waiting for a command (e.g. after a
@@ -335,6 +362,7 @@ impl Server {
                     let removed = aof_log::drain_removed(&mut store);
                     aof_log::append(&expire_state, &removed, false).await;
                 }
+                eventloop::cron(tick);
             }
         });
 
@@ -345,7 +373,14 @@ impl Server {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             loop {
                 tick.tick().await;
+                let start = Instant::now();
                 cron_state.clients.cron();
+                eventloop::cron(start);
+                eventloop::sample(
+                    cron_state.commands_processed.load(Ordering::Relaxed),
+                    clients::NET_INPUT_BYTES.load(Ordering::Relaxed),
+                    clients::NET_OUTPUT_BYTES.load(Ordering::Relaxed),
+                );
             }
         });
 

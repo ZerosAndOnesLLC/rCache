@@ -34,7 +34,8 @@ fn bind_reusing(
     port: u16,
     existing: &HashMap<SocketAddr, StdListener>,
 ) -> std::io::Result<Vec<StdListener>> {
-    if port == 0 {
+    // Port 0 or an empty bind list: no TCP listener (as in Valkey).
+    if port == 0 || bind.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -42,6 +43,12 @@ fn bind_reusing(
         let (optional, host) = match entry.strip_prefix('-') {
             Some(h) => (true, h),
             None => (false, entry),
+        };
+        // `*` is every IPv4 address, `::*` every IPv6 address.
+        let host = match host {
+            "*" => "0.0.0.0",
+            "::*" => "::",
+            other => other,
         };
         let addr: SocketAddr = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port),

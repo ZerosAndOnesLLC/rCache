@@ -249,7 +249,9 @@ fn call_command(
 ) -> Result<RespValue, String> {
     use super::stats::{self, Outcome};
     let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
-    let known = command_arity(&name).is_some().then_some(name.as_str());
+    // Counted under the full name, e.g. `xgroup|createconsumer`.
+    let full_name = crate::command::command_info::full_name(&args);
+    let known = command_arity(&name).is_some().then_some(full_name.as_str());
     // MONITOR shows commands scripts run as `[db lua]`, once they ran.
     let monitor_line = stats::monitoring()
         .then(|| crate::server::monitor::format_line(&name, state.db, "lua", &args))

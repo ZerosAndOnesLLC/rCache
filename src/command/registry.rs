@@ -5,6 +5,11 @@ use std::time::Instant;
 use crate::protocol::RespValue;
 use crate::storage::Store;
 
+thread_local! {
+    /// Set by `execute` when it refuses a command (see `take_rejection`).
+    static REJECTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Context passed to command handlers.
 pub struct CommandContext<'a> {
     pub store: &'a mut Store,
@@ -95,7 +100,16 @@ impl CommandRegistry {
     }
 
     pub fn execute(&self, ctx: &mut CommandContext) -> RespValue {
-        match self.lookup(&ctx.args) {
+        let found = self.lookup(&ctx.args);
+        if found.is_err() {
+            let unknown = ctx.args.first().is_none_or(|n| {
+                !self
+                    .commands
+                    .contains_key(&String::from_utf8_lossy(n).to_uppercase())
+            });
+            REJECTION.with(|r| r.set(Some(unknown)));
+        }
+        match found {
             Ok(entry) => {
                 // Key misses of write commands emit no `keymiss` (only
                 // checked while that event class is enabled).
@@ -112,6 +126,13 @@ impl CommandRegistry {
             }
             Err(e) => e,
         }
+    }
+
+    /// Why the last `execute` on this thread refused its command without
+    /// running it: `Some(true)` unknown command, `Some(false)` wrong number
+    /// of arguments (Valkey's rejected calls). Cleared by reading.
+    pub fn take_rejection() -> Option<bool> {
+        REJECTION.with(|r| r.take())
     }
 
     /// Check that a command exists and has a valid number of arguments,

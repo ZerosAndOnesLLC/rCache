@@ -149,6 +149,12 @@ pub struct Connection {
     suppress_reply: bool,
     /// The current command was refused before running (rejected_calls).
     rejected: bool,
+    /// The current command does not exist (no INFO commandstats entry).
+    unknown_cmd: bool,
+    /// The current command was queued in a transaction.
+    queued_cmd: bool,
+    /// Commands EXEC ran: (full name, µs, failed), for INFO commandstats.
+    exec_stats: Vec<(String, u64, bool)>,
     /// Statistics from commands the current command's scripts ran.
     script_stats: Vec<(
         crate::scripting_engine::stats::ScriptStats,
@@ -236,23 +242,11 @@ fn valid_client_name(name: &str) -> bool {
     name.bytes().all(|b| (b'!'..=b'~').contains(&b))
 }
 
-/// The command name as Redis shows it in CLIENT LIST `cmd=`: lowercase, with
-/// the subcommand for container commands (`client|list`).
+/// The command name as Valkey shows it in CLIENT LIST `cmd=` and INFO
+/// commandstats: lowercase, with the subcommand for container commands
+/// (`client|list`).
 fn command_label(args: &[Bytes]) -> String {
-    let Some(first) = args.first() else {
-        return "NULL".into();
-    };
-    let name = String::from_utf8_lossy(first).to_lowercase();
-    const CONTAINERS: &[&str] = &[
-        "acl", "client", "cluster", "command", "config", "debug", "function", "latency", "memory",
-        "module", "object", "pubsub", "script", "slowlog", "xgroup", "xinfo",
-    ];
-    match args.get(1) {
-        Some(sub) if CONTAINERS.contains(&name.as_str()) => {
-            format!("{}|{}", name, String::from_utf8_lossy(sub).to_lowercase())
-        }
-        _ => name,
-    }
+    crate::command::command_info::full_name(args)
 }
 
 /// Local socket address and descriptor of an accepted connection, for
@@ -357,6 +351,9 @@ impl Connection {
             reply_mode: ReplyMode::On,
             suppress_reply: false,
             rejected: false,
+            unknown_cmd: false,
+            queued_cmd: false,
+            exec_stats: Vec::new(),
             script_stats: Vec::new(),
             last_exec_us: None,
             qbuf_trimmed: false,
@@ -545,7 +542,21 @@ impl Connection {
     /// replies, then write them. `Ok(false)`: the connection must close
     /// (QUIT, CLIENT KILL, output-buffer limit).
     async fn process_buffered(&mut self) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let start = std::time::Instant::now();
+        let mut commands = 0;
+        let result = self.process_batch(&mut commands).await;
+        if commands > 0 {
+            super::eventloop::batch(start, commands);
+        }
+        result
+    }
+
+    async fn process_batch(
+        &mut self,
+        commands: &mut u64,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         while let Some(reply) = self.try_process_command().await? {
+            *commands += 1;
             self.queue_reply(reply);
             if self.handle.is_killed() {
                 // Killed by another client or for its output-buffer limit:
@@ -743,11 +754,14 @@ impl Connection {
                     .first()
                     .map(|b| String::from_utf8_lossy(b).to_uppercase())
                     .unwrap_or_else(|| "UNKNOWN".into());
-                super::clients::ClientHandle::set_text(&self.handle.cmd, &command_label(&args));
+                let label = command_label(&args);
+                super::clients::ClientHandle::set_text(&self.handle.cmd, &label);
                 self.handle.touch();
 
                 self.suppress_reply = false;
                 self.rejected = false;
+                self.unknown_cmd = false;
+                self.queued_cmd = false;
                 self.last_exec_us = None;
                 let start = std::time::Instant::now();
                 let response = self.execute_command(args.clone()).await;
@@ -759,6 +773,7 @@ impl Connection {
                 let elapsed_us = self
                     .last_exec_us
                     .unwrap_or_else(|| start.elapsed().as_micros() as u64);
+                super::eventloop::command(elapsed_us);
                 let response = self.convert_to_resp3(response);
                 // (Un)subscribe confirmations are push messages, even in RESP2.
                 let pubsub_push = matches!(
@@ -808,31 +823,41 @@ impl Connection {
                 // happened; a script reply carrying one is not counted again.
                 let mut counted_errors: Vec<String> = Vec::new();
                 let script_stats = std::mem::take(&mut self.script_stats);
+                let exec_stats = std::mem::take(&mut self.exec_stats);
                 if !auth_rejected {
+                    let histograms = crate::runtime_config::get().latency_tracking();
                     let mut stats = self.state.latency_stats.lock().await;
                     for (run, _) in &script_stats {
                         for (name, c) in &run.commands {
-                            let entry = stats.entry(name.clone()).or_default();
+                            let entry = stats.entry(name.to_lowercase()).or_default();
                             entry.count += c.calls;
                             entry.failed += c.failed;
                             entry.rejected += c.rejected;
                             entry.total_us += c.usec;
                         }
                     }
-                    let entry = stats.entry(cmd_name.to_string()).or_default();
-                    if self.rejected {
-                        entry.rejected += 1;
-                    } else {
-                        entry.count += 1;
-                        entry.total_us += elapsed_us;
-                        if matches!(response, RespValue::Error(_)) {
-                            entry.failed += 1;
-                        }
-                        if entry.min_us == 0 || elapsed_us < entry.min_us {
-                            entry.min_us = elapsed_us;
-                        }
-                        if elapsed_us > entry.max_us {
-                            entry.max_us = elapsed_us;
+                    // Commands EXEC ran count individually.
+                    for (name, us, failed) in exec_stats {
+                        stats
+                            .entry(name)
+                            .or_default()
+                            .record_call(us, failed, histograms);
+                    }
+                    // Unknown commands only count as errors.
+                    if !self.unknown_cmd && !self.queued_cmd {
+                        let entry = stats.entry(label).or_default();
+                        let unblocked =
+                            matches!(&response, RespValue::Error(e) if e.starts_with("UNBLOCKED"));
+                        if self.rejected {
+                            entry.rejected += 1;
+                        } else if unblocked {
+                            // CLIENT UNBLOCK ... ERROR: the call is refused
+                            // after it was made.
+                            entry.count += 1;
+                            entry.rejected += 1;
+                        } else {
+                            let failed = matches!(response, RespValue::Error(_));
+                            entry.record_call(elapsed_us, failed, histograms);
                         }
                     }
                 }
@@ -860,7 +885,9 @@ impl Connection {
                 if let RespValue::Error(e) = &response
                     && !counted_errors.iter().any(|c| e.starts_with(c.as_str()))
                 {
-                    self.state.record_error(e);
+                    // A script's own error reply has an arbitrary code.
+                    self.state
+                        .record_error_from(e, is_script_command(&cmd_name));
                 }
 
                 let reply = self
@@ -966,6 +993,16 @@ impl Connection {
         );
         if h.user() != self.auth_username {
             ClientHandle::set_text(&h.user, &self.auth_username);
+        }
+    }
+
+    /// A command refused by the registry's checks without running: unknown
+    /// commands get no commandstats entry, others count as rejected.
+    fn note_rejection(&mut self, cmd_name: &str) {
+        if self.state.registry.arity(cmd_name).is_none() {
+            self.unknown_cmd = true;
+        } else {
+            self.rejected = true;
         }
     }
 
@@ -1124,6 +1161,7 @@ impl Connection {
         if self.state.active_pause().is_some() {
             if let Err(e) = self.state.registry.validate(&args) {
                 self.tx_error |= self.in_multi;
+                self.note_rejection(&cmd_name);
                 return e;
             }
             self.wait_if_paused(&cmd_name, &args).await;
@@ -1150,6 +1188,7 @@ impl Connection {
                 _ => {
                     if let Err(e) = self.state.registry.validate(&args) {
                         self.tx_error = true;
+                        self.note_rejection(&cmd_name);
                         return e;
                     }
                     if self.tx_queue.is_empty() {
@@ -1157,6 +1196,8 @@ impl Connection {
                     }
                     self.tx_mem += args.iter().map(|a| a.len()).sum::<usize>();
                     self.tx_queue.push(args);
+                    // Counted in INFO commandstats when EXEC runs it.
+                    self.queued_cmd = true;
                     return RespValue::simple_string("QUEUED");
                 }
             }
@@ -1469,6 +1510,11 @@ impl Connection {
             crate::command::hotkeys::record(ctx.db_index, &ctx.args);
         }
         let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        match crate::command::CommandRegistry::take_rejection() {
+            Some(true) => self.unknown_cmd = true,
+            Some(false) => self.rejected = true,
+            None => {}
+        }
         if crate::command::hotkeys::enabled() && !matches!(result, RespValue::Error(_)) {
             match cmd_name.as_str() {
                 "FLUSHALL" => crate::command::hotkeys::purge(None),
@@ -1620,6 +1666,11 @@ impl Connection {
         // Replies of earlier pipelined commands go out before this one may
         // block.
         let _ = self.flush_out().await;
+        // What follows the command waits in the client's own buffer.
+        if !self.buffer.is_empty() {
+            self.qbuf_private = true;
+            self.report_query_buffer();
+        }
 
         // Register before the first attempt so no write can slip between the
         // attempt and the wait.
@@ -3049,8 +3100,17 @@ impl Connection {
                 self.db_index = ctx.db_index;
                 (result, std::mem::take(&mut ctx.args))
             };
-            self.commandlog_record(&args, started.elapsed().as_micros() as u64, 0, 0);
+            let inner_us = started.elapsed().as_micros() as u64;
+            self.commandlog_record(&args, inner_us, 0, 0);
             self.feed_monitors(&name, &args);
+            if let RespValue::Error(e) = &result {
+                self.state.record_error(e);
+            }
+            self.exec_stats.push((
+                command_label(&args),
+                inner_us,
+                matches!(result, RespValue::Error(_)),
+            ));
             if let Some(args) = logged {
                 if self.state.aof_active {
                     aof_entries.extend(super::aof_log::command_entries(

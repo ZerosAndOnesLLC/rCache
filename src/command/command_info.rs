@@ -442,6 +442,30 @@ fn in_set(set: &std::collections::HashSet<String>, args: &[Bytes]) -> bool {
     }
 }
 
+/// Container commands (those with subcommands), lower case.
+static CONTAINERS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    TABLE
+        .keys()
+        .filter_map(|k| k.split_once('|').map(|(c, _)| c.to_ascii_lowercase()))
+        .collect()
+});
+
+/// A command's full name as Valkey reports it (INFO commandstats, CLIENT
+/// LIST `cmd=`): lower case, with the subcommand of a container command
+/// (`client|list`).
+pub fn full_name(args: &[Bytes]) -> String {
+    let Some(first) = args.first() else {
+        return "NULL".into();
+    };
+    let name = String::from_utf8_lossy(first).to_lowercase();
+    match args.get(1) {
+        Some(sub) if CONTAINERS.contains(&name) => {
+            format!("{}|{}", name, String::from_utf8_lossy(sub).to_lowercase())
+        }
+        _ => name,
+    }
+}
+
 /// EXEC's conditions (Valkey 9.2): `IFEQ key value`, `IFNE key value`,
 /// `NX key`, `XX key`, as (condition, key position); `None` on a syntax
 /// error.

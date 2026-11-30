@@ -41,6 +41,8 @@ const ALL_SECTIONS: &[&str] = &[
     "latencystats",
     "cluster",
     "keyspace",
+    // Only when asked for by name.
+    "debug",
 ];
 
 /// Counts gathered outside the store lock (they need other async locks).
@@ -84,7 +86,7 @@ fn wanted_sections(args: &[String]) -> Vec<&'static str> {
     for a in args {
         match a.to_ascii_lowercase().as_str() {
             "default" => want.extend(DEFAULT_SECTIONS),
-            "all" | "everything" => want.extend(ALL_SECTIONS),
+            "all" | "everything" => want.extend(ALL_SECTIONS.iter().filter(|s| **s != "debug")),
             other => {
                 if let Some(s) = ALL_SECTIONS.iter().find(|s| **s == other) {
                     want.push(s);
@@ -276,13 +278,16 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 );
             }
             "stats" => {
+                let (cycles_ps, cycle_us, ops, in_kbps, out_kbps) =
+                    super::eventloop::instantaneous();
                 let (hits, misses, expired, evicted) = store.key_stats();
                 let tracking = state.tracking().totals();
                 let acl_denied = crate::command::acl::denied_counts();
                 let _ = write!(
                     out,
                     "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
-                     instantaneous_ops_per_sec:0\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
+                     instantaneous_ops_per_sec:{ops}\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\n\
+                     instantaneous_input_kbps:{in_kbps:.2}\r\ninstantaneous_output_kbps:{out_kbps:.2}\r\n\
                      rejected_connections:{}\r\nrejected_priority_connections:{}\r\nsync_full:0\r\n\
                      sync_partial_ok:0\r\nsync_partial_err:0\r\n\
                      expired_keys:{expired}\r\nexpired_stale_perc:0.00\r\nexpired_time_cap_reached_count:0\r\n\
@@ -295,7 +300,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      total_reads_processed:{}\r\ntotal_writes_processed:{}\r\n\
                      client_query_buffer_limit_disconnections:{}\r\nclient_output_buffer_limit_disconnections:{}\r\n\
                      acl_access_denied_auth:{}\r\nacl_access_denied_cmd:{}\r\nacl_access_denied_key:{}\r\n\
-                     acl_access_denied_channel:{}\r\n",
+                     acl_access_denied_channel:{}\r\neventloop_cycles:{}\r\neventloop_duration_sum:{}\r\n\
+                     eventloop_duration_cmd_sum:{}\r\ninstantaneous_eventloop_cycles_per_sec:{cycles_ps}\r\n\
+                     instantaneous_eventloop_duration_usec:{cycle_us}\r\n",
                     state.connections_total.load(Ordering::Relaxed),
                     state.commands_processed.load(Ordering::Relaxed),
                     super::clients::NET_INPUT_BYTES.load(Ordering::Relaxed),
@@ -318,6 +325,9 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     acl_denied.1,
                     acl_denied.2,
                     acl_denied.3,
+                    super::eventloop::CYCLES.load(Ordering::Relaxed),
+                    super::eventloop::DURATION_US.load(Ordering::Relaxed),
+                    super::eventloop::CMD_DURATION_US.load(Ordering::Relaxed),
                 );
             }
             "replication" => out.push_str(
@@ -376,8 +386,44 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     }
                 }
             }
-            "latencystats" => out.push_str("# Latencystats\r\n"),
+            "latencystats" => {
+                out.push_str("# Latencystats\r\n");
+                let percentiles = rc.latency_percentiles();
+                if let Ok(stats) = state.latency_stats.try_lock() {
+                    let mut names: Vec<&String> = stats
+                        .iter()
+                        .filter(|(_, s)| !s.histogram.is_empty())
+                        .map(|(n, _)| n)
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        let h = &stats[name].histogram;
+                        let values: Vec<String> = percentiles
+                            .iter()
+                            .map(|p| format!("p{}={:.3}", p, h.percentile(*p)))
+                            .collect();
+                        let _ = write!(
+                            out,
+                            "latency_percentiles_usec_{}:{}\r\n",
+                            name,
+                            values.join(",")
+                        );
+                    }
+                }
+            }
             "cluster" => out.push_str("# Cluster\r\ncluster_enabled:0\r\n"),
+            "debug" => {
+                use super::eventloop as el;
+                let _ = write!(
+                    out,
+                    "# Debug\r\neventloop_duration_aof_sum:0\r\neventloop_duration_cron_sum:{}\r\n\
+                     eventloop_duration_max:{}\r\neventloop_cmd_per_cycle_max:{}\r\n\
+                     eventloop_priority_duration_max:0\r\neventloop_priority_cmd_per_cycle_max:0\r\n",
+                    el::CRON_DURATION_US.load(Ordering::Relaxed),
+                    el::DURATION_MAX_US.load(Ordering::Relaxed),
+                    el::CMD_PER_CYCLE_MAX.load(Ordering::Relaxed),
+                );
+            }
             "keyspace" => {
                 out.push_str("# Keyspace\r\n");
                 for i in 0..store.db_count() {

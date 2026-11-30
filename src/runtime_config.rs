@@ -12,7 +12,7 @@
 mod params;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use crate::config::Config;
@@ -119,6 +119,7 @@ pub struct RuntimeConfig {
     maxmemory_clients: AtomicI64,
     client_query_buffer_limit: AtomicUsize,
     proto_max_bulk_len: AtomicI64,
+    latency_tracking: AtomicBool,
     values: RwLock<BTreeMap<&'static str, String>>,
 }
 
@@ -331,8 +332,9 @@ fn special_value(rc: &RuntimeConfig, p: &Param, raw: &str) -> Result<String, Str
             None => Err("Invalid event class character. Use 'Ag$lshzxeKEtmdnp'.".into()),
         },
         "bind" => {
-            let args = split_args(raw).unwrap_or_default();
-            if args.is_empty() {
+            // Empty: no TCP listener.
+            let args = split_args(raw).ok_or("Invalid bind address")?;
+            if args.len() > 16 {
                 return Err("Too many bind addresses specified.".into());
             }
             Ok(args.join(" "))
@@ -517,6 +519,7 @@ impl RuntimeConfig {
             maxmemory_clients: AtomicI64::new(0),
             client_query_buffer_limit: AtomicUsize::new(num("client-query-buffer-limit") as usize),
             proto_max_bulk_len: AtomicI64::new(num("proto-max-bulk-len")),
+            latency_tracking: AtomicBool::new(v.get("latency-tracking").is_none_or(|s| s == "yes")),
             values: RwLock::new(BTreeMap::new()),
         };
         if let Some(obuf) = v.get("client-output-buffer-limit")
@@ -590,6 +593,20 @@ impl RuntimeConfig {
 
     pub fn client_query_buffer_limit(&self) -> usize {
         self.client_query_buffer_limit.load(Ordering::Relaxed)
+    }
+
+    /// latency-tracking: per-command latency histograms are kept.
+    pub fn latency_tracking(&self) -> bool {
+        self.latency_tracking.load(Ordering::Relaxed)
+    }
+
+    /// latency-tracking-info-percentiles.
+    pub fn latency_percentiles(&self) -> Vec<f64> {
+        self.value("latency-tracking-info-percentiles")
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect()
     }
 
     /// Largest bulk argument a client may send.
@@ -845,6 +862,7 @@ impl RuntimeConfig {
                     .client_query_buffer_limit
                     .store(n() as usize, Ordering::Relaxed),
                 "proto-max-bulk-len" => self.proto_max_bulk_len.store(n(), Ordering::Relaxed),
+                "latency-tracking" => self.latency_tracking.store(v == "yes", Ordering::Relaxed),
                 "notify-keyspace-events" => crate::notification::set_flags(notify.unwrap_or(0)),
                 "requirepass" => {
                     crate::command::acl::set_default_password((!v.is_empty()).then_some(v.as_str()))

@@ -381,6 +381,41 @@ pub fn cmd_debug(ctx: &mut CommandContext) -> RespValue {
             RespValue::ok()
         }
         "SET-ACTIVE-EXPIRE" => RespValue::ok(),
+        // DEBUG POPULATE count [prefix] [size]: create keys prefix:0 ..
+        // with values value:N (padded / cut to size); existing keys stay.
+        "POPULATE" if (3..=5).contains(&ctx.args.len()) => {
+            let Some(count) = super::parse::int(&ctx.args[2]).filter(|c| *c >= 0) else {
+                return RespValue::error("ERR value is out of range, must be positive");
+            };
+            let prefix = ctx
+                .args
+                .get(3)
+                .cloned()
+                .unwrap_or_else(|| bytes::Bytes::from_static(b"key"));
+            let size = match ctx.args.get(4).map(super::parse::int) {
+                None => None,
+                Some(Some(s)) if s >= 0 => Some(s as usize),
+                Some(_) => return RespValue::error("ERR value is out of range, must be positive"),
+            };
+            let db = ctx.db();
+            for i in 0..count {
+                let mut key = prefix.to_vec();
+                key.extend_from_slice(format!(":{}", i).as_bytes());
+                let key = bytes::Bytes::from(key);
+                if db.exists(&key) {
+                    continue;
+                }
+                let mut value = format!("value:{}", i).into_bytes();
+                if let Some(size) = size {
+                    value.resize(size, 0);
+                }
+                db.set(
+                    key,
+                    crate::storage::types::RedisObject::String(bytes::Bytes::from(value)),
+                );
+            }
+            RespValue::ok()
+        }
         // DEBUG PAUSE-CRON 0|1: stop / resume the clients cron (query
         // buffer release, client memory accounting).
         "PAUSE-CRON" if ctx.args.len() == 3 => match &ctx.args[2][..] {
