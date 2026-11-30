@@ -787,6 +787,10 @@ impl Connection {
             return self.handle_info(&args).await;
         }
 
+        if cmd_name == "COMMAND" {
+            return crate::command::command_info::command(&args, self.state.registry.arities());
+        }
+
         if cmd_name == "CONFIG" && args.len() == 2 && args[1].eq_ignore_ascii_case(b"RESETSTAT") {
             self.state.reset_stats().await;
             return RespValue::ok();
@@ -1842,7 +1846,8 @@ impl Connection {
     /// `resp3::Hint::apply`.
     fn convert_to_resp3(&self, value: RespValue) -> RespValue {
         if self.resp_version < 3 {
-            return value;
+            // RESP2 clients can't parse RESP3 types: downgrade them.
+            return super::resp3::to_resp2(value);
         }
         super::resp3::nulls_to_resp3(value)
     }

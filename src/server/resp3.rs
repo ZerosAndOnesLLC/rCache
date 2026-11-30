@@ -142,6 +142,42 @@ impl Hint {
     }
 }
 
+/// Downgrade RESP3-only types for a RESP2 client, as Redis does: maps become
+/// flat arrays, sets arrays, doubles bulk strings, booleans integers,
+/// verbatim strings bulk strings (without the format prefix), `_` a null.
+pub fn to_resp2(v: RespValue) -> RespValue {
+    match v {
+        RespValue::Map(entries) => RespValue::Array(
+            entries
+                .into_iter()
+                .flat_map(|(k, v)| [to_resp2(k), to_resp2(v)])
+                .collect(),
+        ),
+        RespValue::RespSet(items) | RespValue::Push(items) => {
+            RespValue::Array(items.into_iter().map(to_resp2).collect())
+        }
+        RespValue::Array(items) => RespValue::Array(items.into_iter().map(to_resp2).collect()),
+        RespValue::Double(d) => RespValue::bulk_string(Bytes::from(format_double(d))),
+        RespValue::Boolean(b) => RespValue::integer(i64::from(b)),
+        RespValue::VerbatimString(b) => {
+            RespValue::BulkString(if b.len() >= 4 && b[3] == b':' { b.slice(4..) } else { b })
+        }
+        RespValue::BigNumber(s) => RespValue::bulk_string(Bytes::from(s)),
+        RespValue::BlobError(b) => RespValue::error(String::from_utf8_lossy(&b).to_string()),
+        RespValue::Resp3Null => RespValue::Null,
+        other => other,
+    }
+}
+
+/// Redis's double formatting for RESP2 bulk replies.
+fn format_double(d: f64) -> String {
+    if d.is_infinite() {
+        if d > 0.0 { "inf".into() } else { "-inf".into() }
+    } else {
+        format!("{}", d)
+    }
+}
+
 /// Replace RESP2 nulls (`$-1`, `*-1`) with the RESP3 null (`_`) at any depth.
 pub fn nulls_to_resp3(v: RespValue) -> RespValue {
     match v {

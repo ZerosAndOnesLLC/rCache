@@ -30,14 +30,21 @@ struct CommandEntry {
 
 pub struct CommandRegistry {
     commands: HashMap<String, CommandEntry>,
+    arities: HashMap<String, i32>,
 }
 
 impl CommandRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
             commands: HashMap::new(),
+            arities: HashMap::new(),
         };
         registry.register_all();
+        registry.arities = registry
+            .commands
+            .iter()
+            .map(|(name, entry)| (name.clone(), entry.arity))
+            .collect();
         registry
     }
 
@@ -88,14 +95,9 @@ impl CommandRegistry {
         Ok(entry)
     }
 
-    #[allow(dead_code)] // public registry introspection API
-    pub fn command_count(&self) -> usize {
-        self.commands.len()
-    }
-
-    #[allow(dead_code)] // public registry introspection API
-    pub fn command_names(&self) -> Vec<String> {
-        self.commands.keys().cloned().collect()
+    /// Registered command names (upper case) and their arity, for COMMAND.
+    pub fn arities(&self) -> &HashMap<String, i32> {
+        &self.arities
     }
 
     fn register_all(&mut self) {
