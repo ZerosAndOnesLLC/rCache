@@ -2,7 +2,7 @@
 //! script checks, the running-script registry used by SCRIPT KILL /
 //! FUNCTION KILL / FUNCTION STATS, and the script PRNG.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +36,93 @@ struct Running {
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+/// Whether the running script may hand its runtime worker over (see
+/// `hand_off_worker`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Handoff {
+    No,
+    Allowed,
+    Done,
+}
+
+thread_local! {
+    static HANDOFF: Cell<Handoff> = const { Cell::new(Handoff::No) };
+}
+
+/// How long a long script's thread waits for another thread to take over
+/// its runtime worker.
+const HANDOFF_WAIT: Duration = Duration::from_millis(1);
+
+/// Scripts (by body, SHA or function name) whose recent runs were all
+/// quick, with how many such runs.
+static QUICK_SCRIPTS: LazyLock<Mutex<std::collections::HashMap<u64, u32, ahash::RandomState>>> =
+    LazyLock::new(Mutex::default);
+/// A run shorter than this is quick.
+const QUICK_RUN: Duration = Duration::from_millis(1);
+/// Quick runs in a row before a script runs on its worker thread.
+const QUICK_RUNS_TRUSTED: u32 = 3;
+/// Bound on the remembered scripts (forgotten all at once beyond it).
+const QUICK_SCRIPTS_MAX: usize = 10_000;
+
+/// Run a script command (`f`; `id` is its script body, SHA or function
+/// name) so that the clients served by the same runtime worker, including
+/// the one that would send SCRIPT KILL, are not stuck behind it while it
+/// runs: a running task keeps tokio from polling for I/O on its worker
+/// until it yields.
+///
+/// A script that has been quick lately runs right here; if it does run
+/// long, the instruction-count hook hands the worker to another thread
+/// (`hand_off_worker`). Other scripts run under `block_in_place`, which
+/// hands the worker over up front, at the cost of a thread hand-off per
+/// call (what every script paid before).
+pub(crate) fn run_script_command<R>(id: &[u8], f: impl FnOnce() -> R) -> R {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if !multi_thread {
+        return f();
+    }
+    let key = {
+        static SEED: LazyLock<ahash::RandomState> = LazyLock::new(ahash::RandomState::new);
+        SEED.hash_one(id)
+    };
+    let lock = || QUICK_SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
+    let trusted = lock().get(&key).is_some_and(|&n| n >= QUICK_RUNS_TRUSTED);
+    let started = Instant::now();
+    let result = if trusted {
+        let prev = HANDOFF.replace(Handoff::Allowed);
+        let result = f();
+        HANDOFF.set(prev);
+        result
+    } else {
+        tokio::task::block_in_place(f)
+    };
+    let mut quick = lock();
+    if started.elapsed() < QUICK_RUN {
+        if quick.len() >= QUICK_SCRIPTS_MAX {
+            quick.clear();
+        }
+        let n = quick.entry(key).or_insert(0);
+        *n = n.saturating_add(1);
+    } else {
+        quick.remove(&key);
+    }
+    result
+}
+
+/// Called by the instruction-count hook of a script that keeps running:
+/// once per run, give this thread's runtime worker to another thread and
+/// carry on without it.
+pub(crate) fn hand_off_worker() {
+    if HANDOFF.get() != Handoff::Allowed {
+        return;
+    }
+    HANDOFF.set(Handoff::Done);
+    // block_in_place moves the worker to a new thread, which takes it over
+    // while this one waits; when the closure returns, this thread takes the
+    // worker back only if nobody did.
+    tokio::task::block_in_place(|| std::thread::sleep(HANDOFF_WAIT));
+}
 /// Mirrors `RUNNING.is_some()`, so the per-command BUSY check costs one
 /// atomic load instead of a global lock.
 static ANY_RUNNING: AtomicBool = AtomicBool::new(false);

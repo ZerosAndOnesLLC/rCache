@@ -3502,19 +3502,16 @@ fn compute_key_version(db: &mut crate::storage::Database, key: &Bytes) -> Option
 }
 
 /// Run a command through the registry. Scripts can run for a long time
-/// (until SCRIPT KILL), so they run under `block_in_place`: otherwise tasks
-/// queued on this worker thread (including the clients that would send SCRIPT
-/// KILL) could not be scheduled until the script ends.
+/// (until SCRIPT KILL), so they run in a way that keeps the other clients
+/// of this runtime worker served (see `run::run_script_command`).
 fn execute_maybe_long(
     registry: &crate::command::CommandRegistry,
     cmd_name: &str,
     ctx: &mut CommandContext,
 ) -> RespValue {
-    if is_script_command(cmd_name)
-        && tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(|| registry.execute(ctx))
+    if is_script_command(cmd_name) {
+        let id = ctx.args.get(1).cloned().unwrap_or_default();
+        crate::scripting_engine::run::run_script_command(&id, || registry.execute(ctx))
     } else {
         registry.execute(ctx)
     }

@@ -165,7 +165,11 @@ impl ScriptVm {
                     ctl.tripped.store(true, Ordering::SeqCst);
                     Err(mlua::Error::RuntimeError(msg.to_string()))
                 }
-                None => Ok(VmState::Continue),
+                None => {
+                    // Still running: free the runtime worker for the others.
+                    super::run::hand_off_worker();
+                    Ok(VmState::Continue)
+                }
             },
         )?;
 
