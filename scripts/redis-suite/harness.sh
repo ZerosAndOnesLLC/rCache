@@ -37,9 +37,13 @@ export RCACHE_BIN
 # replica server.
 DENY="-needs:debug -needs:repl -repl -needs:pfdebug -needs:save -needs:config-maxmemory -needs:latency"
 LOG=$WORK/harness-$(echo "$1" | tr / _).log
-(cd "$TREE" && timeout "${TMO:-900}" tclsh tests/test_helper.tcl --single "$1" --clients 1 \
-  --timeout "${TTMO:-60}" --tags "$DENY" --baseport $((30000 + (RANDOM % 800) * 32)) --dont-clean) \
-  2>&1 | strip_ansi > "$LOG"
+# Retry when the harness's (random) port range is taken.
+for _ in 1 2 3; do
+  (cd "$TREE" && timeout "${TMO:-900}" tclsh tests/test_helper.tcl --single "$1" --clients 1 \
+    --timeout "${TTMO:-60}" --tags "$DENY" --baseport $((2000 + (RANDOM % 500) * 32)) --dont-clean) \
+    2>&1 | strip_ansi > "$LOG"
+  grep -qE "address already in use|non busy port" "$LOG" || break
+done
 summarize "$1" "$LOG"
 # Same columns as run-suite.sh's summary.tsv (crash/seconds not tracked here).
 printf "%s\t%s\t%s\t%s\t0\t0\tno\t0\t%s\n" "$1" "$(grep -c '^\[ok\]' "$LOG")" \

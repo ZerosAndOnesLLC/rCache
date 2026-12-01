@@ -58,7 +58,7 @@ unit/geo	81	0	0	1	0	no	22	0
 unit/hashexpire	131	0	1	8	0	no	2	0
 unit/hotkeys	0	0	0	1	0	no	0	0
 unit/hyperloglog	20	0	0	10	0	no	57	0
-unit/info	0	0	0	3	0	no	0	0
+unit/info	30	0	0	3	0	no	0	0
 unit/info-command	5	0	0	0	0	no	0	0
 unit/introspection	99	0	0	28	0	no	5	0
 unit/introspection-2	57	1	0	7	0	no	9	0
@@ -109,6 +109,6 @@ unit/acl-v2	81	0	0	0	0	no	0	0
 unit/acl-role	66	0	1	0	0	no	0	0
 unit/auth	14	2	0	0	0	no	0	0
 unit/hotkeys	22	0	0	0	0	no	0	0
-unit/info	23	8	0	0	0	no	0	0
+unit/info	30	8	0	0	0	no	0	0
 unit/limits	1	0	0	0	0	no	0	0
 unit/obuf-limits	11	2	0	0	0	no	0	0
