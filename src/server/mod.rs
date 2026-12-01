@@ -1,6 +1,7 @@
 mod acl_clients;
 pub(crate) mod admission;
 pub(crate) mod aof_log;
+mod background_save;
 pub(crate) mod blocking;
 mod client_filter;
 pub(crate) mod clients;
@@ -301,6 +302,9 @@ impl Server {
         let control: std::sync::Weak<dyn crate::command::acl::ClientControl> =
             Arc::downgrade(&state) as _;
         crate::command::acl::register_client_control(control);
+
+        // BGSAVE writes its snapshot from a background task.
+        background_save::install(&state);
 
         // Start HTTP/REST API server if configured
         if let Some(http_port) = self.config.http_port {

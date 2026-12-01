@@ -11,7 +11,9 @@ use std::sync::atomic::Ordering;
 
 use super::SharedState;
 use super::clients::flag;
+use crate::protocol::RespValue;
 use crate::storage::Store;
+use bytes::Bytes;
 
 const DEFAULT_SECTIONS: &[&str] = &[
     "server",
@@ -115,6 +117,100 @@ fn human(bytes: u64) -> String {
     } else {
         format!("{}B", bytes)
     }
+}
+
+/// MEMORY STATS, with Valkey 9.2's fields. `clients_normal` is the memory of
+/// the connected clients (0 where it is not at hand). rCache's keyspace
+/// tables grow in one step, so nothing is ever rehashing.
+pub fn memory_stats(store: &crate::storage::Store, clients_normal: u64) -> RespValue {
+    let int = |n: u64| RespValue::Integer(n.min(i64::MAX as u64) as i64);
+    let bulk = |s: &str| RespValue::BulkString(Bytes::copy_from_slice(s.as_bytes()));
+    let used = crate::memory::used() as u64;
+    let peak = (crate::memory::peak() as u64).max(used);
+    let startup = crate::memory::startup() as u64;
+    let rss = rss_bytes();
+    let (_, scripts_eval) = crate::scripting_engine::eval::memory();
+    let (_, scripts_functions) = crate::scripting_engine::functions::memory();
+    let (lua, functions) = (scripts_eval as u64, scripts_functions as u64);
+
+    let mut overhead = startup + clients_normal + lua + functions;
+    let mut fields = vec![
+        (bulk("peak.allocated"), int(peak)),
+        (bulk("total.allocated"), int(used)),
+        (bulk("startup.allocated"), int(startup)),
+        (bulk("replication.backlog"), int(0)),
+        (bulk("replicas.repl.buffer"), int(0)),
+        (bulk("clients.slaves"), int(0)),
+        (bulk("clients.normal"), int(clients_normal)),
+        (bulk("cluster.links"), int(0)),
+        (bulk("cluster.slot_import"), int(0)),
+        (bulk("cluster.slot_export"), int(0)),
+        (bulk("aof.buffer"), int(0)),
+        (bulk("lua.caches"), int(lua)),
+        (bulk("functions.caches"), int(functions)),
+    ];
+    let mut lut = 0u64;
+    let mut keys = 0u64;
+    for i in 0..store.db_count() {
+        let db = store.db(i);
+        keys += db.len() as u64;
+        lut += db.lookup_table_bytes() as u64;
+        let (main, expires) = db.table_overhead();
+        // Valkey lists the databases that exist (db 0 always does).
+        if i != 0 && main == 0 && expires == 0 {
+            continue;
+        }
+        overhead += (main + expires) as u64;
+        fields.push((
+            bulk(&format!("db.{i}")),
+            RespValue::Map(vec![
+                (bulk("overhead.hashtable.main"), int(main as u64)),
+                (bulk("overhead.hashtable.expires"), int(expires as u64)),
+            ]),
+        ));
+    }
+    let dataset = used.saturating_sub(overhead);
+    let net = used.saturating_sub(startup).max(1);
+    let ratio = |a: u64, b: u64| if b == 0 { 1.0 } else { a as f64 / b as f64 };
+    fields.extend([
+        (bulk("overhead.db.hashtable.lut"), int(lut)),
+        (bulk("overhead.db.hashtable.rehashing"), int(0)),
+        (bulk("overhead.total"), int(overhead)),
+        (bulk("db.dict.rehashing.count"), int(0)),
+        (bulk("keys.count"), int(keys)),
+        (
+            bulk("keys.bytes-per-key"),
+            int(dataset.checked_div(keys).unwrap_or(0)),
+        ),
+        (bulk("dataset.bytes"), int(dataset)),
+        (
+            bulk("dataset.percentage"),
+            RespValue::Double(dataset as f64 * 100.0 / net as f64),
+        ),
+        (
+            bulk("peak.percentage"),
+            RespValue::Double(used as f64 * 100.0 / peak.max(1) as f64),
+        ),
+        (bulk("allocator.allocated"), int(used)),
+        (bulk("allocator.active"), int(used)),
+        (bulk("allocator.resident"), int(rss)),
+        (bulk("allocator.muzzy"), int(0)),
+        (
+            bulk("allocator-fragmentation.ratio"),
+            RespValue::Double(1.0),
+        ),
+        (bulk("allocator-fragmentation.bytes"), int(0)),
+        (
+            bulk("allocator-rss.ratio"),
+            RespValue::Double(ratio(rss, used)),
+        ),
+        (bulk("allocator-rss.bytes"), int(rss.saturating_sub(used))),
+        (bulk("rss-overhead.ratio"), RespValue::Double(1.0)),
+        (bulk("rss-overhead.bytes"), int(0)),
+        (bulk("fragmentation"), RespValue::Double(ratio(rss, used))),
+        (bulk("fragmentation.bytes"), int(rss.saturating_sub(used))),
+    ]);
+    RespValue::Map(fields)
 }
 
 /// Resident set size in bytes (Linux); 0 elsewhere.
@@ -257,6 +353,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                      used_memory_dataset:{dataset}\r\nmaxmemory:{maxmemory}\r\nmaxmemory_human:{}\r\n\
                      maxmemory_policy:{}\r\nmem_fragmentation_ratio:{:.2}\r\nmem_not_counted_for_evict:0\r\n\
                      mem_clients_slaves:0\r\nmem_clients_normal:{}\r\nmem_allocator:rust\r\n\
+                     mem_overhead_db_hashtable_rehashing:0\r\n\
                      lazyfree_pending_objects:0\r\nlazyfreed_objects:0\r\n\
                      used_memory_lua:{vm_eval}\r\nused_memory_vm_eval:{vm_eval}\r\nused_memory_lua_human:{}\r\n\
                      used_memory_scripts_eval:{scripts_eval}\r\n\
@@ -282,16 +379,23 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 );
             }
             "persistence" => {
+                use crate::persistence::bgsave;
+                // A forkless save copies keys on write instead of sharing
+                // pages with a child: there is no copy-on-write to report.
                 let _ = write!(
                     out,
                     "# Persistence\r\nloading:0\r\nasync_loading:0\r\ncurrent_cow_peak:0\r\n\
-                     rdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{}\r\n\
-                     rdb_last_bgsave_status:ok\r\naof_enabled:{}\r\naof_rewrite_in_progress:0\r\n\
-                     aof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\n",
-                    store.dirty(),
-                    store.last_save,
-                    u8::from(state.aof_active),
+                     current_cow_size:0\r\ncurrent_cow_size_age:0\r\ncurrent_fork_perc:0.00\r\n",
                 );
+                bgsave::info_persistence(&mut out, store.dirty(), store.last_save);
+                let _ = write!(
+                    out,
+                    "aof_enabled:{}\r\naof_rewrite_in_progress:0\r\naof_rewrite_scheduled:{}\r\n\
+                     aof_last_bgrewrite_status:ok\r\naof_last_write_status:ok\r\n",
+                    u8::from(state.aof_active),
+                    u8::from(bgsave::aof_rewrite_scheduled()),
+                );
+                bgsave::info_estimate(&mut out);
             }
             "stats" => {
                 let (cycles_ps, cycle_us, ops, in_kbps, out_kbps) =
@@ -446,6 +550,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                     el::DURATION_MAX_US.load(Ordering::Relaxed),
                     el::CMD_PER_CYCLE_MAX.load(Ordering::Relaxed),
                 );
+                crate::persistence::bgsave::info_debug(&mut out);
             }
             "keyspace" => {
                 out.push_str("# Keyspace\r\n");

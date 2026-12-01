@@ -60,6 +60,12 @@ pub async fn shutdown(state: &SharedState, args: &[Bytes]) -> RespValue {
 /// Save (if `save`), sync the AOF and exit the process. Returns only if
 /// saving or syncing failed (and not `force`): the server keeps running.
 async fn finish(state: &SharedState, save: bool, force: bool) {
+    // A background save in progress is abandoned (its temp file removed),
+    // as Valkey kills its save child.
+    if crate::persistence::bgsave::in_progress() {
+        tracing::warn!("There is a background save in progress. Cancelling it!");
+        crate::persistence::bgsave::cancel(&mut *state.store.lock().await);
+    }
     if save {
         let file = crate::runtime_config::get()
             .value("dbfilename")

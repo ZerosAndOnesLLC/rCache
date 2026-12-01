@@ -163,6 +163,17 @@ impl BlockingRegistry {
         self.publish_serving(&inner);
     }
 
+    /// Whether `client_id` was given a turn to retry (by a key it waits on
+    /// becoming ready, or by the client ahead of it passing the turn on).
+    /// Wake-up permits can outlive the turn they were issued for; a client
+    /// woken without a turn must keep waiting, or it could take data meant
+    /// for clients that blocked earlier.
+    pub fn has_turn(&self, client_id: u64) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|inner| inner.serving.contains(&client_id))
+    }
+
     /// After `client_id`'s attempt, wake the next client queued behind it on
     /// each of `keys`, so every waiter gets a turn in order.
     pub fn pass_on(&self, client_id: u64, db: usize, keys: &[Bytes]) {

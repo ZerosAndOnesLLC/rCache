@@ -25,3 +25,15 @@ pub fn used() -> usize {
 pub fn peak() -> usize {
     PEAK.load(Ordering::Relaxed).max(ALLOCATOR.allocated())
 }
+
+/// Bytes allocated once the server was up (MEMORY STATS startup.allocated).
+static STARTUP: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the startup allocation (once the server is ready).
+pub fn mark_startup() {
+    STARTUP.store(used(), Ordering::Relaxed);
+}
+
+pub fn startup() -> usize {
+    STARTUP.load(Ordering::Relaxed)
+}

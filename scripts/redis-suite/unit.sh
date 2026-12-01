@@ -15,9 +15,9 @@ for _ in $(seq 1 50); do (echo > /dev/tcp/127.0.0.1/$PORT) 2>/dev/null && break;
 # Retry when the harness's own (random) port is taken.
 for _ in 1 2 3; do
   (cd "$REDIS_SRC" && timeout "${TMO:-600}" tclsh tests/test_helper.tcl --host 127.0.0.1 --port $PORT \
-    --single "$1" --baseport $((30000 + (RANDOM % 800) * 32)) --tags "$DENY" --clients 1 \
+    --single "$1" --baseport $((2000 + (RANDOM % 500) * 32)) --tags "$DENY" --clients 1 \
     --timeout "${TTMO:-60}" --dont-clean) 2>&1 | strip_ansi > "$LOG"
-  grep -q "address already in use" "$LOG" || break
+  grep -qE "address already in use|non busy port" "$LOG" || break
 done
 kill $SPID 2>/dev/null; wait $SPID 2>/dev/null
 summarize "$1" "$LOG"

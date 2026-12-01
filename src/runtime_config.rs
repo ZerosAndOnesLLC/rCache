@@ -128,6 +128,8 @@ pub struct RuntimeConfig {
     maxmemory_clients: AtomicI64,
     client_query_buffer_limit: AtomicUsize,
     proto_max_bulk_len: AtomicI64,
+    /// rdb-key-save-delay: microseconds a save waits per key (tests).
+    rdb_key_save_delay: AtomicI64,
     latency_tracking: AtomicBool,
     /// zset-max-listpack-entries / -value, read when a sorted set grows.
     zset_max_listpack_entries: AtomicI64,
@@ -532,6 +534,7 @@ impl RuntimeConfig {
             maxmemory_clients: AtomicI64::new(0),
             client_query_buffer_limit: AtomicUsize::new(num("client-query-buffer-limit") as usize),
             proto_max_bulk_len: AtomicI64::new(num("proto-max-bulk-len")),
+            rdb_key_save_delay: AtomicI64::new(num("rdb-key-save-delay")),
             latency_tracking: AtomicBool::new(v.get("latency-tracking").is_none_or(|s| s == "yes")),
             zset_max_listpack_entries: AtomicI64::new(num("zset-max-listpack-entries")),
             zset_max_listpack_value: AtomicI64::new(num("zset-max-listpack-value")),
@@ -635,6 +638,13 @@ impl RuntimeConfig {
     /// Largest bulk argument a client may send.
     pub fn proto_max_bulk_len(&self) -> i64 {
         self.proto_max_bulk_len.load(Ordering::Relaxed)
+    }
+
+    /// rdb-key-save-delay: microseconds a background save waits after each
+    /// key (negative: 1µs once every that many keys, as Valkey's
+    /// `debugDelay`).
+    pub fn rdb_key_save_delay(&self) -> i64 {
+        self.rdb_key_save_delay.load(Ordering::Relaxed)
     }
 
     /// Writes are refused for lack of good replicas (Redis's
@@ -776,6 +786,14 @@ impl RuntimeConfig {
                 return Err(fail("can't set protected config"));
             }
             let value = canonical(self, p, raw).map_err(|e| fail(&e))?;
+            if p.name == "forkless-policy"
+                && value != "require-fork"
+                && self.value("forkless-infrastructure-enabled").as_deref() != Some("yes")
+            {
+                return Err(fail(
+                    "'prefer-forkless' can only be selected when the server was started with 'forkless-infrastructure-enabled yes'",
+                ));
+            }
             if fixed_at_startup && self.value(p.name).as_deref() != Some(value.as_str()) {
                 return Err(fail("can't change this config at runtime"));
             }
@@ -885,6 +903,7 @@ impl RuntimeConfig {
                     .client_query_buffer_limit
                     .store(n() as usize, Ordering::Relaxed),
                 "proto-max-bulk-len" => self.proto_max_bulk_len.store(n(), Ordering::Relaxed),
+                "rdb-key-save-delay" => self.rdb_key_save_delay.store(n(), Ordering::Relaxed),
                 "latency-tracking" => self.latency_tracking.store(v == "yes", Ordering::Relaxed),
                 "save" => SAVING_DISABLED.store(v.is_empty(), Ordering::Relaxed),
                 "zset-max-listpack-entries" => {

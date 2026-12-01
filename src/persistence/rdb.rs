@@ -56,6 +56,94 @@ fn aux_field(buf: &mut Vec<u8>, key: &str, value: &[u8]) {
     rdb_value::write_string(buf, value);
 }
 
+/// Content flag: the snapshot holds a path hash (Valkey 9.2, RDB 81).
+pub(crate) const HAS_PATH_HASH: u8 = 1;
+/// Content flag: the snapshot holds a hash with field TTLs (Valkey 9.0,
+/// RDB 80).
+pub(crate) const HAS_FIELD_TTLS: u8 = 2;
+
+/// Length of the magic (`REDIS0011`, `VALKEY081`, ...).
+pub(crate) const MAGIC_LEN: usize = 9;
+
+/// The file magic for a snapshot with the given content flags. Path hashes
+/// and hashes with field TTLs are types Valkey only accepts under its own
+/// magic; other snapshots stay Redis 7.2 files. All magics have the same
+/// length, so a background save can settle it once the content is known.
+pub(crate) fn magic(flags: u8) -> [u8; MAGIC_LEN] {
+    let text = if flags & HAS_PATH_HASH != 0 {
+        format!("VALKEY{:03}", RDB_VERSION_PATH_HASH)
+    } else if flags & HAS_FIELD_TTLS != 0 {
+        format!("VALKEY{:03}", rdb_value::RDB_VERSION_HASH_2)
+    } else {
+        format!("REDIS{:04}", RDB_VERSION)
+    };
+    let mut out = [0u8; MAGIC_LEN];
+    out.copy_from_slice(text.as_bytes());
+    out
+}
+
+/// The content flag an entry of RDB type `t` contributes.
+fn content_flag(t: u8) -> u8 {
+    match t {
+        rdb_value::RDB_TYPE_PATH_HASH => HAS_PATH_HASH,
+        rdb_value::RDB_TYPE_HASH_2 => HAS_FIELD_TTLS,
+        _ => 0,
+    }
+}
+
+/// Magic, AUX fields and function libraries: everything before the first
+/// database.
+pub(crate) fn write_preamble(buf: &mut Vec<u8>, magic: &[u8; MAGIC_LEN], used_mem: usize) {
+    buf.extend_from_slice(magic);
+    let now_secs = (clock::now_unix_ms() / 1000).to_string();
+    aux_field(buf, "redis-ver", REDIS_VER.as_bytes());
+    aux_field(buf, "redis-bits", b"64");
+    aux_field(buf, "ctime", now_secs.as_bytes());
+    aux_field(buf, "used-mem", used_mem.to_string().as_bytes());
+    aux_field(buf, "aof-base", b"0");
+    aux_field(buf, "rcache-version", env!("CARGO_PKG_VERSION").as_bytes());
+    // Function libraries precede the databases, as in `rdbSaveRio`.
+    for code in crate::scripting_engine::functions::library_codes() {
+        buf.push(RDB_OPCODE_FUNCTION2);
+        rdb_value::write_string(buf, &code);
+    }
+}
+
+/// `SELECTDB`: the following entries belong to database `index`.
+pub(crate) fn write_select_db(buf: &mut Vec<u8>, index: usize) {
+    buf.push(RDB_OPCODE_SELECTDB);
+    rdb_value::write_len(buf, index as u64);
+}
+
+/// `SELECTDB` + `RESIZEDB` size hints for database `index`.
+pub(crate) fn write_db_header(buf: &mut Vec<u8>, index: usize, keys: usize, expires: usize) {
+    write_select_db(buf, index);
+    buf.push(RDB_OPCODE_RESIZEDB);
+    rdb_value::write_len(buf, keys as u64);
+    rdb_value::write_len(buf, expires as u64);
+}
+
+/// One key/value pair (preceded by its expiry, if any). Returns the content
+/// flags of the value (see `magic`).
+pub(crate) fn write_entry(
+    buf: &mut Vec<u8>,
+    encoder: &rdb_value::Encoder,
+    key: &[u8],
+    value: &crate::storage::RedisObject,
+    expire: Option<std::time::Instant>,
+) -> io::Result<u8> {
+    if let Some(at) = expire {
+        buf.push(RDB_OPCODE_EXPIRETIME_MS);
+        rdb_value::write_millis(buf, clock::instant_to_unix_ms(at));
+    }
+    let type_at = buf.len();
+    encoder.write_key_value(buf, key, value)?;
+    Ok(content_flag(buf[type_at]))
+}
+
+/// `EOF`: the end of the data, before the checksum.
+pub(crate) const RDB_EOF: u8 = RDB_OPCODE_EOF;
+
 /// Save the entire store to an RDB file at the given path (atomically, via
 /// a temp file and rename).
 pub fn save(store: &Store, path: &Path) -> io::Result<()> {
@@ -66,9 +154,6 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
             crc: 0,
         };
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 12);
-        // Path hashes (Valkey 9.2, RDB 81) and hashes with field TTLs
-        // (Valkey 9.0, RDB 80) are types Valkey only accepts under its own
-        // magic; other snapshots stay Redis 7.2 files.
         let has_path_hash = (0..store.db_count()).any(|i| {
             store
                 .db(i)
@@ -77,30 +162,9 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
         });
         let has_field_ttls =
             (0..store.db_count()).any(|i| store.db(i).keys_with_volatile_items() > 0);
-        if has_path_hash {
-            buf.extend_from_slice(format!("VALKEY{:03}", RDB_VERSION_PATH_HASH).as_bytes());
-        } else if has_field_ttls {
-            buf.extend_from_slice(format!("VALKEY{:03}", rdb_value::RDB_VERSION_HASH_2).as_bytes());
-        } else {
-            buf.extend_from_slice(format!("REDIS{:04}", RDB_VERSION).as_bytes());
-        }
-        let now_secs = (clock::now_unix_ms() / 1000).to_string();
-        let used_mem = store.total_used_memory();
-        aux_field(&mut buf, "redis-ver", REDIS_VER.as_bytes());
-        aux_field(&mut buf, "redis-bits", b"64");
-        aux_field(&mut buf, "ctime", now_secs.as_bytes());
-        aux_field(&mut buf, "used-mem", used_mem.to_string().as_bytes());
-        aux_field(&mut buf, "aof-base", b"0");
-        aux_field(
-            &mut buf,
-            "rcache-version",
-            env!("CARGO_PKG_VERSION").as_bytes(),
-        );
-        // Function libraries precede the databases, as in `rdbSaveRio`.
-        for code in crate::scripting_engine::functions::library_codes() {
-            buf.push(RDB_OPCODE_FUNCTION2);
-            rdb_value::write_string(&mut buf, &code);
-        }
+        let flags = if has_path_hash { HAS_PATH_HASH } else { 0 }
+            | if has_field_ttls { HAS_FIELD_TTLS } else { 0 };
+        write_preamble(&mut buf, &magic(flags), store.total_used_memory());
         w.put(&buf)?;
 
         let encoder = rdb_value::Encoder::new();
@@ -110,20 +174,12 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
                 continue;
             }
             buf.clear();
-            buf.push(RDB_OPCODE_SELECTDB);
-            rdb_value::write_len(&mut buf, db_index as u64);
-            buf.push(RDB_OPCODE_RESIZEDB);
-            rdb_value::write_len(&mut buf, db.len() as u64);
-            rdb_value::write_len(&mut buf, db.expires_iter().count() as u64);
+            write_db_header(&mut buf, db_index, db.len(), db.expires_len());
             w.put(&buf)?;
 
             for (key, value) in db.iter() {
                 buf.clear();
-                if let Some(at) = db.get_expire(key) {
-                    buf.push(RDB_OPCODE_EXPIRETIME_MS);
-                    rdb_value::write_millis(&mut buf, clock::instant_to_unix_ms(at));
-                }
-                encoder.write_key_value(&mut buf, key, value)?;
+                write_entry(&mut buf, &encoder, key, value, db.get_expire(key))?;
                 w.put(&buf)?;
             }
         }

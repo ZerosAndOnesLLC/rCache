@@ -22,8 +22,8 @@ for unit in $units; do
   for _ in 1 2 3; do
     (cd "$REDIS_SRC" && timeout 900 tclsh tests/test_helper.tcl --host 127.0.0.1 --port $PORT \
       --single "$unit" --tags "$DENY" --clients 1 --timeout "${TTMO:-300}" \
-      --baseport $((30000 + (RANDOM % 800) * 32)) --dont-clean) 2>&1 | strip_ansi > "$WORK/$safe.log"
-    grep -q "address already in use" "$WORK/$safe.log" || break
+      --baseport $((2000 + (RANDOM % 500) * 32)) --dont-clean) 2>&1 | strip_ansi > "$WORK/$safe.log"
+    grep -qE "address already in use|non busy port" "$WORK/$safe.log" || break
   done
   dur=$(( $(date +%s) - start ))
   if kill -0 $SPID 2>/dev/null; then crashed=no; kill $SPID; wait $SPID 2>/dev/null; else crashed=YES; fi

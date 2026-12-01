@@ -1,6 +1,7 @@
 use super::types::RedisObject;
 use crate::notification as notify;
 use bytes::Bytes;
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -43,8 +44,15 @@ fn current_minutes() -> u16 {
 
 /// A single Redis database (one of the 16 numbered databases).
 pub struct Database {
-    data: HashMap<Bytes, RedisObject>,
-    expires: HashMap<Bytes, Instant>,
+    /// The keyspace. An `IndexMap` so a background save can walk it with a
+    /// plain position cursor while the lock is released between batches
+    /// (see `super::snapshot`): entries only move on removal (`swap_remove`),
+    /// which `data_remove` keeps on the right side of the cursor.
+    pub(super) data: IndexMap<Bytes, RedisObject>,
+    pub(super) expires: HashMap<Bytes, Instant>,
+    /// The background save in progress over this database's data, if any.
+    /// Moves with the data on SWAPDB.
+    pub(super) snapshot: Option<Box<super::snapshot::DbSnapshot>>,
     /// Monotonically increasing counter for LRU tracking (access order).
     pub(crate) lru_clock: u64,
     pub(crate) lru_map: HashMap<Bytes, u64>,
@@ -95,8 +103,9 @@ pub struct Database {
 impl Database {
     pub fn new() -> Self {
         Self {
-            data: HashMap::new(),
+            data: IndexMap::new(),
             expires: HashMap::new(),
+            snapshot: None,
             lru_clock: 0,
             lru_map: HashMap::new(),
             lfu_map: HashMap::new(),
@@ -121,6 +130,36 @@ impl Database {
         }
     }
 
+    /// A background save is writing this database: `key`'s value or TTL is
+    /// about to change (or the key is about to be deleted). One branch when
+    /// no save runs; see `super::snapshot` for the rest.
+    #[inline]
+    fn before_change(&mut self, key: &Bytes) {
+        if self.snapshot.is_some() {
+            self.preserve_for_snapshot(key);
+        }
+    }
+
+    /// Remove `key` from the keyspace, keeping a background save's cursor
+    /// valid (see `super::snapshot`).
+    #[inline]
+    fn data_remove(&mut self, key: &Bytes) -> Option<RedisObject> {
+        match self.snapshot.as_deref_mut() {
+            None => self.data.swap_remove(key),
+            Some(snap) => snap.remove(&mut self.data, key),
+        }
+    }
+
+    /// Insert or replace `key`. A key new to the keyspace while a background
+    /// save runs is not part of the snapshot.
+    #[inline]
+    fn data_insert(&mut self, key: Bytes, value: RedisObject) {
+        if let Some(snap) = self.snapshot.as_deref_mut() {
+            snap.note_insert(&self.data, &key);
+        }
+        self.data.insert(key, value);
+    }
+
     /// Register interest in `key` for a blocked client.
     pub fn watch_blocking(&mut self, key: &Bytes) {
         *self.watched.entry(key.clone()).or_insert(0) += 1;
@@ -132,6 +171,27 @@ impl Database {
             *n -= 1;
             if *n == 0 {
                 self.watched.remove(key);
+            }
+        }
+    }
+
+    /// Position in the ready list, for [`unready_since`](Self::unready_since).
+    pub fn ready_mark(&self) -> usize {
+        self.ready.len()
+    }
+
+    /// Withdraw the "ready" marks recorded since `mark` for keys that still
+    /// exist. For commands whose writes must not wake blocked clients
+    /// (XREADGROUP's consumer bookkeeping): a deleted key stays ready, since
+    /// blocked XREADGROUP clients must learn their stream is gone.
+    pub fn unready_since(&mut self, mark: usize) {
+        if self.ready.len() <= mark {
+            return;
+        }
+        let tail = self.ready.split_off(mark);
+        for key in tail {
+            if !self.data.contains_key(&key) {
+                self.ready.push(key);
             }
         }
     }
@@ -282,6 +342,7 @@ impl Database {
                 self.volatile_cursor = 0;
             }
             let key = self.volatile_keys[self.volatile_cursor].clone();
+            self.before_change(&key);
             let (fields, empty, still_volatile) = match self.data.get_mut(&key) {
                 Some(RedisObject::Hash(h)) => {
                     let fields = h.reap_expired(now, max_fields - deleted);
@@ -457,6 +518,7 @@ impl Database {
     /// key's version: no lazy expiry, LRU/LFU touch or version bump, so the
     /// change is not counted twice.
     pub fn peek_mut(&mut self, key: &Bytes) -> Option<&mut RedisObject> {
+        self.before_change(key);
         self.data.get_mut(key)
     }
 
@@ -483,6 +545,7 @@ impl Database {
         self.touch_lru(key);
         self.touch_lfu(key);
         if self.data.contains_key(key) {
+            self.before_change(key);
             self.bump_version(key);
         }
         self.data.get_mut(key)
@@ -500,8 +563,12 @@ impl Database {
         self.touch_lru(key);
         self.touch_lfu(key);
         self.bump_version(key);
+        self.before_change(key);
+        if let Some(snap) = self.snapshot.as_deref_mut() {
+            snap.note_insert(&self.data, key);
+        }
 
-        use std::collections::hash_map::Entry;
+        use indexmap::map::Entry;
         match self.data.entry(key.clone()) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
@@ -519,6 +586,7 @@ impl Database {
     /// Set a value, removing any existing expiration.
     pub fn set(&mut self, key: Bytes, value: RedisObject) {
         self.expire_before_overwrite(&key);
+        self.before_change(&key);
         self.expires.remove(&key);
         self.touch_lru(&key);
         self.touch_lfu(&key);
@@ -533,7 +601,7 @@ impl Database {
         }
         self.used_memory += new_size;
         self.retrack_volatile(&key, &value);
-        self.data.insert(key, value);
+        self.data_insert(key, value);
     }
 
     /// A write replacing `key` first deletes it if it is logically expired
@@ -574,6 +642,7 @@ impl Database {
     /// Set a value, keeping the existing expiration if any.
     pub fn set_keep_ttl(&mut self, key: Bytes, value: RedisObject) {
         self.expire_before_overwrite(&key);
+        self.before_change(&key);
         self.touch_lru(&key);
         self.touch_lfu(&key);
         self.bump_version(&key);
@@ -587,7 +656,7 @@ impl Database {
         }
         self.used_memory += new_size;
         self.retrack_volatile(&key, &value);
-        self.data.insert(key, value);
+        self.data_insert(key, value);
     }
 
     /// Check if a key exists (with lazy expiration).
@@ -611,12 +680,13 @@ impl Database {
 
     /// `remove` without recording the change for client-side caching.
     fn remove_untracked(&mut self, key: &Bytes) -> Option<RedisObject> {
+        self.before_change(key);
         self.expires.remove(key);
         self.untrack_volatile(key);
         self.lru_map.remove(key);
         self.lfu_map.remove(key);
         self.versions.remove(key);
-        if let Some(obj) = self.data.remove(key) {
+        if let Some(obj) = self.data_remove(key) {
             // Deleting a key wakes clients blocked on it (XREADGROUP must
             // learn its stream is gone).
             if !self.watched.is_empty() && self.watched.contains_key(key) {
@@ -633,6 +703,7 @@ impl Database {
     /// Set expiration on a key.
     pub fn set_expire(&mut self, key: &Bytes, when: Instant) -> bool {
         if self.data.contains_key(key) {
+            self.before_change(key);
             self.expires.insert(key.clone(), when);
             // Changing a TTL modifies the key for WATCH purposes.
             self.bump_version(key);
@@ -644,11 +715,13 @@ impl Database {
 
     /// Remove expiration from a key.
     pub fn persist(&mut self, key: &Bytes) -> bool {
-        let removed = self.expires.remove(key).is_some();
-        if removed {
-            self.bump_version(key);
+        if !self.expires.contains_key(key) {
+            return false;
         }
-        removed
+        self.before_change(key);
+        self.expires.remove(key);
+        self.bump_version(key);
+        true
     }
 
     /// Get the expiration time for a key.
@@ -707,8 +780,14 @@ impl Database {
 
     /// Clear all data.
     pub fn flush(&mut self) {
-        self.data.clear();
-        self.expires.clear();
+        // As in Valkey, flushing data a point-in-time save is writing
+        // cancels the save.
+        if let Some(snap) = self.snapshot.as_deref_mut() {
+            snap.cancel();
+        }
+        // Fresh tables: the memory goes back to the allocator.
+        self.data = IndexMap::new();
+        self.expires = HashMap::new();
         self.lru_map.clear();
         self.lfu_map.clear();
         self.versions.clear();
@@ -811,7 +890,11 @@ impl Database {
         if self.expire_lazily(from) {
             return false;
         }
-        if let Some(value) = self.data.remove(from) {
+        if self.data.contains_key(from) {
+            self.before_change(from);
+            self.before_change(&to);
+        }
+        if let Some(value) = self.data_remove(from) {
             self.track_change(from, false);
             let expire = self.expires.remove(from);
             // [C1] Remove source from lru/lfu maps
@@ -828,7 +911,7 @@ impl Database {
             self.lfu_map.remove(&to);
             self.untrack_volatile(from);
             self.retrack_volatile(&to, &value);
-            self.data.insert(to.clone(), value);
+            self.data_insert(to.clone(), value);
             if let Some(exp) = expire {
                 self.expires.insert(to.clone(), exp);
             }
@@ -861,6 +944,7 @@ impl Database {
     pub fn swap_with(&mut self, other: &mut Database) {
         std::mem::swap(&mut self.data, &mut other.data);
         std::mem::swap(&mut self.expires, &mut other.expires);
+        std::mem::swap(&mut self.snapshot, &mut other.snapshot);
         std::mem::swap(&mut self.lru_map, &mut other.lru_map);
         std::mem::swap(&mut self.lfu_map, &mut other.lfu_map);
         // [M4] Also swap used_memory
@@ -880,6 +964,7 @@ impl Database {
             return false;
         }
         if let Some(value) = self.data.get(from).cloned() {
+            self.before_change(&to);
             let expire = self.expires.get(from).copied();
             // [C3] If destination already exists, subtract its memory before overwriting
             if let Some(old_dest) = self.data.get(&to) {
@@ -895,7 +980,7 @@ impl Database {
             let new_size = to.len() + value.estimate_memory() + 64;
             self.used_memory += new_size;
             self.retrack_volatile(&to, &value);
-            self.data.insert(to.clone(), value);
+            self.data_insert(to.clone(), value);
             if let Some(exp) = expire {
                 self.expires.insert(to.clone(), exp);
             }
@@ -1042,6 +1127,7 @@ impl Database {
 
     /// Insert a key-value pair directly (used by persistence loading).
     pub fn set_raw(&mut self, key: Bytes, value: RedisObject) {
+        self.before_change(&key);
         let new_size = key.len() + value.estimate_memory() + 64;
         if let Some(old) = self.data.get(&key) {
             let old_size = key.len() + old.estimate_memory() + 64;
@@ -1052,13 +1138,14 @@ impl Database {
         self.touch_lru(&key);
         self.touch_lfu(&key);
         self.retrack_volatile(&key, &value);
-        self.data.insert(key, value);
+        self.data_insert(key, value);
     }
 
     /// Set expiration directly (used by persistence loading).
     pub fn set_expire_raw(&mut self, key: Bytes, when: Instant) {
         // [H7] Only set expiry if the key actually exists in data
         if self.data.contains_key(&key) {
+            self.before_change(&key);
             self.expires.insert(key, when);
         }
     }

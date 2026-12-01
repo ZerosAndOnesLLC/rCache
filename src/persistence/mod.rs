@@ -1,4 +1,5 @@
 pub mod aof;
+pub mod bgsave;
 pub mod crc64;
 pub mod dump;
 pub mod listpack;
