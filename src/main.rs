@@ -19,8 +19,7 @@ use server::Server;
 use storage::Store;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::from_default_env().add_directive("rcache=info".parse().unwrap()),
@@ -28,6 +27,31 @@ async fn main() {
         .init();
 
     let config = Config::from_args();
+    let workers = config.worker_threads.unwrap_or_else(default_worker_threads);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("Cannot start the runtime: {}", e);
+            std::process::exit(1);
+        });
+    runtime.block_on(serve(config));
+}
+
+/// Threads serving connections when `--worker-threads` is not given.
+/// Commands run one at a time (under the store lock), so threads beyond a
+/// few only add contention for it: they parse and write in parallel but
+/// spend more time waiting for the lock than they save.
+fn default_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(DEFAULT_MAX_WORKER_THREADS)
+}
+
+const DEFAULT_MAX_WORKER_THREADS: usize = 4;
+
+async fn serve(config: Config) {
     if let Err(e) = runtime_config::init(&config) {
         eprintln!("\n*** FATAL CONFIG ERROR ***\n>>> {}", e);
         std::process::exit(1);

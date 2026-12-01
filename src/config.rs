@@ -46,6 +46,9 @@ pub struct Config {
     /// `lua-enable-insecure-api` (alias `lua-enable-deprecated-api`):
     /// expose setfenv/getfenv/newproxy to scripts.
     pub lua_enable_insecure_api: bool,
+    /// `--worker-threads`: threads serving connections (`None`: the
+    /// default, see `default_worker_threads`).
+    pub worker_threads: Option<usize>,
 }
 
 impl std::fmt::Debug for Config {
@@ -82,6 +85,7 @@ impl std::fmt::Debug for Config {
             .field("acllog_max_len", &self.acl.log_max_len)
             .field("users", &self.acl.users.len())
             .field("extra", &self.extra.len())
+            .field("worker_threads", &self.worker_threads)
             .finish()
     }
 }
@@ -119,6 +123,7 @@ impl Default for Config {
             },
             extra: Vec::new(),
             lua_enable_insecure_api: false,
+            worker_threads: None,
         }
     }
 }
@@ -261,6 +266,16 @@ impl Config {
                     i += 1;
                     if i < args.len() {
                         config.lfu_decay_time = args[i].parse().unwrap_or(1);
+                    }
+                }
+                "--worker-threads" => {
+                    i += 1;
+                    match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                        Some(n) if (1..=1024).contains(&n) => config.worker_threads = Some(n),
+                        _ => {
+                            eprintln!("Invalid configuration: --worker-threads must be 1-1024");
+                            std::process::exit(1);
+                        }
                     }
                 }
                 "--http-port" => {
