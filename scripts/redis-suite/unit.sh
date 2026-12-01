@@ -21,4 +21,8 @@ for _ in 1 2 3; do
 done
 kill $SPID 2>/dev/null; wait $SPID 2>/dev/null
 summarize "$1" "$LOG"
+# Same columns as run-suite.sh's summary.tsv, for compare.py.
+printf "%s\t%s\t%s\t%s\t0\t0\tno\t0\t%s\n" "$1" "$(grep -c '^\[ok\]' "$LOG")" \
+  "$(grep -c '^\[err\]' "$LOG")" "$(grep -c '^\[exception\]' "$LOG")" \
+  "$(grep -c '^\[TIMEOUT\]' "$LOG")" >> "$WORK/unit-summary.tsv"
 grep -h panicked "$LOG.server"
