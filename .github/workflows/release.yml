@@ -36,46 +36,86 @@ jobs:
           fi
 
   build:
-    name: build ${{ matrix.target }}
+    name: build ${{ matrix.name }}
     needs: verify
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - name: linux x86_64
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
+          - name: linux aarch64
             os: ubuntu-24.04-arm
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
+            targets: aarch64-unknown-linux-gnu
+          # Both macOS targets in one job: macOS runners are scarce, so each
+          # extra job waits in the queue again. Apple's toolchain builds the
+          # Intel binary on Apple silicon. Pinned rather than macos-latest so
+          # the build image only changes on purpose.
+          - name: macos (aarch64 + x86_64)
+            os: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    env:
+      # Oldest macOS the binaries support (also used by C code such as the
+      # vendored Lua), instead of the runner's own SDK version.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+
+      - name: Add targets
+        run: rustup target add ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+          done
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          for target in ${{ matrix.targets }}; do
+            bin="target/$target/release/rcache"
+            file "$bin"
+            case "$target" in
+              x86_64-*) want="x86[-_]64" ;;
+              aarch64-*) want="arm64|aarch64" ;;
+            esac
+            file "$bin" | grep -Eq "$want" || { echo "::error::$bin is not a $target binary"; exit 1; }
+            # Run it where this machine can (natively, or Intel under Rosetta).
+            if "$bin" --version; then
+              "$bin" --version | grep -q "${TAG#v}" \
+                || { echo "::error::$bin reports the wrong version"; exit 1; }
+            elif [ "$(uname -m)" = "${target%%-*}" ] || { [ "$(uname -m)" = arm64 ] && [ "${target%%-*}" = aarch64 ]; }; then
+              echo "::error::$bin does not run on its own architecture"; exit 1
+            else
+              echo "::notice::$bin not runnable on $(uname -m); architecture checked only"
+            fi
+          done
 
       - name: Package
         shell: bash
         run: |
-          name="rcache-${TAG}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/rcache" README.md LICENSE CHANGELOG.md "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          for target in ${{ matrix.targets }}; do
+            name="rcache-${TAG}-${target}"
+            mkdir -p "dist/$name"
+            # THIRD_PARTY_NOTICES.md: the BSD-3 license of the embedded
+            # Valkey command metadata requires its notice in binary releases.
+            cp "target/$target/release/rcache" README.md LICENSE CHANGELOG.md THIRD_PARTY_NOTICES.md "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
 
       - name: Upload to release
         shell: bash
