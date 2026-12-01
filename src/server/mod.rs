@@ -424,6 +424,8 @@ impl Server {
                             continue;
                         }
                     };
+                    // Replies go out immediately (no Nagle delay), as in Valkey.
+                    let _ = socket.set_nodelay(true);
                     let local = connection::LocalEnd::of(&socket);
 
                     let state = Arc::clone(&tls_state);
