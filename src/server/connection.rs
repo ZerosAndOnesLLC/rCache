@@ -195,6 +195,13 @@ pub struct Connection {
     keep_store: bool,
     /// Commands run under `held_store` so far.
     held_cmds: u32,
+    /// The arguments run_command executed, handed back so the caller
+    /// needs no copy of them (command log).
+    returned_args: Option<Vec<Bytes>>,
+    /// The CLIENT LIST `cmd` label last published, when static.
+    published_label: Option<&'static str>,
+    /// The registry entry was synced at least once.
+    handle_synced: bool,
 }
 
 /// CLIENT REPLY state.
@@ -402,6 +409,9 @@ impl Connection {
             held_store: None,
             keep_store: false,
             held_cmds: 0,
+            returned_args: None,
+            published_label: None,
+            handle_synced: false,
         }
     }
 
@@ -830,7 +840,19 @@ impl Connection {
                         None => "UNKNOWN".into(),
                     };
                 let label = self.state.registry.label(&args);
-                super::clients::ClientHandle::set_text(&self.handle.cmd, &label);
+                let static_label = match &label {
+                    std::borrow::Cow::Borrowed(l) => Some(*l),
+                    std::borrow::Cow::Owned(_) => None,
+                };
+                if static_label.is_none()
+                    || !std::ptr::eq(
+                        static_label.unwrap_or_default(),
+                        self.published_label.unwrap_or_default(),
+                    )
+                {
+                    super::clients::ClientHandle::set_text(&self.handle.cmd, &label);
+                    self.published_label = static_label;
+                }
                 self.handle.touch();
 
                 self.suppress_reply = false;
@@ -838,8 +860,16 @@ impl Connection {
                 self.unknown_cmd = false;
                 self.queued_cmd = false;
                 self.last_exec_us = None;
-                let start = std::time::Instant::now();
-                let response = self.execute_command(args.clone(), &cmd_name).await;
+                // A plain command reaches run_command, which times it and
+                // hands its arguments back; the others keep a copy.
+                let plain = !self.in_multi && !handled_by_connection(&cmd_name);
+                let kept_args = (!plain).then(|| args.clone());
+                let start = (!plain).then(std::time::Instant::now);
+                self.returned_args = None;
+                let response = self.execute_command(args, &cmd_name).await;
+                let args = kept_args
+                    .or_else(|| self.returned_args.take())
+                    .unwrap_or_default();
                 // CLIENT CACHING applies to the next command or transaction.
                 if self.tracking_caching && !self.in_multi && cmd_name != "CLIENT" {
                     self.tracking_caching = false;
@@ -847,7 +877,7 @@ impl Connection {
                 // Blocking commands report only their final, non-blocked run.
                 let elapsed_us = self
                     .last_exec_us
-                    .unwrap_or_else(|| start.elapsed().as_micros() as u64);
+                    .unwrap_or_else(|| start.map_or(0, |start| start.elapsed().as_micros() as u64));
                 super::eventloop::command(elapsed_us);
                 let response = self.convert_to_resp3(response);
                 // (Un)subscribe confirmations are push messages, even in RESP2.
@@ -865,7 +895,11 @@ impl Connection {
                 } else {
                     response
                 };
-                self.sync_handle();
+                // Plain commands don't change what the registry entry shows.
+                if !plain || !self.handle_synced {
+                    self.sync_handle();
+                    self.handle_synced = true;
+                }
                 if matches!(
                     &*cmd_name,
                     "WATCH"
@@ -1682,6 +1716,7 @@ impl Connection {
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;
+        self.returned_args = Some(std::mem::take(&mut ctx.args));
 
         super::blocking::signal_ready(&self.state, &mut store);
         crate::notification::flush(&self.state, &mut store).await;
@@ -2170,6 +2205,9 @@ impl Connection {
     /// state, or `None` to process it normally.
     fn busy_reply(&self, cmd_name: &str, args: &[Bytes]) -> Option<RespValue> {
         use crate::scripting_engine::{functions, run};
+        if !run::script_running() {
+            return None;
+        }
         let threshold_ms = crate::runtime_config::get().lua_time_limit_ms();
         let is_eval = run::busy_script(std::time::Duration::from_millis(threshold_ms))?;
         let sub = args

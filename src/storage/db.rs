@@ -234,6 +234,12 @@ impl Database {
     }
 
     /// Take watched keys modified since the last call.
+    /// Keys blocked clients wait on were modified since `take_ready`.
+    #[inline]
+    pub fn has_ready(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     pub fn take_ready(&mut self) -> Vec<Bytes> {
         std::mem::take(&mut self.ready)
     }

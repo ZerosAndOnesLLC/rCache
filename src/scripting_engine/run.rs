@@ -73,6 +73,11 @@ pub(crate) fn kill(is_eval: bool) -> RespValue {
 
 /// If a script has been running for at least `threshold`, whether it is an
 /// EVAL script (`true`) or a function (`false`).
+/// Some script is executing (one atomic load).
+pub(crate) fn script_running() -> bool {
+    ANY_RUNNING.load(Ordering::Acquire)
+}
+
 pub(crate) fn busy_script(threshold: Duration) -> Option<bool> {
     if !ANY_RUNNING.load(Ordering::Acquire) {
         return None;
