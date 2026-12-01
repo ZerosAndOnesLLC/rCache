@@ -71,7 +71,7 @@ jobs:
           rm -rf "$WORK" && mkdir -p "$WORK"
           scripts/redis-suite/run-suite.sh
           # Units the harness must start itself (ACL, auth).
-          for u in unit/acl unit/acl-v2 unit/auth; do
+          for u in unit/acl unit/acl-v2 unit/acl-role unit/auth unit/hotkeys unit/info unit/limits unit/obuf-limits; do
             scripts/redis-suite/harness.sh "$u"
           done
 
