@@ -1,7 +1,8 @@
 name: Valkey test suite
 
-# Runs the Valkey Tcl test suite against rCache on the self-hosted runners and
-# fails on regressions against scripts/redis-suite/valkey-baseline.tsv.
+# Runs the Valkey Tcl test suite against rCache on GitHub-hosted runners (free
+# for public repositories) and fails on regressions against
+# scripts/redis-suite/valkey-baseline.tsv.
 on:
   pull_request:
   workflow_dispatch:
@@ -22,45 +23,39 @@ concurrency:
 jobs:
   valkey-suite:
     name: Valkey suite
-    # Self-hosted runners execute PR code: never run for pull requests from
-    # forks (this repository is public).
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, zo-local]
+    runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check runner tools
-        run: |
-          missing=""
-          for t in tclsh make gcc curl python3; do
-            command -v "$t" >/dev/null || missing="$missing $t"
-          done
-          if [ -n "$missing" ]; then
-            echo "::error::Missing on this runner:$missing (e.g. apt install tcl build-essential curl python3)"
-            exit 1
-          fi
+      - name: Install Tcl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tcl
 
       - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build rCache
         run: cargo build --release --locked
 
-      - name: Build Valkey (cached per runner)
+      - name: Cache Valkey build
+        id: valkey-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/valkey/valkey-${{ env.VALKEY_VERSION }}
+          key: valkey-${{ env.VALKEY_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Build Valkey
         id: valkey
         run: |
-          root="$HOME/.cache/rcache-ci/valkey"
+          root="$RUNNER_TEMP/valkey"
           src="$root/valkey-$VALKEY_VERSION"
-          mkdir -p "$root"
-          # One build per runner machine, even with concurrent jobs.
-          exec 9>"$root/.lock"
-          flock 9
           if [ ! -x "$src/src/valkey-server" ] || [ ! -x "$src/src/valkey-cli" ]; then
-            rm -rf "$src"
+            rm -rf "$src" && mkdir -p "$root"
             curl -fsSL "https://github.com/valkey-io/valkey/archive/refs/tags/$VALKEY_VERSION.tar.gz" \
               | tar xz -C "$root"
-            make -C "$src" -j"$(nproc)" >"$root/build-$VALKEY_VERSION.log" 2>&1 \
-              || { tail -50 "$root/build-$VALKEY_VERSION.log"; exit 1; }
+            make -C "$src" -j"$(nproc)" >"$root/build.log" 2>&1 \
+              || { tail -50 "$root/build.log"; exit 1; }
           fi
           echo "src=$src" >> "$GITHUB_OUTPUT"
 
