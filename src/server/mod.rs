@@ -5,6 +5,7 @@ mod background_save;
 pub(crate) mod blocking;
 mod client_filter;
 pub(crate) mod clients;
+mod command_stats;
 pub(crate) mod connection;
 pub(crate) mod eventloop;
 pub(crate) mod info;
@@ -60,7 +61,7 @@ pub struct NamespaceInfo {
 
 #[allow(dead_code)]
 pub struct SharedState {
-    pub store: Mutex<Store>,
+    pub store: crate::storage::StoreLock,
     pub config: Config,
     pub registry: CommandRegistry,
     pub start_time: Instant,
@@ -86,7 +87,7 @@ pub struct SharedState {
     /// Function library.
     pub function_library: FunctionLibrary,
     /// Per-command latency statistics.
-    pub latency_stats: Mutex<HashMap<String, LatencyStats>>,
+    pub latency_stats: command_stats::CommandStats,
     /// Named namespaces (multi-tenancy).
     pub namespaces: Mutex<HashMap<String, Store>>,
     /// Per-IP AUTH failure tracking for brute-force backoff that survives
@@ -160,7 +161,7 @@ impl SharedState {
 
     /// CONFIG RESETSTAT: reset INFO statistics (not the slowlog).
     pub async fn reset_stats(&self) {
-        self.latency_stats.lock().await.clear();
+        self.latency_stats.clear();
         if let Ok(mut e) = self.error_stats.lock() {
             e.clear();
         }
@@ -263,7 +264,7 @@ impl Server {
         ));
 
         let state = Arc::new(SharedState {
-            store: Mutex::new(store),
+            store: crate::storage::StoreLock::new(store),
             config: self.config.clone(),
             registry: CommandRegistry::new(),
             start_time: Instant::now(),
@@ -278,7 +279,7 @@ impl Server {
             connected_clients: AtomicU64::new(0),
             script_cache: ScriptCache::new(),
             function_library: FunctionLibrary::new(),
-            latency_stats: Mutex::new(HashMap::new()),
+            latency_stats: command_stats::CommandStats::default(),
             namespaces: Mutex::new(HashMap::new()),
             tracking: std::sync::Mutex::new(tracking::TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),

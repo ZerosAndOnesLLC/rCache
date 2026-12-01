@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// `CONTROL` is global: tests that run a whole save take turns.
-static SERIAL: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static SERIAL: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 fn run(reg: &CommandRegistry, store: &mut Store, db: usize, parts: &[&str]) -> RespValue {
     let mut ctx = CommandContext {
@@ -450,7 +450,7 @@ async fn background_save_under_concurrent_clients() {
     let reg = Arc::new(CommandRegistry::new());
     let dir = temp_dir("drive");
     let path = dir.join("dump.rdb");
-    let store = Arc::new(Mutex::new(Store::new(16)));
+    let store = Arc::new(crate::storage::StoreLock::new(Store::new(16)));
     let (expected, job) = {
         let mut s = store.lock().await;
         populate(&reg, &mut s, 400);
@@ -532,7 +532,7 @@ async fn cancel_removes_the_temp_file() {
     let reg = CommandRegistry::new();
     let dir = temp_dir("cancel");
     let path = dir.join("dump.rdb");
-    let store = Arc::new(Mutex::new(Store::new(16)));
+    let store = Arc::new(crate::storage::StoreLock::new(Store::new(16)));
     let job = {
         let mut s = store.lock().await;
         populate(&reg, &mut s, 200);
@@ -589,7 +589,7 @@ async fn scheduled_save_runs_or_is_cancelled() {
     };
     // A second save cannot start meanwhile.
     assert!(matches!(begin(&mut store), Err(StartError::InProgress)));
-    let store = Mutex::new(store);
+    let store = crate::storage::StoreLock::new(store);
     assert_eq!(drive(&store, job).await, Outcome::Saved);
     let (_, e) = entries(&std::fs::read(dir.join("dump.rdb")).unwrap());
     assert_eq!(e.len(), 1);

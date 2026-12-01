@@ -24,7 +24,7 @@ use std::sync::{LazyLock, Mutex as StdMutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 use super::crc64::{crc64, crc64_update, crc64_zeros};
 use super::rdb;
@@ -341,7 +341,7 @@ fn progress(id: u64, f: impl FnOnce(&mut Running)) -> bool {
 /// Write save `job` to its file: batches of the snapshot until it is
 /// complete, then the checksum, magic, fsync and rename. The store lock is
 /// only held while a batch is serialized.
-pub async fn drive(store: &Mutex<Store>, job: Job) -> Outcome {
+pub async fn drive(store: &crate::storage::StoreLock, job: Job) -> Outcome {
     let id = job.id;
     let temp_path = job.temp_path.clone();
     let result = write_snapshot(store, job).await;
@@ -379,7 +379,7 @@ pub async fn drive(store: &Mutex<Store>, job: Job) -> Outcome {
     outcome
 }
 
-async fn write_snapshot(store: &Mutex<Store>, job: Job) -> io::Result<Outcome> {
+async fn write_snapshot(store: &crate::storage::StoreLock, job: Job) -> io::Result<Outcome> {
     let Job {
         id,
         file,

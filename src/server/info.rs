@@ -468,11 +468,7 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
                 let (user, sys) = cpu_seconds();
                 // Time spent running commands (Valkey: time the main thread
                 // was busy rather than waiting for events).
-                let active_us: u64 = state
-                    .latency_stats
-                    .try_lock()
-                    .map(|stats| stats.values().map(|s| s.total_us).sum())
-                    .unwrap_or(0);
+                let active_us = state.latency_stats.total_us();
                 let active = active_us as f64 / 1e6;
                 let _ = write!(
                     out,
@@ -485,7 +481,8 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
             "modules" => out.push_str("# Modules\r\n"),
             "commandstats" => {
                 out.push_str("# Commandstats\r\n");
-                if let Ok(stats) = state.latency_stats.try_lock() {
+                {
+                    let stats = state.latency_stats.snapshot();
                     let mut names: Vec<&String> = stats.keys().collect();
                     names.sort();
                     for name in names {
@@ -516,7 +513,8 @@ pub fn build(state: &SharedState, store: &Store, args: &[String], extra: &Extra)
             "latencystats" => {
                 out.push_str("# Latencystats\r\n");
                 let percentiles = rc.latency_percentiles();
-                if let Ok(stats) = state.latency_stats.try_lock() {
+                {
+                    let stats = state.latency_stats.snapshot();
                     let mut names: Vec<&String> = stats
                         .iter()
                         .filter(|(_, s)| !s.histogram.is_empty())

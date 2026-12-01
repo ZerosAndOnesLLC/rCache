@@ -856,40 +856,46 @@ impl Connection {
                 let exec_stats = std::mem::take(&mut self.exec_stats);
                 if !auth_rejected {
                     let histograms = crate::runtime_config::get().latency_tracking();
-                    let mut stats = self.state.latency_stats.lock().await;
-                    for (run, _) in &script_stats {
-                        for (name, c) in &run.commands {
-                            let entry = stats.entry(name.to_lowercase()).or_default();
-                            entry.count += c.calls;
-                            entry.failed += c.failed;
-                            entry.rejected += c.rejected;
-                            entry.total_us += c.usec;
+                    let (unknown, queued, rejected) =
+                        (self.unknown_cmd, self.queued_cmd, self.rejected);
+                    self.state.latency_stats.with(|stats| {
+                        for (run, _) in &script_stats {
+                            for (name, c) in &run.commands {
+                                let entry = stats.entry(name.to_lowercase()).or_default();
+                                entry.count += c.calls;
+                                entry.failed += c.failed;
+                                entry.rejected += c.rejected;
+                                entry.total_us += c.usec;
+                            }
                         }
-                    }
-                    // Commands EXEC ran count individually.
-                    for (name, us, failed) in exec_stats {
-                        stats
-                            .entry(name)
-                            .or_default()
-                            .record_call(us, failed, histograms);
-                    }
-                    // Unknown commands only count as errors.
-                    if !self.unknown_cmd && !self.queued_cmd {
-                        let entry = stats.entry(label).or_default();
-                        let unblocked =
-                            matches!(&response, RespValue::Error(e) if e.starts_with("UNBLOCKED"));
-                        if self.rejected {
-                            entry.rejected += 1;
-                        } else if unblocked {
-                            // CLIENT UNBLOCK ... ERROR: the call is refused
-                            // after it was made.
-                            entry.count += 1;
-                            entry.rejected += 1;
-                        } else {
-                            let failed = matches!(response, RespValue::Error(_));
-                            entry.record_call(elapsed_us, failed, histograms);
+                        // Commands EXEC ran count individually.
+                        for (name, us, failed) in exec_stats {
+                            stats
+                                .entry(name)
+                                .or_default()
+                                .record_call(us, failed, histograms);
                         }
-                    }
+                        // Unknown commands only count as errors.
+                        if !unknown && !queued {
+                            let entry = match stats.get_mut(label.as_str()) {
+                            Some(e) => e,
+                            None => stats.entry(label).or_default(),
+                        };
+                            let unblocked =
+                                matches!(&response, RespValue::Error(e) if e.starts_with("UNBLOCKED"));
+                            if rejected {
+                                entry.rejected += 1;
+                            } else if unblocked {
+                                // CLIENT UNBLOCK ... ERROR: the call is refused
+                                // after it was made.
+                                entry.count += 1;
+                                entry.rejected += 1;
+                            } else {
+                                let failed = matches!(response, RespValue::Error(_));
+                                entry.record_call(elapsed_us, failed, histograms);
+                            }
+                        }
+                    });
                 }
                 let script_calls: u64 = script_stats
                     .iter()
