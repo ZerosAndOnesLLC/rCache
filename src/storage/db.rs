@@ -175,6 +175,27 @@ impl Database {
         }
     }
 
+    /// Position in the ready list, for [`unready_since`](Self::unready_since).
+    pub fn ready_mark(&self) -> usize {
+        self.ready.len()
+    }
+
+    /// Withdraw the "ready" marks recorded since `mark` for keys that still
+    /// exist. For commands whose writes must not wake blocked clients
+    /// (XREADGROUP's consumer bookkeeping): a deleted key stays ready, since
+    /// blocked XREADGROUP clients must learn their stream is gone.
+    pub fn unready_since(&mut self, mark: usize) {
+        if self.ready.len() <= mark {
+            return;
+        }
+        let tail = self.ready.split_off(mark);
+        for key in tail {
+            if !self.data.contains_key(&key) {
+                self.ready.push(key);
+            }
+        }
+    }
+
     /// Take watched keys modified since the last call.
     pub fn take_ready(&mut self) -> Vec<Bytes> {
         std::mem::take(&mut self.ready)

@@ -1053,7 +1053,14 @@ pub fn cmd_xread(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_xreadgroup(ctx: &mut CommandContext) -> RespValue {
-    xread_generic(ctx, true)
+    // Delivering entries or creating/updating a consumer doesn't give other
+    // blocked readers anything new, so (as in Valkey) it doesn't wake them.
+    // Otherwise two blocked XREADGROUP clients wake each other endlessly.
+    let db_index = ctx.db_index;
+    let mark = ctx.store.db(db_index).ready_mark();
+    let reply = xread_generic(ctx, true);
+    ctx.store.db_mut(db_index).unready_since(mark);
+    reply
 }
 
 // === XGROUP ===
