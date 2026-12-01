@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -32,6 +33,8 @@ const QUERY_BUF_BASE: usize = 16 * 1024;
 const QUERY_BUF_RESIZE_THRESHOLD: usize = 32 * 1024;
 /// An empty query buffer is released after this much idle time.
 const QUERY_BUF_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Shortest wait between two idle checks of a connection.
+const IDLE_CHECK_MIN: std::time::Duration = std::time::Duration::from_millis(100);
 /// Replies of pipelined commands are batched and written together (like
 /// Valkey's per-event-loop write); a batch is written early once it holds
 /// this much.
@@ -422,6 +425,13 @@ impl Connection {
     }
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // One timer for the idle checks (query buffer release, idle
+        // timeout), re-armed only when it fires: arming timers around every
+        // read cost more than the read itself (the timer wheel is shared).
+        // Idle time is measured on the cron-refreshed clock from
+        // `idle_since` (the last read, or the last idle check that acted).
+        let mut idle_timer = Box::pin(tokio::time::sleep(QUERY_BUF_IDLE_RELEASE));
+        let mut idle_since = crate::storage::clock::lru_clock_ms();
         loop {
             let in_pubsub = self.monitoring || self.in_pubsub_mode();
 
@@ -500,7 +510,7 @@ impl Connection {
                 let can_release = (self.buffer.is_empty() && self.buffer.capacity() > 0)
                     || self.buffer.capacity() - self.buffer.len() > QUERY_BUF_BASE;
                 let read = tokio::select! {
-                    r = tokio::time::timeout(READ_IDLE_TIMEOUT, self.stream.read_buf(&mut self.buffer)) => r,
+                    r = self.stream.read_buf(&mut self.buffer) => r,
                     _ = self.handle.killed() => {
                         // CLIENT KILL from another connection.
                         self.cleanup_pubsub().await;
@@ -510,44 +520,59 @@ impl Connection {
                     // redirected here by another client).
                     Some(push) = self.tracking_rx.recv() => {
                         self.write_tracking_push(push).await?;
+                        idle_since = crate::storage::clock::lru_clock_ms();
                         continue;
                     }
-                    // Idle with an empty buffer: release it (like Redis's
-                    // clientsCron), then keep waiting.
-                    _ = tokio::time::sleep(QUERY_BUF_IDLE_RELEASE), if can_release => {
-                        if super::clients::CRON_PAUSED.load(Ordering::Relaxed) {
-                            // DEBUG PAUSE-CRON: try again later.
+                    _ = &mut idle_timer => {
+                        let idle = Duration::from_millis(
+                            (crate::storage::clock::lru_clock_ms() - idle_since).max(0) as u64,
+                        );
+                        if can_release && idle >= QUERY_BUF_IDLE_RELEASE {
+                            // Idle with an empty buffer: release it (like
+                            // Redis's clientsCron), then keep waiting.
+                            idle_timer.as_mut().reset(tokio::time::Instant::now() + QUERY_BUF_IDLE_RELEASE);
+                            if super::clients::CRON_PAUSED.load(Ordering::Relaxed) {
+                                // DEBUG PAUSE-CRON: try again later.
+                                continue;
+                            }
+                            idle_since = crate::storage::clock::lru_clock_ms();
+                            if self.buffer.is_empty() {
+                                self.buffer = BytesMut::new();
+                                self.qbuf_private = false;
+                            } else {
+                                // Partial command: keep only what is buffered.
+                                let mut trimmed = BytesMut::with_capacity(self.buffer.len());
+                                trimmed.extend_from_slice(&self.buffer);
+                                self.buffer = trimmed;
+                                // Don't pre-size again until more data arrives.
+                                self.qbuf_trimmed = true;
+                            }
+                            self.report_query_buffer();
                             continue;
                         }
-                        if self.buffer.is_empty() {
-                            self.buffer = BytesMut::new();
-                            self.qbuf_private = false;
-                        } else {
-                            // Partial command: keep only what is buffered.
-                            let mut trimmed = BytesMut::with_capacity(self.buffer.len());
-                            trimmed.extend_from_slice(&self.buffer);
-                            self.buffer = trimmed;
-                            // Don't pre-size again until more data arrives.
-                            self.qbuf_trimmed = true;
+                        if idle >= READ_IDLE_TIMEOUT {
+                            // Idle timeout: reap slow/partial or pre-auth
+                            // connections, but let an authenticated client
+                            // with no pending data keep its connection open.
+                            if self.buffer.is_empty() && self.authenticated {
+                                idle_since = crate::storage::clock::lru_clock_ms();
+                                idle_timer.as_mut().reset(tokio::time::Instant::now() + QUERY_BUF_IDLE_RELEASE);
+                                continue;
+                            }
+                            self.cleanup_pubsub().await;
+                            return Ok(());
                         }
-                        self.report_query_buffer();
+                        // Not idle long enough yet: check again when the
+                        // next limit could be reached.
+                        let next = if can_release { QUERY_BUF_IDLE_RELEASE } else { READ_IDLE_TIMEOUT };
+                        let wait = next.saturating_sub(idle).max(IDLE_CHECK_MIN);
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + wait);
                         continue;
                     }
                 };
                 self.qbuf_trimmed = false;
-                let n = match read {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        // Idle timeout: reap slow/partial or pre-auth connections,
-                        // but let an authenticated client with no pending data
-                        // keep its connection open.
-                        if self.buffer.is_empty() && self.authenticated {
-                            continue;
-                        }
-                        self.cleanup_pubsub().await;
-                        return Ok(());
-                    }
-                };
+                idle_since = crate::storage::clock::lru_clock_ms();
+                let n = read?;
                 if n == 0 {
                     self.cleanup_pubsub().await;
                     return Ok(());
