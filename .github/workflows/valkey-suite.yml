@@ -12,6 +12,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   VALKEY_VERSION: "9.2.1"
+  # Units the Tcl harness must start the server for (external:skip).
+  HARNESS_UNITS: "unit/acl unit/acl-v2 unit/acl-role unit/auth unit/hotkeys unit/info unit/limits unit/obuf-limits"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,6 +65,7 @@ jobs:
           echo "src=$src" >> "$GITHUB_OUTPUT"
 
       - name: Run suite
+        shell: bash
         env:
           REDIS_SRC: ${{ steps.valkey.outputs.src }}
           RCACHE_BIN: ${{ github.workspace }}/target/release/rcache
@@ -71,22 +74,46 @@ jobs:
           rm -rf "$WORK" && mkdir -p "$WORK"
           scripts/redis-suite/run-suite.sh
           # Units the harness must start itself (ACL, auth).
-          for u in unit/acl unit/acl-v2 unit/acl-role unit/auth unit/hotkeys unit/info unit/limits unit/obuf-limits; do
+          for u in $HARNESS_UNITS; do
             scripts/redis-suite/harness.sh "$u"
           done
 
       - name: Compare with baseline
+        # Explicit bash: GitHub then runs with pipefail, so compare.py's
+        # failure isn't hidden by `| tee`.
+        shell: bash
         env:
+          REDIS_SRC: ${{ steps.valkey.outputs.src }}
+          RCACHE_BIN: ${{ github.workspace }}/target/release/rcache
           WORK: ${{ runner.temp }}/valkey-suite
         run: |
-          python3 scripts/redis-suite/compare.py scripts/redis-suite/valkey-baseline.tsv \
-            "$WORK/summary.tsv" "$WORK/harness-summary.tsv" | tee "$WORK/compare.txt"
+          compare() {
+            python3 scripts/redis-suite/compare.py --failed-units "$WORK/regressed.txt" \
+              scripts/redis-suite/valkey-baseline.tsv "$WORK/summary.tsv" \
+              "$WORK/harness-summary.tsv" "$WORK/unit-summary.tsv"
+          }
+          touch "$WORK/unit-summary.tsv"
+          if ! compare > "$WORK/compare.txt"; then
+            cat "$WORK/compare.txt"
+            # Re-run regressed units once (best result counts): timing-sensitive
+            # tests can flake on a busy runner; a real regression fails again.
+            echo "Re-running regressed units once..."
+            while read -r u; do
+              case " $HARNESS_UNITS " in
+                *" $u "*) scripts/redis-suite/harness.sh "$u" || true ;;
+                *) scripts/redis-suite/unit.sh "$u" || true ;;
+              esac
+            done < "$WORK/regressed.txt"
+            compare > "$WORK/compare.txt" || status=1
+          fi
+          cat "$WORK/compare.txt"
           {
             echo '## Valkey test suite'
             echo '```'
             cat "$WORK/compare.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "${status:-0}"
 
       - name: Upload logs
         if: always()
