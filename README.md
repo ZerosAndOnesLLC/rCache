@@ -30,7 +30,11 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
   conditions (`IFEQ`/`IFNE`/`NX`/`XX`)
 - **Pub/Sub** — channels, patterns and sharded channels (SSUBSCRIBE/SPUBLISH), RESP3 push messages
 - **Persistence** — RDB snapshots and an append-only file (AOF) with `always`, `everysec` and `no`
-  fsync policies. AOF replay runs through the normal command handlers, logs expiries as absolute
+  fsync policies. `BGSAVE` writes a point-in-time snapshot in the background without forking
+  (Valkey 9.2's "forkless" save): the keyspace is written in small batches with the lock released
+  in between, and keys about to change are copied on write, so clients keep being served and the
+  file holds exactly the data of the moment `BGSAVE` ran (`BGSAVE SCHEDULE`/`CANCEL`, INFO
+  `rdb_*` and `forkless_*` progress metrics). AOF replay runs through the normal command handlers, logs expiries as absolute
   times, applies `MULTI`/`EXEC` blocks atomically and tolerates a truncated tail. `BGREWRITEAOF`
   compacts the file; `WAITAOF` waits for durable writes
 - **Key migration** — `DUMP`, `RESTORE`, `MIGRATE` (between rCache instances)

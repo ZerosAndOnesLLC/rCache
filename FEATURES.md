@@ -103,11 +103,11 @@ defrag, logging, `save`, ...) is accepted and reported but has no effect.
 
 | Feature | rCache | Notes |
 |---|---|---|
-| RDB snapshots (`SAVE`, `BGSAVE`) | Yes | rCache-specific encoding with CRC64 |
+| RDB snapshots (`SAVE`, `BGSAVE`) | Yes | Redis 7.2 / Valkey 9 RDB format; `BGSAVE` is a forkless background save (point-in-time, copy-on-write per key), with `SCHEDULE`/`CANCEL`, `rdb-key-save-delay` and the INFO `forkless_*` metrics |
 | Load RDB files from Redis | No | |
 | Append-only file | Yes | Replays through the command handlers; absolute expiries; atomic `MULTI` blocks; truncated tail tolerated |
 | `appendfsync always` / `everysec` / `no` | Yes | |
-| `BGREWRITEAOF` | Yes | Runs synchronously |
+| `BGREWRITEAOF` | Yes | Runs synchronously; during a `BGSAVE` it is scheduled for when the save ends |
 | `WAITAOF` | Yes | Replica acknowledgements are always 0 |
 | Automatic snapshots (`save` directive) | No | |
 | Multi-part AOF, RDB preamble | No | |

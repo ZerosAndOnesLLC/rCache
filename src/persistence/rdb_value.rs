@@ -804,6 +804,7 @@ pub fn write_millis(buf: &mut Vec<u8>, ms: i64) {
 
 /// Configuration captured once per snapshot (reading the runtime
 /// configuration per key would be costly).
+#[derive(Clone, Copy)]
 struct Limits {
     list_fill: i64,
 }
@@ -852,6 +853,7 @@ fn object_type_with(value: &RedisObject) -> u8 {
 }
 
 /// Serializes values into the Redis RDB encoding.
+#[derive(Clone)]
 pub struct Encoder {
     limits: Limits,
 }

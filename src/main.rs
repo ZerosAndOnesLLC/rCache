@@ -44,6 +44,8 @@ async fn main() {
     }
     tracing::info!("Starting rCache on {}:{}", config.bind, config.port);
 
+    // MEMORY STATS startup.allocated: before the dataset loads.
+    memory::mark_startup();
     let store = load_on_startup(&config);
 
     let server = Server::new(config, store);

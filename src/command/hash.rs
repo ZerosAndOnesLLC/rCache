@@ -369,6 +369,17 @@ pub fn cmd_hrandfield(ctx: &mut CommandContext) -> RespValue {
     let with_values =
         ctx.args.len() > 3 && String::from_utf8_lossy(&ctx.args[3]).to_uppercase() == "WITHVALUES";
 
+    // Valkey's range checks: the count is within ±LONG_MAX, and within half
+    // of that WITHVALUES (two replies per field).
+    if count == Some(i64::MIN) {
+        return RespValue::error(
+            "ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807",
+        );
+    }
+    if with_values && count.is_some_and(|n| !(-(i64::MAX / 2)..=i64::MAX / 2).contains(&n)) {
+        return RespValue::error("ERR value is out of range");
+    }
+
     let empty = || {
         if count.is_some() {
             RespValue::array(vec![])
@@ -410,18 +421,36 @@ pub fn cmd_hrandfield(ctx: &mut CommandContext) -> RespValue {
             RespValue::array(items)
         }
         Some(n) => {
-            // Negative count allows duplicates; cap the magnitude and
-            // guard i64::MIN to avoid an unbounded allocation.
-            let n = match n.checked_neg() {
-                Some(v) if v as u64 <= MAX_RAND_COUNT => v as usize,
-                _ => return RespValue::error("ERR count value is out of range"),
+            // Negative count allows duplicates. Valkey streams such a reply
+            // and stops when the client's output-buffer limit closes the
+            // connection. A count past MAX_RAND_COUNT is produced only up to
+            // that limit (the connection then closes the client the same
+            // way); without a limit it is refused rather than built.
+            let requested = n.unsigned_abs();
+            let byte_cap = if requested <= MAX_RAND_COUNT {
+                u64::MAX
+            } else {
+                let hard = crate::runtime_config::get()
+                    .obuf_limit(crate::runtime_config::ClientClass::Normal)
+                    .hard;
+                if hard == 0 {
+                    return RespValue::error("ERR count value is out of range");
+                }
+                hard
             };
             use rand::seq::IndexedRandom;
             let entries: Vec<(&Bytes, &Bytes)> = hash.live_iter().collect();
-            let mut items = Vec::with_capacity(n * 2);
-            for _ in 0..n {
+            let mut items = Vec::with_capacity(requested.min(MAX_RAND_COUNT) as usize * 2);
+            // Serialized size of a bulk string: `$<len>\r\n<data>\r\n`.
+            let bulk_len = |b: &Bytes| (b.len() + b.len().to_string().len() + 5) as u64;
+            let mut bytes = 0u64;
+            for _ in 0..requested {
                 if let Some((k, v)) = entries.choose(&mut rng) {
                     push(&mut items, k, v);
+                    bytes += bulk_len(k) + if with_values { bulk_len(v) } else { 0 };
+                }
+                if bytes > byte_cap {
+                    break;
                 }
             }
             RespValue::array(items)

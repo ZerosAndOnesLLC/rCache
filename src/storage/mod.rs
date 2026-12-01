@@ -5,6 +5,7 @@ mod expiry;
 pub mod hash_ttl;
 pub mod path_hash;
 pub mod pause;
+pub mod snapshot;
 mod store;
 pub mod stream;
 pub mod tracking_log;
