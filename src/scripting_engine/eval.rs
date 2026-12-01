@@ -380,7 +380,7 @@ pub(crate) fn help_reply(lines: &[&str]) -> RespValue {
     RespValue::array(
         lines
             .iter()
-            .map(|l| RespValue::SimpleString((*l).to_string()))
+            .map(|l| RespValue::SimpleString((*l).to_string().into()))
             .collect(),
     )
 }

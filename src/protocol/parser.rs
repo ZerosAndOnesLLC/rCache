@@ -63,7 +63,7 @@ impl Parser {
     fn parse_simple_string(buf: &[u8]) -> Result<(RespValue, usize), ParseError> {
         let (line, consumed) = Self::read_line(buf, 1)?;
         let s = String::from_utf8_lossy(line).to_string();
-        Ok((RespValue::SimpleString(s), consumed))
+        Ok((RespValue::SimpleString(s.into()), consumed))
     }
 
     fn parse_error(buf: &[u8]) -> Result<(RespValue, usize), ParseError> {
@@ -378,7 +378,7 @@ mod tests {
     fn test_simple_string() {
         let buf = BytesMut::from("+OK\r\n");
         let (val, consumed) = Parser::parse(&buf).unwrap();
-        assert_eq!(val, RespValue::SimpleString("OK".to_string()));
+        assert_eq!(val, RespValue::SimpleString("OK".into()));
         assert_eq!(consumed, 5);
     }
 
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn test_serialization_roundtrip() {
         let values = vec![
-            RespValue::SimpleString("OK".to_string()),
+            RespValue::SimpleString("OK".into()),
             RespValue::Error("ERR test".to_string()),
             RespValue::Integer(42),
             RespValue::BulkString("hello".as_bytes().to_vec().into()),
@@ -649,9 +649,9 @@ mod tests {
         match val {
             RespValue::Map(entries) => {
                 assert_eq!(entries.len(), 2);
-                assert_eq!(entries[0].0, RespValue::SimpleString("key1".to_string()));
+                assert_eq!(entries[0].0, RespValue::SimpleString("key1".into()));
                 assert_eq!(entries[0].1, RespValue::Integer(1));
-                assert_eq!(entries[1].0, RespValue::SimpleString("key2".to_string()));
+                assert_eq!(entries[1].0, RespValue::SimpleString("key2".into()));
                 assert_eq!(entries[1].1, RespValue::Integer(2));
             }
             _ => panic!("expected map"),
@@ -679,7 +679,7 @@ mod tests {
         match val {
             RespValue::Push(items) => {
                 assert_eq!(items.len(), 2);
-                assert_eq!(items[0], RespValue::SimpleString("message".to_string()));
+                assert_eq!(items[0], RespValue::SimpleString("message".into()));
                 assert_eq!(items[1], RespValue::BulkString(bytes::Bytes::from("hello")));
             }
             _ => panic!("expected push"),
@@ -699,11 +699,11 @@ mod tests {
             RespValue::BigNumber("12345".to_string()),
             RespValue::Resp3Null,
             RespValue::Map(vec![(
-                RespValue::SimpleString("a".to_string()),
+                RespValue::SimpleString("a".into()),
                 RespValue::Integer(1),
             )]),
             RespValue::RespSet(vec![RespValue::Integer(1), RespValue::Integer(2)]),
-            RespValue::Push(vec![RespValue::SimpleString("msg".to_string())]),
+            RespValue::Push(vec![RespValue::SimpleString("msg".into())]),
         ];
 
         for val in values {

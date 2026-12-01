@@ -4,7 +4,8 @@ use bytes::{BufMut, Bytes, BytesMut};
 #[derive(Debug, Clone, PartialEq)]
 pub enum RespValue {
     // RESP2 types
-    SimpleString(String),
+    /// Usually a constant (`OK`, `QUEUED`, ...): no allocation for those.
+    SimpleString(std::borrow::Cow<'static, str>),
     Error(String),
     Integer(i64),
     BulkString(Bytes),
@@ -25,7 +26,7 @@ pub enum RespValue {
 
 impl RespValue {
     pub fn ok() -> Self {
-        RespValue::SimpleString("OK".to_string())
+        RespValue::SimpleString(std::borrow::Cow::Borrowed("OK"))
     }
 
     pub fn error(msg: impl Into<String>) -> Self {
@@ -53,7 +54,7 @@ impl RespValue {
         RespValue::BulkString(data.into())
     }
 
-    pub fn simple_string(s: impl Into<String>) -> Self {
+    pub fn simple_string(s: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         RespValue::SimpleString(s.into())
     }
 
@@ -218,7 +219,7 @@ impl RespValue {
     pub fn to_string_lossy(&self) -> String {
         match self {
             RespValue::BulkString(b) => String::from_utf8_lossy(b).to_string(),
-            RespValue::SimpleString(s) => s.clone(),
+            RespValue::SimpleString(s) => s.to_string(),
             RespValue::Integer(n) => n.to_string(),
             _ => String::new(),
         }

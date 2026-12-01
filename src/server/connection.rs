@@ -606,9 +606,8 @@ impl Connection {
         &mut self,
         commands: &mut u64,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        while let Some(reply) = self.try_process_command().await? {
+        while self.try_process_command().await? {
             *commands += 1;
-            self.queue_reply(reply);
             if self.held_store.is_some() {
                 self.held_cmds += 1;
                 if self.held_cmds >= BATCH_MAX_COMMANDS || self.buffer.is_empty() {
@@ -664,18 +663,33 @@ impl Connection {
         }
     }
 
-    /// Queue a reply together with the tracking messages the command
-    /// produced for this client: those from evictions ahead of the command
-    /// first, the rest after the reply (as in Redis). The output counts
-    /// against the client's output-buffer limit.
-    fn queue_reply(&mut self, reply: Option<Bytes>) {
+    /// Queue the tracking messages produced for this client ahead of the
+    /// command (evictions), then the reply, serialized straight into the
+    /// pending output. Returns the output size before this command and the
+    /// reply's position and length in `out_tail` (see `finish_reply`).
+    fn queue_reply(&mut self, reply: Option<&RespValue>) -> (usize, usize, usize) {
         let before = self.out_len;
         for push in std::mem::take(&mut self.pushes_before) {
             self.out_push(push.serialize());
         }
-        if let Some(response) = reply {
-            self.out_push(response);
+        let mark = self.out_tail.len();
+        if let Some(reply) = reply {
+            reply.write_to(&mut self.out_tail);
         }
+        let len = self.out_tail.len() - mark;
+        self.out_len += len;
+        (before, mark, len)
+    }
+
+    /// Drop a reply queued by `queue_reply` (a client refused output).
+    fn unqueue_reply(&mut self, mark: usize, len: usize) {
+        self.out_tail.truncate(mark);
+        self.out_len -= len;
+    }
+
+    /// Queue the tracking messages produced after the command, and count
+    /// the command's output against the client's output-buffer limit.
+    fn finish_reply(&mut self, before: usize) {
         for push in std::mem::take(&mut self.pushes_after) {
             self.out_push(push.serialize());
         }
@@ -790,28 +804,26 @@ impl Connection {
         }
     }
 
-    /// Parse and run the next complete command in the buffer, returning its
-    /// serialized reply.
+    /// Parse and run the next complete command in the buffer, queuing its
+    /// reply (unless CLIENT REPLY OFF / SKIP suppresses it).
     ///
-    /// Returns `Ok(None)` when no complete command is buffered, and
-    /// `Ok(Some(None))` when a command ran but its reply is suppressed
-    /// (CLIENT REPLY OFF / SKIP).
+    /// Returns `Ok(false)` when no complete command is buffered.
     async fn try_process_command(
         &mut self,
-    ) -> Result<Option<Option<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         if self.buffer.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
 
         loop {
             let (args, consumed) =
                 match crate::protocol::request::parse_client(&self.buffer, self.authenticated) {
-                    crate::protocol::request::Request::Incomplete => return Ok(None),
+                    crate::protocol::request::Request::Incomplete => return Ok(false),
                     crate::protocol::request::Request::Empty(n) => {
                         // Empty line or zero-length multibulk: nothing to run.
                         let _ = self.buffer.split_to(n);
                         if self.buffer.is_empty() {
-                            return Ok(None);
+                            return Ok(false);
                         }
                         continue;
                     }
@@ -820,9 +832,10 @@ impl Connection {
                         // protocol error the stream can't be resynchronised.
                         self.buffer.clear();
                         self.close_after_reply = true;
-                        return Ok(Some(Some(
-                            RespValue::error(format!("ERR Protocol error: {}", msg)).serialize(),
-                        )));
+                        let error = RespValue::error(format!("ERR Protocol error: {}", msg));
+                        let (before, _, _) = self.queue_reply(Some(&error));
+                        self.finish_reply(before);
+                        return Ok(true);
                     }
                     crate::protocol::request::Request::Command(args, n) => (args, n),
                 };
@@ -1008,9 +1021,8 @@ impl Connection {
                         .record_error_from(e, is_script_command(&cmd_name));
                 }
 
-                let reply = self
-                    .apply_reply_mode(response, pubsub_push)
-                    .map(|r| r.serialize());
+                let reply = self.apply_reply_mode(response, pubsub_push);
+                let (out_before, reply_at, reply_len) = self.queue_reply(reply.as_ref());
 
                 // Commands scripts ran are logged before the script command.
                 for (call_args, usec) in script_slow_calls {
@@ -1018,8 +1030,7 @@ impl Connection {
                 }
                 // AUTH and HELLO are never logged (they carry credentials).
                 if !matches!(&*cmd_name, "AUTH" | "HELLO") && !auth_rejected {
-                    let reply_len = reply.as_ref().map_or(0, |r| r.len() as u64);
-                    self.commandlog_record(&args, elapsed_us, consumed as u64, reply_len);
+                    self.commandlog_record(&args, elapsed_us, consumed as u64, reply_len as u64);
                 }
 
                 self.state
@@ -1028,18 +1039,18 @@ impl Connection {
                 if !self.authenticated && !self.ever_authenticated {
                     // A client that never authenticated may not make the
                     // server hold more than a little output for it.
-                    let size = reply.as_ref().map_or(0, |r| r.len());
                     let size = if ENFORCE_REPLY_LIST.load(Ordering::Relaxed) {
-                        size.max(REPLY_LIST_BLOCK)
+                        reply_len.max(REPLY_LIST_BLOCK)
                     } else {
-                        size
+                        reply_len
                     };
                     if size > UNAUTHENTICATED_REPLY_LIMIT {
+                        self.unqueue_reply(reply_at, reply_len);
                         self.handle.kill();
-                        return Ok(Some(None));
                     }
                 }
-                return Ok(Some(reply));
+                self.finish_reply(out_before);
+                return Ok(true);
             }
         }
     }
