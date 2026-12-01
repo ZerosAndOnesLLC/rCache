@@ -16,7 +16,8 @@ use super::LatencyStats;
 
 const SHARDS: usize = 32;
 
-pub type StatsMap = HashMap<String, LatencyStats>;
+/// Keyed by command label (a bounded set of names): a fast hasher.
+pub type StatsMap = HashMap<String, LatencyStats, foldhash::fast::RandomState>;
 
 pub struct CommandStats {
     shards: Box<[Mutex<StatsMap>]>,
@@ -40,7 +41,9 @@ fn shard_index() -> usize {
 impl Default for CommandStats {
     fn default() -> Self {
         Self {
-            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shards: (0..SHARDS)
+                .map(|_| Mutex::new(StatsMap::default()))
+                .collect(),
         }
     }
 }
@@ -56,7 +59,7 @@ impl CommandStats {
 
     /// All shards merged.
     pub fn snapshot(&self) -> StatsMap {
-        let mut merged = StatsMap::new();
+        let mut merged = StatsMap::default();
         for shard in self.shards.iter() {
             let shard = shard.lock().unwrap_or_else(|e| e.into_inner());
             for (name, s) in shard.iter() {

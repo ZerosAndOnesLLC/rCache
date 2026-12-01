@@ -93,14 +93,15 @@ fn upper_into<'b>(name: &[u8], buf: &'b mut [u8; MAX_INLINE_NAME]) -> Option<&'b
 }
 
 pub struct CommandRegistry {
-    commands: HashMap<String, CommandEntry>,
+    /// Fixed names: a fast hasher (looked up for every command).
+    commands: HashMap<String, CommandEntry, foldhash::fast::RandomState>,
     arities: HashMap<String, i32>,
 }
 
 impl CommandRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
-            commands: HashMap::new(),
+            commands: HashMap::default(),
             arities: HashMap::new(),
         };
         registry.register_all();

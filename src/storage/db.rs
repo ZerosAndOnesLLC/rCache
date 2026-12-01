@@ -3,6 +3,15 @@ use crate::notification as notify;
 use bytes::Bytes;
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet};
+
+/// Hasher of the keyspace and the per-key maps. Keys come from clients, so
+/// it must resist hash flooding: aHash, randomly keyed per map (AES-based
+/// where the CPU has it), several times cheaper than SipHash on short keys.
+pub type KeyHasher = ahash::RandomState;
+/// The keyspace: an `IndexMap` (see `Database::data`).
+pub type KeyMap = IndexMap<Bytes, RedisObject, KeyHasher>;
+type KeyHashMap<V> = HashMap<Bytes, V, KeyHasher>;
+type KeyHashSet = HashSet<Bytes, KeyHasher>;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -79,27 +88,27 @@ pub struct Database {
     /// plain position cursor while the lock is released between batches
     /// (see `super::snapshot`): entries only move on removal (`swap_remove`),
     /// which `data_remove` keeps on the right side of the cursor.
-    pub(super) data: IndexMap<Bytes, RedisObject>,
-    pub(super) expires: HashMap<Bytes, Instant>,
+    pub(super) data: KeyMap,
+    pub(super) expires: KeyHashMap<Instant>,
     /// The background save in progress over this database's data, if any.
     /// Moves with the data on SWAPDB.
     pub(super) snapshot: Option<Box<super::snapshot::DbSnapshot>>,
     /// Monotonically increasing counter for LRU tracking (access order).
     pub(crate) lru_clock: u64,
-    pub(crate) lru_map: HashMap<Bytes, u64>,
+    pub(crate) lru_map: KeyHashMap<u64>,
     /// LFU frequency counters per key.
-    pub(crate) lfu_map: HashMap<Bytes, LfuCounter>,
+    pub(crate) lfu_map: KeyHashMap<LfuCounter>,
     /// Approximate memory usage in bytes.
     pub(crate) used_memory: usize,
     /// Monotonic per-key version, recorded on every mutation path (set,
     /// remove, get_mut, get_or_insert_with) while a `VersionTracking`
     /// exists. WATCH uses this to detect changes in O(1) instead of
     /// rehashing the entire value.
-    pub(crate) versions: HashMap<Bytes, u64>,
+    pub(crate) versions: KeyHashMap<u64>,
     /// Strings last written by a command that leaves Redis' string object
     /// unencoded (APPEND, SETRANGE, SETBIT, ...): OBJECT ENCODING reports
     /// `raw` whatever the content. Any other write clears the mark.
-    raw_strings: HashSet<Bytes>,
+    raw_strings: KeyHashSet,
     pub(crate) version_clock: u64,
     /// Version bumps that are not separate changes for the dirty counter
     /// (see `discount_change`).
@@ -115,13 +124,13 @@ pub struct Database {
     removed_log: Vec<Vec<Bytes>>,
     /// Keys holding a hash with volatile fields (hash field expiration),
     /// visited round-robin by the field expiry cycle from `volatile_cursor`.
-    volatile_keys: indexmap::IndexSet<Bytes>,
+    volatile_keys: indexmap::IndexSet<Bytes, KeyHasher>,
     volatile_cursor: usize,
     expired_fields: u64,
     /// Keys that blocked clients wait on (refcounted), and those among them
     /// modified since the last drain. Checked on every version bump; empty
     /// (one branch) when no client is blocked.
-    watched: HashMap<Bytes, u32>,
+    watched: KeyHashMap<u32>,
     ready: Vec<Bytes>,
     /// Keyspace notifications recorded since the last drain, as
     /// (global sequence, event, key). Only filled while notifications are
@@ -139,24 +148,24 @@ pub struct Database {
 impl Database {
     pub fn new() -> Self {
         Self {
-            data: IndexMap::new(),
-            expires: HashMap::new(),
+            data: Default::default(),
+            expires: Default::default(),
             snapshot: None,
             lru_clock: 0,
-            lru_map: HashMap::new(),
-            lfu_map: HashMap::new(),
+            lru_map: Default::default(),
+            lfu_map: Default::default(),
             used_memory: 0,
-            versions: HashMap::new(),
-            raw_strings: HashSet::new(),
+            versions: Default::default(),
+            raw_strings: Default::default(),
             version_clock: 0,
             uncounted: 0,
             loading: false,
             log_removals: false,
             removed_log: Vec::new(),
-            volatile_keys: indexmap::IndexSet::new(),
+            volatile_keys: Default::default(),
             volatile_cursor: 0,
             expired_fields: 0,
-            watched: HashMap::new(),
+            watched: Default::default(),
             ready: Vec::new(),
             events: Vec::new(),
             tracking_changes: Vec::new(),
@@ -495,7 +504,7 @@ impl Database {
         } else if !self.versions.is_empty() {
             // Nobody compares versions any more: the next tracking starts
             // from content hashes (see `key_version`).
-            self.versions = HashMap::new();
+            self.versions = KeyHashMap::default();
         }
         if !self.raw_strings.is_empty() {
             self.raw_strings.remove(key);
@@ -842,10 +851,10 @@ impl Database {
             snap.cancel();
         }
         // Fresh tables: the memory goes back to the allocator.
-        self.data = IndexMap::new();
-        self.expires = HashMap::new();
-        self.lru_map = HashMap::new();
-        self.lfu_map = HashMap::new();
+        self.data = KeyMap::default();
+        self.expires = KeyHashMap::default();
+        self.lru_map = KeyHashMap::default();
+        self.lfu_map = KeyHashMap::default();
         self.versions.clear();
         self.raw_strings.clear();
         self.volatile_keys.clear();

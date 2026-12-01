@@ -31,7 +31,6 @@ use super::types::RedisObject;
 use crate::persistence::rdb;
 use crate::persistence::rdb_value::Encoder;
 use bytes::Bytes;
-use indexmap::IndexMap;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -79,7 +78,7 @@ impl DbSnapshot {
 
     /// `key` is about to be inserted: if it is new to the keyspace it is not
     /// part of the snapshot.
-    pub(super) fn note_insert(&mut self, data: &IndexMap<Bytes, RedisObject>, key: &Bytes) {
+    pub(super) fn note_insert(&mut self, data: &super::db::KeyMap, key: &Bytes) {
         if !self.cancelled && !data.contains_key(key) {
             self.skip.insert(key.clone());
         }
@@ -91,7 +90,7 @@ impl DbSnapshot {
     /// leaves the written range.
     pub(super) fn remove(
         &mut self,
-        data: &mut IndexMap<Bytes, RedisObject>,
+        data: &mut super::db::KeyMap,
         key: &Bytes,
     ) -> Option<RedisObject> {
         let idx = data.get_index_of(key)?;
