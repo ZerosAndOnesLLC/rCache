@@ -326,9 +326,7 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
             RespValue::bulk_string(bytes::Bytes::from("Memory allocator stats not available"))
         }
         "PURGE" => RespValue::ok(),
-        "STATS" => RespValue::bulk_string(bytes::Bytes::from(
-            "peak.allocated:0\r\ntotal.allocated:0\r\n",
-        )),
+        "STATS" if ctx.args.len() == 2 => crate::server::info::memory_stats(ctx.store, 0),
         _ => RespValue::error(format!(
             "ERR unknown subcommand or wrong number of arguments for 'memory|{}'",
             subcmd.to_lowercase()

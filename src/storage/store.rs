@@ -7,7 +7,7 @@ const EVICTION_POOL_SIZE: usize = 16;
 
 /// The top-level store containing multiple databases.
 pub struct Store {
-    databases: Vec<Database>,
+    pub(super) databases: Vec<Database>,
     /// Timestamp (unix secs) of last successful RDB save.
     pub last_save: u64,
     /// Eviction pool for LFU: (key, counter, db_index), kept sorted so the
@@ -24,6 +24,12 @@ pub struct Store {
     /// The command now running belongs to a tracking client whose reads
     /// are remembered.
     track_reads: bool,
+    /// The background save whose snapshot is being written (see
+    /// `super::snapshot`).
+    pub(super) snapshot: Option<super::snapshot::StoreSnapshot>,
+    /// EXEC is running a transaction (BGSAVE is then scheduled for after it,
+    /// as Valkey does).
+    in_exec: bool,
 }
 
 /// Publishes a message on a channel, returning the number of receivers.
@@ -50,7 +56,18 @@ impl Store {
             publisher: None,
             tracking_log: Vec::new(),
             track_reads: false,
+            snapshot: None,
+            in_exec: false,
         }
+    }
+
+    /// EXEC sets this while it runs the queued commands.
+    pub fn set_in_exec(&mut self, on: bool) {
+        self.in_exec = on;
+    }
+
+    pub fn in_exec(&self) -> bool {
+        self.in_exec
     }
 
     /// Route PUBLISH run by command handlers to the server's subscribers.
@@ -226,7 +243,8 @@ impl Store {
         self.databases.iter().map(|db| db.used_memory).sum()
     }
 
-    fn modifications(&self) -> u64 {
+    /// Total changes counted so far (the base of `dirty`).
+    pub fn modifications(&self) -> u64 {
         self.databases.iter().map(|db| db.stats().2).sum()
     }
 
@@ -240,6 +258,14 @@ impl Store {
     pub fn mark_saved(&mut self, unix_secs: u64) {
         self.last_save = unix_secs;
         self.saved_modifications = self.modifications();
+    }
+
+    /// Record a successful background save of the snapshot taken when
+    /// `modifications()` was `at_snapshot`: changes made during the save stay
+    /// counted in `dirty`, as in Valkey.
+    pub fn mark_saved_at(&mut self, unix_secs: u64, at_snapshot: u64) {
+        self.last_save = unix_secs;
+        self.saved_modifications = at_snapshot;
     }
 
     /// CONFIG RESETSTAT: reset per-database counters.

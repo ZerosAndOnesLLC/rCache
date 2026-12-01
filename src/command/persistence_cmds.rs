@@ -1,4 +1,5 @@
 use super::registry::CommandContext;
+use crate::persistence::bgsave::{self, Cancelled, StartError};
 use crate::protocol::RespValue;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,16 +20,20 @@ fn save_snapshot(ctx: &mut CommandContext) -> Result<(), std::io::Error> {
 
 /// SAVE - blocking foreground RDB save.
 pub fn cmd_save(ctx: &mut CommandContext) -> RespValue {
+    if bgsave::in_progress() {
+        return RespValue::error("ERR Background save already in progress");
+    }
+    bgsave::count_save();
     match save_snapshot(ctx) {
         Ok(()) => RespValue::ok(),
         Err(e) => RespValue::error(format!("ERR saving RDB: {}", e)),
     }
 }
 
-/// BGSAVE - command handlers run under the store lock, so the snapshot is
-/// written synchronously; the reply matches Redis.
-/// BGSAVE [SCHEDULE | CANCEL]. rCache saves synchronously, so a save is
-/// never in progress or scheduled when this runs.
+/// BGSAVE [SCHEDULE] | BGSAVE CANCEL (Valkey 9.2). The snapshot point is
+/// taken now, under the store lock; the data is written in the background
+/// (see `persistence::bgsave`). Inside EXEC the save is scheduled for after
+/// the transaction.
 pub fn cmd_bgsave(ctx: &mut CommandContext) -> RespValue {
     for arg in &ctx.args[1..] {
         if arg.eq_ignore_ascii_case(b"SCHEDULE") {
@@ -38,15 +43,29 @@ pub fn cmd_bgsave(ctx: &mut CommandContext) -> RespValue {
             if ctx.args.len() != 2 {
                 return RespValue::error("ERR Cancel cannot be combined with other options");
             }
-            return RespValue::error(
-                "ERR Background saving is currently not in progress or scheduled",
-            );
+            return match bgsave::cancel(ctx.store) {
+                Cancelled::Running => RespValue::simple_string("Background saving cancelled"),
+                Cancelled::Scheduled => {
+                    RespValue::simple_string("Scheduled background saving cancelled")
+                }
+                Cancelled::Nothing => RespValue::error(
+                    "ERR Background saving is currently not in progress or scheduled",
+                ),
+            };
         }
         return RespValue::error("ERR syntax error");
     }
-    match save_snapshot(ctx) {
+    if bgsave::in_progress() {
+        return RespValue::error("ERR Background save already in progress");
+    }
+    if ctx.store.in_exec() {
+        bgsave::schedule();
+        return RespValue::simple_string("Background saving scheduled");
+    }
+    match bgsave::start(ctx.store) {
         Ok(()) => RespValue::simple_string("Background saving started"),
-        Err(e) => RespValue::error(format!("ERR background save failed: {}", e)),
+        Err(StartError::InProgress) => RespValue::error("ERR Background save already in progress"),
+        Err(StartError::Io(e)) => RespValue::error(format!("ERR background save failed: {}", e)),
     }
 }
 

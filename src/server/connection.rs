@@ -1270,6 +1270,11 @@ impl Connection {
             return self.handle_info(&args).await;
         }
 
+        if is_memory_stats(&cmd_name, &args) {
+            let store = self.state.store.lock().await;
+            return super::info::memory_stats(&store, self.state.clients.total_memory() as u64);
+        }
+
         if cmd_name == "COMMAND" {
             return crate::command::command_info::command(&args, self.state.registry.arities());
         }
@@ -1337,12 +1342,16 @@ impl Connection {
         }
 
         if cmd_name == "BGREWRITEAOF" {
-            // Synchronous: the rewrite runs under the store lock (like BGSAVE
-            // here), then the writer reopens the new file.
+            // Synchronous: the rewrite runs under the store lock, then the
+            // writer reopens the new file. During a background save it is
+            // scheduled for when the save ends, as in Valkey.
             let store = self.state.store.lock().await;
             let mut aof = self.state.aof_writer.lock().await;
             return match aof.as_mut() {
                 None => RespValue::error("ERR AOF is not enabled (start with --appendonly yes)"),
+                Some(_) if crate::persistence::bgsave::schedule_aof_rewrite_if_saving() => {
+                    RespValue::simple_string("Background append only file rewriting scheduled")
+                }
                 Some(writer) => match writer.rewrite(&store) {
                     Ok(()) => {
                         self.last_aof_offset = writer.write_offset();
@@ -3096,6 +3105,8 @@ impl Connection {
         let mut written_keys: Vec<Bytes> = Vec::new();
         let mut aof_entries: Vec<super::aof_log::Entry> = Vec::new();
 
+        // BGSAVE inside the transaction is scheduled for after it.
+        store.set_in_exec(true);
         for args in queued {
             let name = String::from_utf8_lossy(&args[0]).to_uppercase();
             let is_write = crate::persistence::propagate::is_write_command(&name);
@@ -3116,6 +3127,9 @@ impl Connection {
                 (self.handle_client(&args).await, args)
             } else if name == "INFO" {
                 (self.info_with_store(&store, &args).await, args)
+            } else if is_memory_stats(&name, &args) {
+                let clients = self.state.clients.total_memory() as u64;
+                (super::info::memory_stats(&store, clients), args)
             } else if name == "SSUBSCRIBE" {
                 // Redis denies it to clients that expect one reply per command.
                 let e = RespValue::error("ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client");
@@ -3197,6 +3211,7 @@ impl Connection {
                 None => result,
             });
         }
+        store.set_in_exec(false);
 
         super::blocking::signal_ready(&self.state, &mut store);
         crate::notification::flush(&self.state, &mut store).await;
@@ -3360,6 +3375,12 @@ fn execute_maybe_long(
     } else {
         registry.execute(ctx)
     }
+}
+
+/// MEMORY STATS, which the connection answers (it knows the clients'
+/// memory).
+fn is_memory_stats(cmd_name: &str, args: &[Bytes]) -> bool {
+    cmd_name == "MEMORY" && args.len() == 2 && args[1].eq_ignore_ascii_case(b"STATS")
 }
 
 /// Commands that run Lua scripts or functions.
