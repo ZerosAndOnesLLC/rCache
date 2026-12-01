@@ -1763,7 +1763,6 @@ impl Connection {
             self.state
                 .blocking
                 .register(self.client_id, db, &spec.keys, cmd_name == "XREADGROUP");
-        self.handle.set_flag(super::clients::flag::BLOCKED, true);
 
         let mut first_attempt = true;
         let reply = loop {
@@ -1800,6 +1799,12 @@ impl Connection {
                 break result;
             }
 
+            // Only now is the client blocked (INFO blocked_clients, CLIENT
+            // LIST 'b'): flagging it before the first attempt ran let callers
+            // see it as blocked while its command could still take data
+            // meant for clients blocked earlier.
+            self.handle.set_flag(super::clients::flag::BLOCKED, true);
+
             // Wait for a wake-up, the deadline, or the client going away.
             // Pipelined input arriving meanwhile is buffered for later.
             let woke = loop {
@@ -1810,7 +1815,14 @@ impl Connection {
                     }
                 };
                 tokio::select! {
-                    _ = waiter.notified() => break true,
+                    // Only a wake-up with a turn (or CLIENT UNBLOCK) retries.
+                    _ = waiter.notified() => {
+                        if waiter.unblock_reason() != Unblock::None
+                            || self.state.blocking.has_turn(self.client_id)
+                        {
+                            break true;
+                        }
+                    }
                     _ = sleep => break false,
                     // CLIENT KILL: give up; the reply is never delivered.
                     _ = self.handle.killed() => break false,
