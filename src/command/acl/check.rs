@@ -44,6 +44,12 @@ impl Refusal {
                 String::from_utf8_lossy(&self.denied.object)
             ),
             Reason::Channel => "No permissions to access a channel".to_string(),
+            Reason::Database if verbose => format!(
+                "User {} has no permissions to access database {}",
+                username,
+                String::from_utf8_lossy(&self.denied.object)
+            ),
+            Reason::Database => "No permissions to access database".to_string(),
             Reason::Command | Reason::Auth => format!(
                 "User {} has no permissions to run the '{}' command",
                 username, self.fullname
@@ -55,6 +61,9 @@ impl Refusal {
     pub fn log(&self, username: &str, context: Context, cinfo: String) {
         let object = match self.denied.reason {
             Reason::Command | Reason::Auth => Bytes::from(self.fullname.clone()),
+            // The offending database id, or the command when the current
+            // database was refused.
+            Reason::Database if self.denied.pos == 0 => Bytes::from(self.fullname.clone()),
             _ => self.denied.object.clone(),
         };
         log::add(self.denied.reason, context, object, username, cinfo);
@@ -66,17 +75,19 @@ impl Refusal {
             Reason::Command | Reason::Auth => "no permission to execute the command or subcommand",
             Reason::Key => "no permission to touch the specified keys",
             Reason::Channel => "no permission to access one of the channels used as arguments",
+            Reason::Database => "no permission",
         }
     }
 }
 
-/// Check `args` (`upper` is the command name in upper case) for `user`.
-pub fn check(user: &User, upper: &str, args: &[Bytes]) -> Result<(), Refusal> {
+/// Check `args` (`upper` is the command name in upper case) for `user`,
+/// run in database `db`.
+pub fn check(user: &User, upper: &str, args: &[Bytes], db: usize) -> Result<(), Refusal> {
     if user.unrestricted() {
         return Ok(());
     }
     match TABLE.resolve(upper, args) {
-        Some(meta) => user.check(meta, args).map_err(|denied| Refusal {
+        Some(meta) => user.check(meta, args, db).map_err(|denied| Refusal {
             denied,
             fullname: meta.fullname.clone(),
         }),
@@ -135,12 +146,13 @@ pub fn current_client_info() -> String {
         .unwrap_or_default()
 }
 
-/// ACL check for a command a script runs on behalf of `user`; refusals are
-/// logged with the `lua` context. `Err` is Redis's message (no `ERR`).
-pub fn check_command(user: &str, cmd: &str, args: &[Bytes]) -> Result<(), String> {
+/// ACL check for a command a script runs on behalf of `user` in database
+/// `db`; refusals are logged with the `lua` context. `Err` is the message
+/// (no `ERR`).
+pub fn check_command(user: &str, cmd: &str, args: &[Bytes], db: usize) -> Result<(), String> {
     let upper = cmd.to_ascii_uppercase();
     let refusal = match store::get_user(user) {
-        Some(u) => match check(&u, &upper, args) {
+        Some(u) => match check(&u, &upper, args, db) {
             Ok(()) => return Ok(()),
             Err(r) => r,
         },
@@ -150,17 +162,18 @@ pub fn check_command(user: &str, cmd: &str, args: &[Bytes]) -> Result<(), String
     Err(refusal.message(user, false))
 }
 
-/// Whether `user` may run `args` (redis.acl_check_cmd; nothing is logged).
-pub fn allowed(user: &str, cmd: &str, args: &[Bytes]) -> bool {
-    store::get_user(user).is_some_and(|u| check(&u, &cmd.to_ascii_uppercase(), args).is_ok())
+/// Whether `user` may run `args` in database `db` (server.acl_check_cmd;
+/// nothing is logged).
+pub fn allowed(user: &str, cmd: &str, args: &[Bytes], db: usize) -> bool {
+    store::get_user(user).is_some_and(|u| check(&u, &cmd.to_ascii_uppercase(), args, db).is_ok())
 }
 
-/// ACL check for the HTTP API (`args[0]` is the command). `Err` is the
-/// NOPERM message.
+/// ACL check for the HTTP API (`args[0]` is the command; it runs in
+/// database 0). `Err` is the NOPERM message.
 pub fn http_check(user: &str, args: &[Bytes]) -> Result<(), String> {
     let upper = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     let refusal = match store::get_user(user) {
-        Some(u) => match check(&u, &upper, args) {
+        Some(u) => match check(&u, &upper, args, 0) {
             Ok(()) => return Ok(()),
             Err(r) => r,
         },
@@ -170,15 +183,15 @@ pub fn http_check(user: &str, args: &[Bytes]) -> Result<(), String> {
     Err(format!("NOPERM {}", refusal.message(user, false)))
 }
 
-/// Whether the current user may run `args` with read access to every key
-/// (SORT's BY and GET patterns read arbitrary keys).
-pub fn current_unrestricted_read(args: &[Bytes]) -> bool {
+/// Whether the current user may run `args` in database `db` with read
+/// access to every key (SORT's BY and GET patterns read arbitrary keys).
+pub fn current_unrestricted_read(args: &[Bytes], db: usize) -> bool {
     let Some(user) = store::get_user(&current_user()) else {
         return false;
     };
     let upper = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     match TABLE.resolve(&upper, args) {
-        Some(meta) => user.unrestricted_read(meta, args),
+        Some(meta) => user.unrestricted_read(meta, args, db),
         None => user.unrestricted(),
     }
 }
@@ -246,7 +259,7 @@ pub fn http_authenticate(token: &str) -> Option<String> {
 /// user's passwords (no value means nopass), as Redis does.
 pub fn set_default_password(requirepass: Option<&str>) {
     let pubsub = store::pubsub_default_all();
-    let _ = store::update_user("default", |base| {
+    let _ = store::update_user("default", |base, _| {
         let mut u = base.clone();
         let _ = u.apply(b"resetpass", pubsub);
         match requirepass {

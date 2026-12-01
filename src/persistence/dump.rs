@@ -46,7 +46,15 @@ impl PayloadError {
 pub fn serialize(value: &RedisObject) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(value.estimate_memory() / 2 + 16);
     rdb_value::Encoder::new().write_typed_object(&mut buf, value)?;
-    buf.extend_from_slice(&RDB_VERSION.to_le_bytes());
+    // Plain values stay loadable by Redis 7.2 / Valkey 8 (RDB 11); a hash
+    // with field TTLs or a path hash needs the Valkey version that
+    // introduced its type.
+    let version = match value {
+        RedisObject::PathHash(_) => rdb_value::RDB_VERSION_PATH_HASH,
+        _ if buf.first() == Some(&rdb_value::RDB_TYPE_HASH_2) => rdb_value::RDB_VERSION_HASH_2,
+        _ => RDB_VERSION,
+    };
+    buf.extend_from_slice(&version.to_le_bytes());
     let crc = crc64(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     Ok(buf)
@@ -66,7 +74,7 @@ pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
     let stored = u64::from_le_bytes(stored);
     let body = &payload[..ver_start];
 
-    if version <= RDB_VERSION && crc64(&payload[..crc_start]) == stored {
+    if version_accepted(version) && crc64(&payload[..crc_start]) == stored {
         return decode_redis(body);
     }
     if rdb_legacy::legacy_crc64(&payload[..crc_start]) == stored
@@ -75,6 +83,22 @@ pub fn deserialize(payload: &[u8]) -> Result<RedisObject, PayloadError> {
         return Ok(value);
     }
     Err(PayloadError::VersionOrChecksum)
+}
+
+/// Newest RDB version (Valkey 9.2) whose DUMP payloads RESTORE accepts.
+const VALKEY_RDB_VERSION: u16 = 81;
+
+/// Valkey's `rdbIsVersionAccepted` for DUMP payloads: with
+/// `rdb-version-check strict` (the default) neither future versions nor the
+/// range reserved for foreign (non-OSS Redis) formats are accepted.
+fn version_accepted(version: u16) -> bool {
+    if version < 1 {
+        return false;
+    }
+    let relaxed = crate::runtime_config::get()
+        .value("rdb-version-check")
+        .is_some_and(|v| v == "relaxed");
+    relaxed || (version <= VALKEY_RDB_VERSION.max(RDB_VERSION) && !(12..=79).contains(&version))
 }
 
 fn decode_redis(body: &[u8]) -> Result<RedisObject, PayloadError> {
@@ -191,6 +215,74 @@ mod tests {
         let crc = crc64(&payload);
         payload.extend_from_slice(&crc.to_le_bytes());
         assert_eq!(deserialize(&payload).unwrap_err(), PayloadError::BadData);
+    }
+
+    fn path_hash() -> crate::storage::PathHashValue {
+        let mut tree = crate::storage::PathHashValue::new();
+        tree.set(&Bytes::from(""), Bytes::from("root"), Bytes::from("value"));
+        tree.set(&Bytes::from("abc"), Bytes::from("f1"), Bytes::from("v1"));
+        tree.set(&Bytes::from("abc"), Bytes::from("f2"), Bytes::from("v2"));
+        tree
+    }
+
+    /// A DUMP body with a valid trailer of the given version.
+    fn with_trailer(mut body: Vec<u8>, version: u16) -> Vec<u8> {
+        body.extend_from_slice(&version.to_le_bytes());
+        let crc = crc64(&body);
+        body.extend_from_slice(&crc.to_le_bytes());
+        body
+    }
+
+    #[test]
+    fn path_hash_payload_matches_valkey() {
+        // DUMP in Valkey 9.2.1 after PHSET t "" FIELDS 1 root value and
+        // PHSET t abc FIELDS 2 f1 v1 f2 v2.
+        let payload = serialize(&RedisObject::PathHash(path_hash())).unwrap();
+        let body = b"\x17\x02\x00\x01\x04root\x05value\x03abc\x02\x02f1\x02v1\x02f2\x02v2";
+        assert_eq!(&payload[..body.len()], body);
+        assert_eq!(&payload[body.len()..body.len() + 2], &[81, 0]);
+        match deserialize(&payload).unwrap() {
+            RedisObject::PathHash(t) => {
+                assert_eq!(t.path_count(), 2);
+                assert_eq!(t.field_count(), 3);
+                let paths: Vec<&[u8]> = t.iter().map(|(p, _)| p.as_ref()).collect();
+                assert_eq!(paths, vec![&b""[..], b"abc"]);
+                assert_eq!(&t.get(b"abc").unwrap()[&b"f2"[..]][..], b"v2");
+            }
+            _ => panic!("wrong type"),
+        }
+    }
+
+    #[test]
+    fn malformed_path_hash_is_bad_data() {
+        let cases: [&[u8]; 4] = [
+            // No paths: an empty key.
+            b"\x17\x00",
+            // A path with an empty payload.
+            b"\x17\x01\x01p\x00",
+            // Duplicate path.
+            b"\x17\x02\x01a\x01\x01f\x01x\x01a\x01\x01f\x01y",
+            // Duplicate field.
+            b"\x17\x01\x01p\x02\x01a\x01x\x01a\x01y",
+        ];
+        for body in cases {
+            let payload = with_trailer(body.to_vec(), 81);
+            assert_eq!(deserialize(&payload).unwrap_err(), PayloadError::BadData);
+        }
+    }
+
+    #[test]
+    fn accepts_valkey_versions_only() {
+        let body = b"\x00\x02hi".to_vec();
+        for version in [11, 80, 81] {
+            assert!(deserialize(&with_trailer(body.clone(), version)).is_ok());
+        }
+        for version in [12, 79, 82] {
+            assert_eq!(
+                deserialize(&with_trailer(body.clone(), version)).unwrap_err(),
+                PayloadError::VersionOrChecksum
+            );
+        }
     }
 
     #[test]

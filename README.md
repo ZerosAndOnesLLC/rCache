@@ -18,10 +18,16 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Redis 7.2+ / Valkey 8 wire compatibility** — RESP2 and RESP3 (`HELLO 3`), with Redis 7 reply
   shapes in RESP3 (maps, sets, doubles)
 - **Core data types** — strings, lists, sets, hashes, sorted sets, streams (with consumer groups),
-  bitmaps, HyperLogLog, geospatial indexes
+  bitmaps, HyperLogLog, geospatial indexes, with the Valkey 9 additions: per-field hash expiration
+  (`HSETEX`, `HGETEX`, `HGETDEL`, `HEXPIRE` family), `MSETEX`, `INCREX`, `DELEX`/`DELIFEQ`,
+  `SET ... IFEQ/IFNE`, `XDELEX`/`XACKDEL`, `GEOSEARCH ... BYPOLYGON`,
+  and Valkey 9.2 path hashes (`PH*`: binary paths with field/value payloads, ancestor lookups with
+  `PHPREFIXES`, subtree deletion and ordered path scans; RDB and `DUMP` payloads are byte-compatible
+  with Valkey)
 - **Blocking commands** — `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`,
   `XREAD BLOCK`, `XREADGROUP BLOCK`, and `CLIENT UNBLOCK`
-- **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking
+- **Transactions** — `MULTI`/`EXEC` with `WATCH` optimistic locking and Valkey's `EXEC`
+  conditions (`IFEQ`/`IFNE`/`NX`/`XX`)
 - **Pub/Sub** — channels, patterns and sharded channels (SSUBSCRIBE/SPUBLISH), RESP3 push messages
 - **Persistence** — RDB snapshots and an append-only file (AOF) with `always`, `everysec` and `no`
   fsync policies. AOF replay runs through the normal command handlers, logs expiries as absolute
@@ -31,14 +37,20 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 - **Memory limits and eviction** — LRU, LFU, random and TTL-based policies
 - **Lua scripting and functions** — `EVAL`/`EVALSHA`/`FUNCTION`/`FCALL` on sandboxed Lua 5.1 (as in Redis) with
   globals protection, script flags, `cjson`/`cmsgpack`/`bit`/`struct`, and effects-based AOF logging
-- **ACL** — Redis 7.2 ACL semantics: users, selectors, every command category (`+@all`,
-  `-@dangerous`, ...), subcommand rules (`-config|set`), read/write key patterns (`%R~`/`%W~`),
-  channel patterns, `ACL LOG`/`DRYRUN`/`LOAD`/`SAVE`, and an ACL file. Permission checks use
-  precomputed per-user command bitmaps
+- **ACL** — Valkey 9.2 ACL semantics: users, roles (`ACL SETROLE`, `role=`), selectors, every
+  command category (`+@all`, `-@dangerous`, ...), subcommand rules (`-config|set`), read/write
+  key patterns (`%R~`/`%W~`), channel patterns, database permissions (`db=0,1`, `resetdbs`),
+  `ACL LOG`/`DRYRUN`/`DIGEST`/`LOAD`/`SAVE`, and an ACL file. Permission checks use precomputed
+  per-user command bitmaps
 - **Client-side caching** — `CLIENT TRACKING` (default, REDIRECT, BCAST with prefixes, OPTIN/OPTOUT, NOLOOP) with RESP3 push or RESP2 `__redis__:invalidate` invalidation messages
 - **TLS** — built in via rustls, no OpenSSL dependency
 - **HTTP API** — REST endpoints for keys and commands, plus Prometheus metrics at `/metrics`
-- **Observability** — `MONITOR`, `SLOWLOG`, per-command latency statistics
+- **Observability** — `MONITOR`, `COMMANDLOG`/`SLOWLOG`, `HOTKEYS`, per-command latency
+  percentiles and Valkey's INFO statistics
+- **Valkey 9.2 configuration** — every Valkey 9.2.1 parameter is accepted by `CONFIG GET`/`SET`
+  (and `CONFIG INFO`); [FEATURES.md](FEATURES.md) lists the ones that take effect. Output-buffer
+  limits, client eviction (`maxmemory-clients`) and `maxclients` admission control protect the
+  server from clients that misbehave
 
 ### Beyond Redis
 
@@ -93,8 +105,14 @@ each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 | `--slowlog-max-len` | `128` | Slow log length |
 | `--aclfile` | (none) | ACL file for `ACL LOAD` / `ACL SAVE`, loaded at startup |
 | `--user` | (none) | A user, as in a redis.conf `user` line: `--user "alice on >pw ~app:* +@read"` (repeatable; not with `--aclfile`) |
+| `--role` | (none) | An ACL role, as in a valkey.conf `role` line: `--role "reader ~* +@read"` (repeatable) |
 | `--acl-pubsub-default` | `resetchannels` | Channel permissions of new users: `resetchannels` or `allchannels` |
 | `--acllog-max-len` | `128` | `ACL LOG` length |
+| `--lua-enable-insecure-api` | `no` | Give scripts `setfenv`/`getfenv`/`newproxy` (alias `--lua-enable-deprecated-api`) |
+
+Any other configuration parameter can be given as `--<parameter> <value>` (e.g.
+`--client-output-buffer-limit "pubsub 32mb 8mb 60"` or `--maxmemory-clients 10%`), and changed at
+runtime with `CONFIG SET`.
 
 ## HTTP API
 
@@ -119,8 +137,7 @@ When a password or ACL users are configured, send `Authorization: Bearer <passwo
   not to or from Redis
 - Replication and cluster mode are not implemented yet (the commands are accepted for client
   compatibility); see the roadmap
-- A script still running after 5 seconds is aborted (Redis instead replies `BUSY` to other clients
-  until `SCRIPT KILL`); the Lua debugger (`SCRIPT DEBUG`) is not implemented
+- The Lua debugger (`SCRIPT DEBUG`) is not implemented
 - When several clients block on one key, every element goes to exactly one client, but service
   order is not strictly first-come-first-served
 
@@ -130,7 +147,6 @@ Planned, not implemented yet. Some of these commands or flags are accepted today
 
 - Replication (`REPLICAOF`, `PSYNC`, `WAIT`) and cluster mode
 - Keyspace notifications (`notify-keyspace-events`)
-- Per-field hash expiration (`HEXPIRE` family)
 - Transparent value compression (`--compression-enabled` is parsed but not applied)
 - Namespace isolation (`NAMESPACE` commands exist but do not isolate keys)
 - Time series (`TS.*`) and vector similarity search (`VEC.*`)

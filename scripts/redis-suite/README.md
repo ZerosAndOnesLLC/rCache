@@ -24,8 +24,12 @@ timeout).
 - **harness.sh** lets the harness start the server, which the `external:skip`
   units (ACL, auth) need. It builds a copy of `tests/` whose
   `src/redis-server` is `redis-server-wrapper.py`: the wrapper translates the
-  generated redis.conf into rCache flags, changes into `dir`, prints the log
+  generated redis.conf into rCache flags (every directive becomes
+  `--name value`), changes into `dir`, prints the log
   lines the harness waits for, and execs `$RCACHE_BIN`.
 - **strip_tests.py** copies a unit without the tests that mention given
   words, so one unsupported command doesn't abort a whole unit.
-  `harness.sh unit/acl-noshard` uses it to drop sharded pub/sub tests.
+  `harness.sh unit/acl-noshard` uses it to drop sharded pub/sub tests, and
+  `harness.sh unit/<name>-norepl` (e.g. `unit/scripting-norepl`) drops the
+  tests that turn the server into a replica. harness.sh also skips blocks
+  tagged `repl`, since rCache has no replication.

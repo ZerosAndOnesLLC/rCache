@@ -1,6 +1,7 @@
-//! ACL selectors: a set of command, key and channel permissions (Redis's
-//! `aclSelector`). Every user has a root selector and may have more; a
-//! command is allowed when any one selector allows all of it.
+//! ACL selectors: a set of command, key, channel and database permissions
+//! (Valkey's `aclSelector`). Every user (and role) has a root selector and
+//! may have more; a command is allowed when any one selector allows all of
+//! it.
 //!
 //! Command permissions are a bitmap indexed by command id, so checking a
 //! command is a bit test. `rules` keeps the ordered command/category rules
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use bytes::Bytes;
 
 use super::glob;
-use super::table::{BITMAP_WORDS, Channels, CmdMeta, FUTURE_BIT, TABLE, category_flag};
+use super::table::{BITMAP_WORDS, Channels, CmdMeta, DbArgs, FUTURE_BIT, TABLE, category_flag};
 use super::user::has_space;
 
 /// Key permission bits.
@@ -37,6 +38,10 @@ pub enum RuleError {
     BadHash,
     /// ECHILD
     FirstArgOfSubcommand,
+    /// ERANGE
+    DbOutOfRange,
+    /// ESRCH
+    NoSuchRole,
 }
 
 impl RuleError {
@@ -59,6 +64,8 @@ impl RuleError {
             RuleError::FirstArgOfSubcommand => {
                 "Allowing first-arg of a subcommand is not supported"
             }
+            RuleError::DbOutOfRange => "The provided database ID is out of range",
+            RuleError::NoSuchRole => "The specified ACL role does not exist",
         }
     }
 }
@@ -80,14 +87,15 @@ impl KeyPattern {
     }
 }
 
-/// Why a command was refused, ordered as Redis ranks them when picking the
+/// Why a command was refused, ordered as Valkey ranks them when picking the
 /// error to report across selectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
-    Command = 1,
-    Key = 2,
-    Auth = 3,
-    Channel = 4,
+    Database = 1,
+    Command = 2,
+    Key = 3,
+    Auth = 4,
+    Channel = 5,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +221,10 @@ pub struct Selector {
     firstargs: HashMap<usize, Vec<String>>,
     pub patterns: Vec<KeyPattern>,
     pub channels: Vec<Vec<u8>>,
+    /// Every database is allowed (the default).
+    pub alldbs: bool,
+    /// Otherwise, the allowed database ids (sorted, unique).
+    pub dbs: Vec<u32>,
     /// Ordered command and category rules, lower case (`+get`, `-@hash`).
     rules: Vec<String>,
 }
@@ -224,7 +236,37 @@ impl PartialEq for Selector {
             && self.allchannels == other.allchannels
             && self.patterns == other.patterns
             && self.channels == other.channels
+            && self.alldbs == other.alldbs
+            && self.dbs == other.dbs
     }
+}
+
+/// Parse a `db=` list (Valkey's ACLSetSelectorDatabasePermissions).
+fn parse_db_list(list: &[u8]) -> Result<Vec<u32>, RuleError> {
+    if list.is_empty() || list[0] == b',' || list[list.len() - 1] == b',' {
+        return Err(RuleError::Syntax);
+    }
+    let mut dbs = Vec::new();
+    for token in list.split(|&c| c == b',') {
+        if token.is_empty() {
+            return Err(RuleError::Syntax);
+        }
+        let text = std::str::from_utf8(token).map_err(|_| RuleError::Syntax)?;
+        // strtoll: optional whitespace and sign, then digits only.
+        let trimmed = text.trim_start();
+        let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(RuleError::Syntax);
+        }
+        let id: i64 = trimmed.parse().map_err(|_| RuleError::DbOutOfRange)?;
+        if !(0..=i32::MAX as i64).contains(&id) {
+            return Err(RuleError::DbOutOfRange);
+        }
+        dbs.push(id as u32);
+    }
+    dbs.sort_unstable();
+    dbs.dedup();
+    Ok(dbs)
 }
 
 impl Selector {
@@ -240,6 +282,8 @@ impl Selector {
             firstargs: HashMap::new(),
             patterns: Vec::new(),
             channels: Vec::new(),
+            alldbs: true,
+            dbs: Vec::new(),
             rules: Vec::new(),
         }
     }
@@ -319,6 +363,15 @@ impl Selector {
         } else if is("resetchannels") {
             self.allchannels = false;
             self.channels.clear();
+        } else if is("alldbs") {
+            self.alldbs = true;
+            self.dbs.clear();
+        } else if is("resetdbs") {
+            self.alldbs = false;
+            self.dbs.clear();
+        } else if op.len() >= 3 && op[..3].eq_ignore_ascii_case(b"db=") {
+            self.dbs = parse_db_list(&op[3..])?;
+            self.alldbs = false;
         } else if is("allcommands") || is("+@all") {
             self.bits = [u64::MAX; BITMAP_WORDS];
             self.allcommands = true;
@@ -487,6 +540,22 @@ impl Selector {
         out
     }
 
+    /// Database permissions as ACL GETUSER shows them.
+    pub fn describe_databases(&self) -> String {
+        if self.alldbs {
+            "alldbs".to_string()
+        } else if self.dbs.is_empty() {
+            String::new()
+        } else {
+            self.db_list()
+        }
+    }
+
+    fn db_list(&self) -> String {
+        let ids: Vec<String> = self.dbs.iter().map(u32::to_string).collect();
+        format!("db={}", ids.join(","))
+    }
+
     /// The whole selector in ACL SETUSER syntax (ACL LIST / SAVE).
     pub fn describe(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -505,6 +574,15 @@ impl Selector {
             for c in &self.channels {
                 out.push(b'&');
                 out.extend_from_slice(c);
+                out.push(b' ');
+            }
+        }
+        // alldbs is the default and not shown, as in Valkey.
+        if !self.alldbs {
+            if self.dbs.is_empty() {
+                out.extend_from_slice(b"resetdbs ");
+            } else {
+                out.extend_from_slice(self.db_list().as_bytes());
                 out.push(b' ');
             }
         }
@@ -545,8 +623,55 @@ impl Selector {
                 .any(|p| p.perms & perms == perms && glob::matches(&p.pattern, key))
     }
 
-    /// Redis's ACLSelectorCheckCmd.
-    pub fn check(&self, meta: &CmdMeta, args: &[Bytes], keys: &mut KeyCache) -> Result<(), Denied> {
+    /// Whether database `db` may be used.
+    pub fn can_access_db(&self, db: usize) -> bool {
+        self.alldbs || (db <= u32::MAX as usize && self.dbs.binary_search(&(db as u32)).is_ok())
+    }
+
+    /// Database permissions of a command run in database `db` (the first
+    /// part of Valkey's ACLSelectorCheckCmd).
+    fn check_databases(&self, meta: &CmdMeta, args: &[Bytes], db: usize) -> Result<(), Denied> {
+        let denied = |pos: usize| Denied {
+            reason: Reason::Database,
+            pos,
+            object: args.get(pos).cloned().unwrap_or_default(),
+        };
+        if meta.db_args != DbArgs::None {
+            let dbnum = super::store::databases();
+            for pos in meta.db_args.positions(args, dbnum) {
+                let id = std::str::from_utf8(&args[pos])
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX);
+                if !self.can_access_db(id) {
+                    return Err(denied(pos));
+                }
+            }
+            // MOVE and COPY also read the current database's keys.
+            if meta.has_keys && !self.can_access_db(db) {
+                return Err(denied(0));
+            }
+        } else if meta.all_dbs {
+            if (0..super::store::databases()).any(|i| !self.can_access_db(i)) {
+                return Err(denied(0));
+            }
+        } else if meta.restrict_db && !self.can_access_db(db) {
+            return Err(denied(0));
+        }
+        Ok(())
+    }
+
+    /// Valkey's ACLSelectorCheckCmd, for a command run in database `db`.
+    pub fn check(
+        &self,
+        meta: &CmdMeta,
+        args: &[Bytes],
+        keys: &mut KeyCache,
+        db: usize,
+    ) -> Result<(), Denied> {
+        if !self.alldbs {
+            self.check_databases(meta, args, db)?;
+        }
         if !self.can_run(meta, args) {
             return Err(Denied::command());
         }
@@ -584,8 +709,9 @@ impl Selector {
                 .any(|p| p.perms & perms == perms && p.pattern == b"*")
     }
 
-    /// Whether this selector allows every command, key and channel.
+    /// Whether this selector allows every command, key, channel and
+    /// database.
     pub fn unrestricted(&self) -> bool {
-        self.allcommands && self.allkeys && self.allchannels
+        self.allcommands && self.allkeys && self.allchannels && self.alldbs
     }
 }

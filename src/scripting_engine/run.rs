@@ -56,12 +56,12 @@ pub(crate) fn kill(is_eval: bool) -> RespValue {
     }
     if is_eval && !r.is_eval {
         return RespValue::error(
-            "BUSY Redis is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.",
+            "BUSY Valkey is busy running a script. You can only call FUNCTION KILL or SHUTDOWN NOSAVE.",
         );
     }
     if !is_eval && r.is_eval {
         return RespValue::error(
-            "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
+            "BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.",
         );
     }
     r.kill.store(true, Ordering::SeqCst);
@@ -138,25 +138,45 @@ pub(crate) fn arity_ok(arity: i32, argc: usize) -> bool {
     }
 }
 
-/// Commands Redis flags `noscript`.
+/// Commands and subcommands flagged `noscript` in the command table, plus
+/// rCache-only commands that must not run from scripts.
+static NOSCRIPT: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    let mut set: std::collections::HashSet<String> = crate::command::command_info::table()
+        .iter()
+        .filter(|(_, def)| {
+            def.get("command_flags")
+                .and_then(|f| f.as_array())
+                .is_some_and(|f| f.iter().any(|x| x.as_str() == Some("NOSCRIPT")))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    // MIGRATE runs from scripts only to report NOKEY (see cmd_migrate_stub).
+    set.extend(["NAMESPACE"].map(String::from));
+    set
+});
+
+/// Containers whose subcommands carry their own flags.
+static CONTAINERS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    crate::command::command_info::table()
+        .keys()
+        .filter_map(|k| k.split_once('|').map(|(c, _)| c.to_string()))
+        .collect()
+});
+
+/// Commands the server flags `noscript`.
 fn denied_in_scripts(name: &str, args: &[Bytes]) -> bool {
-    let sub = || {
-        args.get(1)
-            .map(|a| String::from_utf8_lossy(a).to_ascii_uppercase())
-            .unwrap_or_default()
-    };
-    match name {
-        "AUTH" | "HELLO" | "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH" | "SUBSCRIBE"
-        | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE" | "SSUBSCRIBE" | "SUNSUBSCRIBE"
-        | "MONITOR" | "SYNC" | "PSYNC" | "REPLCONF" | "EVAL" | "EVALSHA" | "EVAL_RO"
-        | "EVALSHA_RO" | "FCALL" | "FCALL_RO" | "SCRIPT" | "FUNCTION" | "DEBUG" | "SAVE"
-        | "BGSAVE" | "BGREWRITEAOF" | "SHUTDOWN" | "SLAVEOF" | "REPLICAOF" | "ROLE"
-        | "FAILOVER" | "QUIT" | "RESET" | "WAITAOF" | "MODULE" | "LATENCY" | "CONFIG"
-        | "CLIENT" | "NAMESPACE" | "MIGRATE" => true,
-        "ACL" => sub() != "HELP",
-        "CLUSTER" => sub() == "RESET",
-        _ => false,
+    if CONTAINERS.contains(name) {
+        let Some(sub) = args.get(1) else {
+            return false;
+        };
+        let full = format!(
+            "{}|{}",
+            name,
+            String::from_utf8_lossy(sub).to_ascii_uppercase()
+        );
+        return NOSCRIPT.contains(&full);
     }
+    NOSCRIPT.contains(name)
 }
 
 /// Commands a read-only script may not run: writes and commands that may
@@ -249,17 +269,30 @@ fn call_command(
 ) -> Result<RespValue, String> {
     use super::stats::{self, Outcome};
     let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
-    let known = command_arity(&name).is_some().then_some(name.as_str());
+    // Counted under the full name, e.g. `xgroup|createconsumer`.
+    let full_name = crate::command::command_info::full_name(&args);
+    let known = command_arity(&name).is_some().then_some(full_name.as_str());
     // MONITOR shows commands scripts run as `[db lua]`, once they ran.
     let monitor_line = stats::monitoring()
         .then(|| crate::server::monitor::format_line(&name, state.db, "lua", &args))
         .flatten();
+    // Kept for the command log only while its slow log is on (a clone of
+    // reference-counted arguments).
+    let slow_log_args =
+        (crate::runtime_config::get().log_threshold(crate::runtime_config::LogType::Slow) >= 0)
+            .then(|| args.clone());
     let started = Instant::now();
     let result = call_command_unrecorded(store, state, args);
     if let (Some(line), Ok(_)) = (monitor_line, &result) {
         stats::push_monitor_line(line);
     }
     let usec = started.elapsed().as_micros() as u64;
+    if let Some(args) = slow_log_args
+        && result.is_ok()
+        && crate::command::commandlog::wanted(crate::runtime_config::LogType::Slow, usec)
+    {
+        stats::push_slow_call(args, usec);
+    }
     match &result {
         Ok(RespValue::Error(e)) => stats::record(known, Outcome::Failed(e), usec),
         Ok(_) => stats::record(known, Outcome::Ok, usec),
@@ -275,17 +308,20 @@ fn call_command_unrecorded(
 ) -> Result<RespValue, String> {
     let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     let Some(arity) = command_arity(&name) else {
-        return Err("Unknown Redis command called from script".into());
+        return Err("Unknown command called from script".into());
     };
     if !arity_ok(arity, args.len()) {
-        return Err("Wrong number of args calling Redis command from script".into());
+        return Err("Wrong number of args calling command from script".into());
     }
     if denied_in_scripts(&name, &args) {
-        return Err("This Redis command is not allowed from script".into());
+        return Err("This Valkey command is not allowed from script".into());
     }
-    if let Err(msg) =
-        crate::command::acl::check_command(&crate::command::acl::current_user(), &name, &args)
-    {
+    if let Err(msg) = crate::command::acl::check_command(
+        &crate::command::acl::current_user(),
+        &name,
+        &args,
+        state.db,
+    ) {
         return Err(format!("ACL failure in script: {}", msg));
     }
     if state.readonly && writes_or_replicates(&name) {
@@ -294,18 +330,6 @@ fn call_command_unrecorded(
     if propagate::is_write_command(&name) && crate::runtime_config::too_few_replicas() {
         return Err(format!("-{}", crate::runtime_config::NOREPLICAS));
     }
-    if matches!(name.as_str(), "XREAD" | "XREADGROUP")
-        && args
-            .iter()
-            .skip(1)
-            .any(|a| a.eq_ignore_ascii_case(b"BLOCK"))
-    {
-        return Ok(RespValue::error(format!(
-            "ERR {} command is not allowed with BLOCK option from scripts",
-            name.to_ascii_lowercase()
-        )));
-    }
-
     if state.oom && !state.allow_oom && !state.dirty.load(Ordering::SeqCst) && denies_oom(&name) {
         return Err("-OOM command not allowed when used memory > 'maxmemory'.".into());
     }
@@ -335,11 +359,9 @@ fn call_command_unrecorded(
 
     if state.collect_effects {
         // Keys removed by lazy expiry during the script are logged in order.
-        for (db, keys) in store.take_removed() {
-            for key in keys {
-                state
-                    .effects
-                    .push((db, vec![Bytes::from_static(b"DEL"), key]));
+        for (db, cmds) in store.take_removed() {
+            for cmd in cmds {
+                state.effects.push((db, cmd));
             }
         }
     }
@@ -416,7 +438,7 @@ fn command_args(
     Ok(finish_args(values))
 }
 
-const BAD_ARG: &str = "Lua redis lib command arguments must be strings or integers";
+const BAD_ARG: &str = "Command arguments must be strings or integers";
 
 fn finish_args(values: Vec<Bytes>) -> Result<Vec<Bytes>, &'static str> {
     if values.is_empty() {
@@ -503,7 +525,7 @@ fn dispatch(
         }
         3 => {
             if args.len() != 1 {
-                return fail(lua, "redis.setresp() requires one argument.");
+                return fail(lua, "server.setresp() requires one argument.");
             }
             let resp = lua_tonumber(args.front()) as i64;
             if resp != 2 && resp != 3 {
@@ -514,7 +536,7 @@ fn dispatch(
         }
         4 => {
             if args.len() != 1 {
-                return fail(lua, "redis.set_repl() requires one argument.");
+                return fail(lua, "server.set_repl() requires one argument.");
             }
             let flags = lua_tonumber(args.front()) as i64;
             if flags & !3 != 0 {
@@ -533,13 +555,14 @@ fn dispatch(
             };
             let name = String::from_utf8_lossy(&argv[0]).to_ascii_uppercase();
             let Some(arity) = command_arity(&name) else {
-                return fail(lua, "Invalid command passed to redis.acl_check_cmd()");
+                return fail(lua, "Invalid command passed to server.acl_check_cmd()");
             };
             if !arity_ok(arity, argv.len()) {
-                return fail(lua, "Wrong number of args for redis.acl_check_cmd()");
+                return fail(lua, "Wrong number of args for server.acl_check_cmd()");
             }
             let user = crate::command::acl::current_user();
-            let allowed = crate::command::acl::allowed(&user, &name, &argv);
+            let db = state.borrow().db;
+            let allowed = crate::command::acl::allowed(&user, &name, &argv, db);
             success([Value::Boolean(allowed)])
         }
         _ => fail(lua, "Unknown redis lib operation"),
@@ -665,6 +688,7 @@ pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespVa
     });
 
     vm.hook.end();
+    vm.gc_tick();
     *running() = None;
     let state = state.into_inner();
     if collect_effects {

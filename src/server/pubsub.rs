@@ -4,8 +4,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::outbox::Outbox;
 use bytes::Bytes;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::protocol::RespValue;
 
@@ -36,7 +36,7 @@ impl SubKind {
 
 /// One client's subscriptions and where to deliver its messages.
 struct ClientSubs {
-    sender: UnboundedSender<RespValue>,
+    sender: Outbox,
     channels: HashSet<Bytes>,
     patterns: HashSet<Bytes>,
     shard: HashSet<Bytes>,
@@ -94,7 +94,7 @@ impl PubSubManager {
         kind: SubKind,
         client_id: u64,
         name: Bytes,
-        sender: &UnboundedSender<RespValue>,
+        sender: &Outbox,
     ) -> bool {
         let client = self.clients.entry(client_id).or_insert_with(|| ClientSubs {
             sender: sender.clone(),
@@ -284,11 +284,9 @@ impl PubSubManager {
 mod tests {
     use super::*;
 
-    fn rx() -> (
-        UnboundedSender<RespValue>,
-        tokio::sync::mpsc::UnboundedReceiver<RespValue>,
-    ) {
-        tokio::sync::mpsc::unbounded_channel()
+    fn rx() -> (Outbox, tokio::sync::mpsc::UnboundedReceiver<RespValue>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (Outbox::new(tx, None), rx)
     }
 
     #[test]

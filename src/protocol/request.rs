@@ -6,8 +6,6 @@ use bytes::Bytes;
 
 /// Longest inline request / count line without a newline (PROTO_INLINE_MAX_SIZE).
 const INLINE_MAX: usize = 64 * 1024;
-/// Largest bulk argument (proto-max-bulk-len default).
-const MAX_BULK: i64 = 512 * 1024 * 1024;
 /// Pre-allocation cap for the argument vector (the declared count is still
 /// honoured; the vector just grows).
 const PREALLOC_ARGS: usize = 1024;
@@ -25,14 +23,15 @@ pub enum Request {
     Error(String),
 }
 
-fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
-    buf[from..]
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .map(|p| p + from)
-}
-
+/// Valkey's `string2ll`: an optional `-`, digits, no leading zeros.
 fn parse_i64(s: &[u8]) -> Option<i64> {
+    let digits = s.strip_prefix(b"-").unwrap_or(s);
+    if digits.is_empty()
+        || !digits.iter().all(u8::is_ascii_digit)
+        || (digits.len() > 1 && digits[0] == b'0')
+    {
+        return None;
+    }
     std::str::from_utf8(s).ok()?.parse().ok()
 }
 
@@ -59,13 +58,28 @@ pub fn parse_client(buf: &[u8], authenticated: bool) -> Request {
     }
 }
 
+/// The `*N` / `$N` header line starting at `pos`: the position of its
+/// `\r`. As in Valkey, the line ends at the first `\r`, which must be
+/// followed by `\n`.
+fn header_end(buf: &[u8], pos: usize) -> Result<Option<usize>, Request> {
+    let Some(cr) = buf[pos..].iter().position(|&b| b == b'\r').map(|p| p + pos) else {
+        return Ok(None);
+    };
+    match buf.get(cr + 1) {
+        None => Ok(None),
+        Some(b'\n') => Ok(Some(cr)),
+        Some(_) => Err(Request::Error("invalid CRLF in request".into())),
+    }
+}
+
 fn parse_multibulk(buf: &[u8], authenticated: bool) -> Request {
-    let Some(eol) = find_crlf(buf, 0) else {
-        return if buf.len() > INLINE_MAX {
-            Request::Error("too big mbulk count string".into())
-        } else {
-            Request::Incomplete
-        };
+    let eol = match header_end(buf, 0) {
+        Ok(Some(eol)) => eol,
+        Ok(None) if buf.len() > INLINE_MAX => {
+            return Request::Error("too big mbulk count string".into());
+        }
+        Ok(None) => return Request::Incomplete,
+        Err(e) => return e,
     };
     let count = match parse_i64(&buf[1..eol]) {
         Some(n) if n <= i32::MAX as i64 => n,
@@ -78,23 +92,25 @@ fn parse_multibulk(buf: &[u8], authenticated: bool) -> Request {
     if count <= 0 {
         return Request::Empty(pos);
     }
+    let max_bulk = crate::runtime_config::get().proto_max_bulk_len();
     let mut args = Vec::with_capacity((count as usize).min(PREALLOC_ARGS));
     for _ in 0..count {
-        if pos >= buf.len() {
-            return Request::Incomplete;
-        }
+        let eol = match header_end(buf, pos) {
+            Ok(Some(eol)) => eol,
+            Ok(None) if buf.len() - pos > INLINE_MAX => {
+                return Request::Error("too big bulk count string".into());
+            }
+            Ok(None) => return Request::Incomplete,
+            Err(e) if buf[pos] == b'$' => return e,
+            Err(_) => {
+                return Request::Error(format!("expected '$', got '{}'", buf[pos] as char));
+            }
+        };
         if buf[pos] != b'$' {
             return Request::Error(format!("expected '$', got '{}'", buf[pos] as char));
         }
-        let Some(eol) = find_crlf(buf, pos) else {
-            return if buf.len() - pos > INLINE_MAX {
-                Request::Error("too big bulk count string".into())
-            } else {
-                Request::Incomplete
-            };
-        };
         let len = match parse_i64(&buf[pos + 1..eol]) {
-            Some(n) if (0..=MAX_BULK).contains(&n) => n as usize,
+            Some(n) if n >= 0 && n <= max_bulk => n as usize,
             _ => return Request::Error("invalid bulk length".into()),
         };
         if !authenticated && len as i64 > UNAUTH_MAX_BULK {
@@ -103,6 +119,9 @@ fn parse_multibulk(buf: &[u8], authenticated: bool) -> Request {
         let start = eol + 2;
         if buf.len() < start + len + 2 {
             return Request::Incomplete;
+        }
+        if &buf[start + len..start + len + 2] != b"\r\n" {
+            return Request::Error("invalid CRLF in request".into());
         }
         args.push(Bytes::copy_from_slice(&buf[start..start + len]));
         pos = start + len + 2;
@@ -122,6 +141,11 @@ fn parse_inline(buf: &[u8]) -> Request {
     if line.last() == Some(&b'\r') {
         line = &line[..line.len() - 1];
     }
+    // Binary data must use the quoted \x00 form: a raw NUL is refused
+    // rather than silently ending the command.
+    if line.contains(&0) {
+        return Request::Error("embedded NUL byte in inline request".into());
+    }
     match split_args(line) {
         Some(args) if args.is_empty() => Request::Empty(nl + 1),
         Some(args) => Request::Command(args, nl + 1),
@@ -133,10 +157,11 @@ fn hex_val(b: u8) -> Option<u8> {
     (b as char).to_digit(16).map(|d| d as u8)
 }
 
-/// Redis `sdssplitargs`: whitespace-separated arguments with "double"
-/// (escapes: \n \r \t \b \a \\ \" \xHH) and 'single' quotes. A closing quote
-/// must be followed by whitespace or end of line. `None` = unbalanced quotes.
-fn split_args(line: &[u8]) -> Option<Vec<Bytes>> {
+/// Valkey's `sdssplitargs`: whitespace-separated arguments in which
+/// "double" (escapes: \n \r \t \b \a \xHH, `\c` for any other `c`) and
+/// 'single' (only `\'` escaped) quoted runs may be mixed with unquoted text:
+/// `"te"st-'k'ey` is `test-key`. `None` = unterminated quotes.
+pub fn split_args(line: &[u8]) -> Option<Vec<Bytes>> {
     let mut args = Vec::new();
     let mut i = 0;
     loop {
@@ -150,63 +175,59 @@ fn split_args(line: &[u8]) -> Option<Vec<Bytes>> {
         let (mut in_dq, mut in_sq) = (false, false);
         loop {
             if in_dq {
-                if i >= line.len() {
-                    return None;
-                }
-                if line[i] == b'\\'
-                    && i + 3 < line.len()
-                    && line[i + 1] == b'x'
-                    && hex_val(line[i + 2]).is_some()
-                    && hex_val(line[i + 3]).is_some()
-                {
-                    cur.push(hex_val(line[i + 2])? * 16 + hex_val(line[i + 3])?);
-                    i += 3;
-                } else if line[i] == b'\\' && i + 1 < line.len() {
-                    i += 1;
-                    cur.push(match line[i] {
-                        b'n' => b'\n',
-                        b'r' => b'\r',
-                        b't' => b'\t',
-                        b'b' => 0x08,
-                        b'a' => 0x07,
-                        other => other,
-                    });
-                } else if line[i] == b'"' {
-                    if i + 1 < line.len() && !line[i + 1].is_ascii_whitespace() {
-                        return None;
+                match line.get(i..) {
+                    None | Some([]) => return None,
+                    Some([b'\\', b'x', h, l, ..])
+                        if hex_val(*h).is_some() && hex_val(*l).is_some() =>
+                    {
+                        cur.push(hex_val(*h)? * 16 + hex_val(*l)?);
+                        i += 4;
                     }
-                    i += 1;
-                    break;
-                } else {
-                    cur.push(line[i]);
+                    Some([b'\\', c, ..]) => {
+                        cur.push(match c {
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            b't' => b'\t',
+                            b'b' => 0x08,
+                            b'a' => 0x07,
+                            other => *other,
+                        });
+                        i += 2;
+                    }
+                    Some([b'"', ..]) => {
+                        in_dq = false;
+                        i += 1;
+                    }
+                    Some([c, ..]) => {
+                        cur.push(*c);
+                        i += 1;
+                    }
                 }
             } else if in_sq {
-                if i >= line.len() {
-                    return None;
-                }
-                if line[i] == b'\\' && i + 1 < line.len() && line[i + 1] == b'\'' {
-                    i += 1;
-                    cur.push(b'\'');
-                } else if line[i] == b'\'' {
-                    if i + 1 < line.len() && !line[i + 1].is_ascii_whitespace() {
-                        return None;
+                match line.get(i..) {
+                    None | Some([]) => return None,
+                    Some([b'\\', b'\'', ..]) => {
+                        cur.push(b'\'');
+                        i += 2;
                     }
-                    i += 1;
-                    break;
-                } else {
-                    cur.push(line[i]);
+                    Some([b'\'', ..]) => {
+                        in_sq = false;
+                        i += 1;
+                    }
+                    Some([c, ..]) => {
+                        cur.push(*c);
+                        i += 1;
+                    }
                 }
             } else {
-                if i >= line.len() || line[i].is_ascii_whitespace() {
-                    break;
+                match line.get(i) {
+                    None | Some(b' ' | b'\n' | b'\r' | b'\t' | 0) => break,
+                    Some(b'"') => in_dq = true,
+                    Some(b'\'') => in_sq = true,
+                    Some(c) => cur.push(*c),
                 }
-                match line[i] {
-                    b'"' => in_dq = true,
-                    b'\'' => in_sq = true,
-                    b => cur.push(b),
-                }
+                i += 1;
             }
-            i += 1;
         }
         args.push(Bytes::from(cur));
     }
@@ -258,6 +279,19 @@ mod tests {
             parse(b"*1\r\n$2000000000\r\n"),
             Request::Error("invalid bulk length".into())
         );
+        // A header's \r must be followed by \n, and an argument by \r\n.
+        assert_eq!(
+            parse(b"*3\rx$3\r\nSET\r\n"),
+            Request::Error("invalid CRLF in request".into())
+        );
+        assert_eq!(
+            parse(b"*1\r\n$3\r\nSETxx"),
+            Request::Error("invalid CRLF in request".into())
+        );
+        assert_eq!(
+            parse(b"*1\r\n$3x\nSET\r\n"),
+            Request::Error("invalid bulk length".into())
+        );
     }
 
     #[test]
@@ -272,9 +306,18 @@ mod tests {
             parse(b"set \"\\x41\\n\" x\r\n"),
             cmd(&["set", "A\n", "x"], 16)
         );
+        // Quoted and unquoted runs join into one argument.
         assert_eq!(
-            parse(b"set \"\"\"test-key\"\"\" test-value\r\n"),
+            parse(b"set \"\"\"tes\"t-'k'e\"y\" \"test\"'-'value\r\n"),
+            cmd(&["set", "test-key", "test-value"], 37)
+        );
+        assert_eq!(
+            parse(b"set foo 'b'a'r\r\n"),
             Request::Error("unbalanced quotes in request".into())
+        );
+        assert_eq!(
+            parse(b"set foo bar\x00 ex 1\r\n"),
+            Request::Error("embedded NUL byte in inline request".into())
         );
         assert_eq!(parse(b"PING"), Request::Incomplete);
     }

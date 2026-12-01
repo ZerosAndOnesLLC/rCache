@@ -1,5 +1,7 @@
 //! RDB snapshot files in the Redis format (`REDIS0011`, as written by Redis
-//! 7.2), so `dump.rdb` files move freely between Redis and rCache.
+//! 7.2), so `dump.rdb` files move freely between Redis and rCache. A
+//! snapshot holding a path hash (a Valkey 9.2 type) is written as Valkey 9.2
+//! writes it (`VALKEY081`); Valkey 9.x snapshots load as well.
 //!
 //! Layout: `REDIS<4-digit version>`, AUX fields, then per database a
 //! `SELECTDB` + `RESIZEDB` header followed by key/value pairs (each optionally
@@ -15,7 +17,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use super::crc64::{crc64, crc64_update};
-use super::rdb_value::{self, RDB_VERSION, Reader};
+use super::rdb_value::{self, RDB_VERSION, RDB_VERSION_PATH_HASH, Reader};
 use crate::storage::Store;
 use crate::storage::clock;
 
@@ -64,7 +66,24 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
             crc: 0,
         };
         let mut buf: Vec<u8> = Vec::with_capacity(1 << 12);
-        buf.extend_from_slice(format!("REDIS{:04}", RDB_VERSION).as_bytes());
+        // Path hashes (Valkey 9.2, RDB 81) and hashes with field TTLs
+        // (Valkey 9.0, RDB 80) are types Valkey only accepts under its own
+        // magic; other snapshots stay Redis 7.2 files.
+        let has_path_hash = (0..store.db_count()).any(|i| {
+            store
+                .db(i)
+                .iter()
+                .any(|(_, v)| matches!(v, crate::storage::RedisObject::PathHash(_)))
+        });
+        let has_field_ttls =
+            (0..store.db_count()).any(|i| store.db(i).keys_with_volatile_items() > 0);
+        if has_path_hash {
+            buf.extend_from_slice(format!("VALKEY{:03}", RDB_VERSION_PATH_HASH).as_bytes());
+        } else if has_field_ttls {
+            buf.extend_from_slice(format!("VALKEY{:03}", rdb_value::RDB_VERSION_HASH_2).as_bytes());
+        } else {
+            buf.extend_from_slice(format!("REDIS{:04}", RDB_VERSION).as_bytes());
+        }
         let now_secs = (clock::now_unix_ms() / 1000).to_string();
         let used_mem = store.total_used_memory();
         aux_field(&mut buf, "redis-ver", REDIS_VER.as_bytes());
@@ -118,7 +137,11 @@ pub fn save(store: &Store, path: &Path) -> io::Result<()> {
         Ok(())
     })();
     match result {
-        Ok(()) => std::fs::rename(&temp_path, path),
+        // A failed rename (e.g. a directory in the way) must not leave the
+        // temporary file behind.
+        Ok(()) => std::fs::rename(&temp_path, path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temp_path);
+        }),
         Err(e) => {
             let _ = std::fs::remove_file(&temp_path);
             Err(e)
@@ -144,14 +167,22 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 
 /// Load a Redis-format RDB image (or a legacy rCache snapshot).
 pub fn load_bytes(data: &[u8], num_databases: usize) -> io::Result<Store> {
-    if data.len() < 9 || &data[..5] != b"REDIS" {
-        return Err(invalid("Wrong signature trying to load DB from file"));
-    }
-    let version: u16 = std::str::from_utf8(&data[5..9])
+    // `REDIS0011` (Redis, Valkey before 9.0) or `VALKEY081` (Valkey 9.x).
+    let (digits, valkey) = match data.get(..9) {
+        Some(h) if h.starts_with(b"REDIS") => (&h[5..9], false),
+        Some(h) if h.starts_with(b"VALKEY") => (&h[6..9], true),
+        _ => return Err(invalid("Wrong signature trying to load DB from file")),
+    };
+    let version: u16 = std::str::from_utf8(digits)
         .ok()
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| invalid("Wrong signature trying to load DB from file"))?;
-    if !(1..=RDB_VERSION).contains(&version) {
+    let accepted = if valkey {
+        rdb_value::VALKEY_RDB_VERSIONS.contains(&version)
+    } else {
+        (1..=RDB_VERSION).contains(&version)
+    };
+    if !accepted {
         return Err(invalid(format!(
             "Can't handle RDB format version {version}"
         )));
@@ -423,6 +454,72 @@ mod tests {
         assert_eq!(loaded.db(0).len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rdb_save_load_path_hash() {
+        let dir = std::env::temp_dir().join("rcache_test_rdb_path_hash");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("test.rdb");
+
+        let mut tree = crate::storage::PathHashValue::new();
+        tree.set(&Bytes::from(""), Bytes::from("root"), Bytes::from("value"));
+        let binary = Bytes::from_static(b"\x00\x01\x02\xff");
+        tree.set(
+            &binary,
+            Bytes::from("field"),
+            Bytes::from_static(b"v\x00al\xff"),
+        );
+        for i in 0..600 {
+            tree.set(
+                &Bytes::from("big"),
+                Bytes::from(format!("field:{i}")),
+                Bytes::from(format!("value:{i}")),
+            );
+        }
+        let mut store = Store::new(16);
+        store
+            .db_mut(0)
+            .set_raw(Bytes::from("tree"), RedisObject::PathHash(tree));
+        store
+            .db_mut(0)
+            .set_raw(Bytes::from("s"), RedisObject::String(Bytes::from("v")));
+
+        save(&store, &path).unwrap();
+        // Path hashes need Valkey's RDB 81 and magic.
+        assert_eq!(&std::fs::read(&path).unwrap()[..9], b"VALKEY081");
+
+        let mut loaded = load(&path, 16).unwrap();
+        assert_eq!(loaded.db(0).len(), 2);
+        match loaded.db_mut(0).get(&Bytes::from("tree")) {
+            Some(RedisObject::PathHash(t)) => {
+                assert_eq!(t.path_count(), 3);
+                assert_eq!(t.field_count(), 602);
+                assert_eq!(&t.get(&binary).unwrap()[&b"field"[..]][..], b"v\x00al\xff");
+                assert_eq!(&t.get(b"big").unwrap()[&b"field:599"[..]][..], b"value:599");
+                assert_eq!(t.get(b"big").unwrap().encoding(), "hashtable");
+                assert_eq!(t.get(b"").unwrap().encoding(), "listpack");
+            }
+            _ => panic!("path hash not restored"),
+        }
+
+        // Without path hashes the file stays a Redis 7.2 snapshot.
+        loaded.db_mut(0).remove(&Bytes::from("tree"));
+        save(&loaded, &path).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[..9], b"REDIS0011");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_rdb_rejects_foreign_valkey_versions() {
+        for header in [&b"VALKEY011"[..], b"VALKEY082", b"REDIS0080"] {
+            let mut data = header.to_vec();
+            data.push(RDB_OPCODE_EOF);
+            let crc = crc64(&data);
+            data.extend_from_slice(&crc.to_le_bytes());
+            assert!(load_bytes(&data, 16).is_err(), "{header:?}");
+        }
     }
 
     #[test]

@@ -1,11 +1,13 @@
-//! Access control lists with Redis 7.2 semantics: users, selectors, command
-//! categories, key and channel permissions, ACL LOG and the ACL command.
+//! Access control lists with Valkey 9.2 semantics: users, roles, selectors,
+//! command categories, key, channel and database permissions, ACL LOG and
+//! the ACL command.
 
 mod check;
 mod command;
 mod file;
 mod glob;
 mod log;
+mod role;
 mod selector;
 mod store;
 mod table;
@@ -21,7 +23,9 @@ pub use check::{
     set_default_password, user_exists,
 };
 pub use command::cmd_acl;
-pub use file::{AclConfig, init, validate_config_user};
+pub use file::{AclConfig, init, validate_config_role, validate_config_user};
 pub use log::{Context, denied_counts, reset_counts, set_max_len as set_log_max_len};
-pub use store::{ClientControl, UserHandle, register_client_control, set_pubsub_default_all};
+pub use store::{
+    ClientControl, UserHandle, register_client_control, set_databases, set_pubsub_default_all,
+};
 pub use user::split_args as split_config_args;

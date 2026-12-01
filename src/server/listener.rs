@@ -4,12 +4,13 @@
 //! generation number and the old tasks stop accepting. Existing
 //! connections are not affected.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener as StdListener};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use super::{SharedState, connection, protected_mode_reject};
 
@@ -23,7 +24,18 @@ password (requirepass / ACL), or disable protected mode with '--protected-mode n
 /// leading `-` marks an address that may be unavailable) on `port`. Port 0
 /// means no TCP listener, as in Redis.
 pub fn bind_all(bind: &str, port: u16) -> std::io::Result<Vec<StdListener>> {
-    if port == 0 {
+    bind_reusing(bind, port, &HashMap::new())
+}
+
+/// Like [`bind_all`], reusing (a duplicate of) a listener in `existing` for
+/// an address already listened on, so re-binding the same address works.
+fn bind_reusing(
+    bind: &str,
+    port: u16,
+    existing: &HashMap<SocketAddr, StdListener>,
+) -> std::io::Result<Vec<StdListener>> {
+    // Port 0 or an empty bind list: no TCP listener (as in Valkey).
+    if port == 0 || bind.trim().is_empty() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
@@ -31,6 +43,12 @@ pub fn bind_all(bind: &str, port: u16) -> std::io::Result<Vec<StdListener>> {
         let (optional, host) = match entry.strip_prefix('-') {
             Some(h) => (true, h),
             None => (false, entry),
+        };
+        // `*` is every IPv4 address, `::*` every IPv6 address.
+        let host = match host {
+            "*" => "0.0.0.0",
+            "::*" => "::",
+            other => other,
         };
         let addr: SocketAddr = match host.parse::<std::net::IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, port),
@@ -41,6 +59,10 @@ pub fn bind_all(bind: &str, port: u16) -> std::io::Result<Vec<StdListener>> {
                 ));
             }
         };
+        if let Some(l) = existing.get(&addr) {
+            out.push(l.try_clone()?);
+            continue;
+        }
         match StdListener::bind(addr) {
             Ok(l) => {
                 l.set_nonblocking(true)?;
@@ -64,21 +86,21 @@ pub fn bind_all(bind: &str, port: u16) -> std::io::Result<Vec<StdListener>> {
 /// The running set of client listeners.
 pub struct Listeners {
     state: Weak<SharedState>,
-    semaphore: Arc<Semaphore>,
     generation: watch::Sender<u64>,
+    /// Duplicates of the sockets currently listened on, by address.
+    bound: Mutex<HashMap<SocketAddr, StdListener>>,
 }
 
 impl Listeners {
     /// Start accepting on `listeners` (bound with [`bind_all`]).
     pub fn start(
         state: &Arc<SharedState>,
-        semaphore: Arc<Semaphore>,
         listeners: Vec<StdListener>,
     ) -> std::io::Result<Arc<Self>> {
         let this = Arc::new(Self {
             state: Arc::downgrade(state),
-            semaphore,
             generation: watch::Sender::new(0),
+            bound: Mutex::new(HashMap::new()),
         });
         this.spawn(listeners, 0)?;
         Ok(this)
@@ -88,6 +110,15 @@ impl Listeners {
         let Some(state) = self.state.upgrade() else {
             return Ok(());
         };
+        let mut bound = HashMap::new();
+        for l in &listeners {
+            if let Ok(addr) = l.local_addr() {
+                bound.insert(addr, l.try_clone()?);
+            }
+        }
+        if let Ok(mut b) = self.bound.lock() {
+            *b = bound;
+        }
         for l in listeners {
             let listener = TcpListener::from_std(l)?;
             if let Ok(addr) = listener.local_addr() {
@@ -96,7 +127,6 @@ impl Listeners {
             tokio::spawn(accept_loop(
                 listener,
                 Arc::clone(&state),
-                Arc::clone(&self.semaphore),
                 self.generation.subscribe(),
                 generation,
             ));
@@ -107,7 +137,10 @@ impl Listeners {
     /// Replace the listeners with ones on `bind` / `port`. On error the old
     /// listeners keep running and nothing changes.
     pub fn rebind(&self, bind: &str, port: u16) -> std::io::Result<()> {
-        let fresh = bind_all(bind, port)?;
+        let fresh = match self.bound.lock() {
+            Ok(bound) => bind_reusing(bind, port, &bound)?,
+            Err(_) => bind_all(bind, port)?,
+        };
         let next = *self.generation.borrow() + 1;
         // Retire the old accept tasks, then start the new ones.
         self.generation.send_replace(next);
@@ -118,7 +151,6 @@ impl Listeners {
 async fn accept_loop(
     listener: TcpListener,
     state: Arc<SharedState>,
-    semaphore: Arc<Semaphore>,
     mut generation: watch::Receiver<u64>,
     mine: u64,
 ) {
@@ -154,18 +186,21 @@ async fn accept_loop(
             continue;
         }
 
-        let permit = match Arc::clone(&semaphore).try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                tracing::warn!("Max clients reached, rejecting {}", addr);
-                continue;
-            }
+        // maxclients / maxclients-reserved admission control.
+        let Some(slot) = super::admission::admit(&state, addr.ip()) else {
+            tracing::warn!("Max clients reached, rejecting {}", addr);
+            let mut socket = socket;
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let _ = socket.write_all(super::admission::MAXCLIENTS_ERROR).await;
+                let _ = socket.shutdown().await;
+            });
+            continue;
         };
 
         let state = Arc::clone(&state);
         let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
         state.connections_total.fetch_add(1, Ordering::Relaxed);
-        state.connected_clients.fetch_add(1, Ordering::Relaxed);
 
         tokio::spawn(async move {
             tracing::debug!("New connection from {} (client_id={})", addr, client_id);
@@ -173,11 +208,12 @@ async fn accept_loop(
             let stream = connection::MaybeTls::Plain(socket);
             let mut conn =
                 connection::Connection::new(stream, state.clone(), client_id, Some(addr), local);
+            conn.set_priority(slot.priority);
             if let Err(e) = conn.handle().await {
                 tracing::debug!("Connection {} error: {}", addr, e);
             }
-            state.connected_clients.fetch_sub(1, Ordering::Relaxed);
-            drop(permit);
+            drop(conn);
+            drop(slot);
             tracing::debug!("Connection {} closed", addr);
         });
     }

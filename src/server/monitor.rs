@@ -8,8 +8,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::outbox::Outbox;
 use bytes::Bytes;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::protocol::RespValue;
 
@@ -19,7 +19,7 @@ const REDACTED: &str = "(redacted)";
 #[derive(Default)]
 pub struct MonitorRegistry {
     count: AtomicUsize,
-    senders: Mutex<HashMap<u64, UnboundedSender<RespValue>>>,
+    senders: Mutex<HashMap<u64, Outbox>>,
 }
 
 impl MonitorRegistry {
@@ -29,7 +29,7 @@ impl MonitorRegistry {
         self.count.load(Ordering::Relaxed) > 0
     }
 
-    pub fn add(&self, client_id: u64, tx: UnboundedSender<RespValue>) {
+    pub fn add(&self, client_id: u64, tx: Outbox) {
         if let Ok(mut senders) = self.senders.lock() {
             senders.insert(client_id, tx);
             self.count.store(senders.len(), Ordering::Relaxed);
@@ -85,21 +85,20 @@ fn is_skipped(cmd: &str) -> bool {
 pub(crate) fn redacted_indices(cmd: &str, args: &[Bytes]) -> Vec<usize> {
     match cmd {
         "AUTH" => (1..args.len()).collect(),
-        // ACL SETUSER <user> <rules...>: everything after the subcommand.
+        // ACL SETUSER / GETUSER / DELUSER: everything after the subcommand.
         "ACL"
-            if args
-                .get(1)
-                .is_some_and(|a| a.eq_ignore_ascii_case(b"SETUSER")) =>
+            if args.get(1).is_some_and(|a| {
+                [&b"SETUSER"[..], b"GETUSER", b"DELUSER"]
+                    .iter()
+                    .any(|s| a.eq_ignore_ascii_case(s))
+            }) =>
         {
             (2..args.len()).collect()
         }
-        // CONFIG SET name value ...: values of credential parameters.
+        // CONFIG SET name value ...: values of sensitive parameters.
         "CONFIG" if args.get(1).is_some_and(|a| a.eq_ignore_ascii_case(b"SET")) => (2..args.len())
             .step_by(2)
-            .filter(|&i| {
-                let n = args[i].to_ascii_lowercase();
-                n == b"requirepass" || n == b"masterauth" || n == b"masteruser"
-            })
+            .filter(|&i| crate::runtime_config::is_sensitive(&args[i]))
             .map(|i| i + 1)
             .filter(|&i| i < args.len())
             .collect(),
@@ -238,7 +237,7 @@ mod tests {
         let reg = MonitorRegistry::default();
         assert!(!reg.is_active());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        reg.add(7, tx);
+        reg.add(7, Outbox::new(tx, None));
         assert!(reg.is_active());
         reg.broadcast("hello".into());
         assert!(matches!(rx.try_recv(), Ok(RespValue::SimpleString(s)) if s == "hello"));

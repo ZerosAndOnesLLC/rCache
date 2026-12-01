@@ -1,9 +1,12 @@
-//! ACL users: flags, passwords and selectors, and the rule language that
-//! modifies them (Redis's ACLSetUser / ACLStringSetUser).
+//! ACL users: flags, passwords, selectors and roles, and the rule language
+//! that modifies them (Valkey's ACLSetUser / ACLStringSetUser).
+
+use std::sync::Arc;
 
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
+use super::role::{Role, RoleMap};
 use super::selector::{Denied, KeyCache, PERM_R, RuleError, Selector};
 use super::table::CmdMeta;
 
@@ -12,13 +15,78 @@ pub struct User {
     pub name: String,
     pub enabled: bool,
     pub nopass: bool,
-    pub skip_sanitize_payload: bool,
     /// SHA-256 hex digests.
     pub passwords: Vec<String>,
     /// The root selector first, then any added with `(...)`.
     pub selectors: Vec<Selector>,
-    /// Root selector allows everything: permission checks are skipped.
+    /// Roles held, in the order they were assigned (snapshots, replaced
+    /// when a role changes).
+    pub roles: Vec<Arc<Role>>,
+    /// Some selector (own or a role's) allows everything: permission checks
+    /// are skipped.
     unrestricted: bool,
+}
+
+/// Apply a selector-level rule to a list of selectors whose first one is
+/// the root: `(...)` adds a selector, `clearselectors` drops all but the
+/// root, anything else changes the root.
+pub fn apply_selector_op(
+    selectors: &mut Vec<Selector>,
+    op: &[u8],
+    pubsub_all: bool,
+) -> Result<(), RuleError> {
+    if op[0] == b'(' && op[op.len() - 1] == b')' {
+        let inner = &op[1..op.len() - 1];
+        let mut sel = Selector::new(false, pubsub_all);
+        for rule in split_args(inner).ok_or(RuleError::Syntax)? {
+            sel.apply(&rule)?;
+        }
+        selectors.push(sel);
+    } else if op.eq_ignore_ascii_case(b"clearselectors") {
+        selectors.truncate(1);
+    } else {
+        selectors[0].apply(op)?;
+    }
+    Ok(())
+}
+
+/// Selectors in ACL SETUSER syntax: the root's rules, then each other
+/// selector in parentheses.
+pub fn describe_selectors(selectors: &[Selector]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in selectors {
+        if s.root {
+            out.extend_from_slice(&s.describe());
+        } else {
+            out.extend_from_slice(b" (");
+            out.extend_from_slice(&s.describe());
+            out.push(b')');
+        }
+    }
+    out
+}
+
+/// Resolve a `role=a,b` list (Valkey's ACLSetUserRoles): at least one
+/// name, no empty names, every role must exist; a role named twice is kept
+/// once.
+fn resolve_roles(spec: &[u8], roles: &RoleMap) -> Result<Vec<Arc<Role>>, RuleError> {
+    if spec.is_empty() || spec[spec.len() - 1] == b',' {
+        return Err(RuleError::Syntax);
+    }
+    let mut out: Vec<Arc<Role>> = Vec::new();
+    for name in spec.split(|&c| c == b',') {
+        if name.is_empty() {
+            return Err(RuleError::Syntax);
+        }
+        let role = std::str::from_utf8(name)
+            .ok()
+            .and_then(|n| roles.get(n))
+            .ok_or(RuleError::NoSuchRole)?;
+        if !out.iter().any(|r| r.name == role.name) {
+            out.push(Arc::clone(role));
+        }
+    }
+    Ok(out)
 }
 
 /// SHA-256 of a password as lower-case hex (how ACL passwords are stored).
@@ -163,9 +231,9 @@ impl User {
             name: name.to_string(),
             enabled: false,
             nopass: false,
-            skip_sanitize_payload: false,
             passwords: Vec::new(),
             selectors: vec![Selector::new(true, pubsub_all)],
+            roles: Vec::new(),
             unrestricted: false,
         }
     }
@@ -183,28 +251,70 @@ impl User {
         &self.selectors[0]
     }
 
-    fn root_mut(&mut self) -> &mut Selector {
-        &mut self.selectors[0]
+    /// Every selector that applies: the user's own, then its roles', in
+    /// the order the roles were assigned.
+    pub fn all_selectors(&self) -> impl Iterator<Item = &Selector> {
+        self.selectors
+            .iter()
+            .chain(self.roles.iter().flat_map(|r| r.selectors.iter()))
     }
 
     /// Recompute cached state after modification.
     pub fn refresh(&mut self) {
-        self.unrestricted = self.root().unrestricted();
+        let unrestricted = self.all_selectors().any(Selector::unrestricted);
+        self.unrestricted = unrestricted;
+    }
+
+    /// Replace the snapshot of role `role` (it changed) if this user holds
+    /// it. Returns whether it did.
+    pub fn update_role(&mut self, role: &Arc<Role>) -> bool {
+        let mut held = false;
+        for r in &mut self.roles {
+            if r.name == role.name {
+                *r = Arc::clone(role);
+                held = true;
+            }
+        }
+        if held {
+            self.refresh();
+        }
+        held
+    }
+
+    /// Whether this user holds the role named `name`.
+    pub fn holds_role(&self, name: &str) -> bool {
+        self.roles.iter().any(|r| r.name == name)
     }
 
     pub fn unrestricted(&self) -> bool {
         self.unrestricted
     }
 
-    /// Apply one rule (Redis's ACLSetUser). `pubsub_all` is the
+    /// Apply one rule (Valkey's ACLSetUser). `pubsub_all` is the
     /// `acl-pubsub-default` setting, used by `reset` and new selectors.
+    /// No role exists for `role=` here; see [`User::apply_with_roles`].
     pub fn apply(&mut self, op: &[u8], pubsub_all: bool) -> Result<(), RuleError> {
-        let r = self.apply_inner(op, pubsub_all);
+        self.apply_with_roles(op, pubsub_all, &RoleMap::new())
+    }
+
+    /// Apply one rule, resolving `role=` names in `roles`.
+    pub fn apply_with_roles(
+        &mut self,
+        op: &[u8],
+        pubsub_all: bool,
+        roles: &RoleMap,
+    ) -> Result<(), RuleError> {
+        let r = self.apply_inner(op, pubsub_all, roles);
         self.refresh();
         r
     }
 
-    fn apply_inner(&mut self, op: &[u8], pubsub_all: bool) -> Result<(), RuleError> {
+    fn apply_inner(
+        &mut self,
+        op: &[u8],
+        pubsub_all: bool,
+        roles: &RoleMap,
+    ) -> Result<(), RuleError> {
         if op.is_empty() {
             return Ok(());
         }
@@ -213,10 +323,9 @@ impl User {
             self.enabled = true;
         } else if is("off") {
             self.enabled = false;
-        } else if is("skip-sanitize-payload") {
-            self.skip_sanitize_payload = true;
-        } else if is("sanitize-payload") {
-            self.skip_sanitize_payload = false;
+        } else if is("skip-sanitize-payload") || is("sanitize-payload") {
+            // Deprecated in Valkey and without effect; accepted so older
+            // ACL files still load.
         } else if is("nopass") {
             self.nopass = true;
             self.passwords.clear();
@@ -251,39 +360,46 @@ impl User {
                 }
                 None => return Err(RuleError::NoSuchPassword),
             }
-        } else if op[0] == b'(' && op[op.len() - 1] == b')' {
-            let inner = &op[1..op.len() - 1];
-            let mut sel = Selector::new(false, pubsub_all);
-            for rule in split_args(inner).ok_or(RuleError::Syntax)? {
-                sel.apply(&rule)?;
-            }
-            self.selectors.push(sel);
-        } else if is("clearselectors") {
-            self.selectors.truncate(1);
         } else if is("reset") {
             for op in [
                 "resetpass",
                 "resetkeys",
                 "resetchannels",
+                "alldbs",
                 "off",
-                "sanitize-payload",
                 "clearselectors",
                 "-@all",
+                "resetroles",
             ] {
-                self.apply_inner(op.as_bytes(), pubsub_all)?;
+                self.apply_inner(op.as_bytes(), pubsub_all, roles)?;
             }
             if pubsub_all {
-                self.apply_inner(b"allchannels", pubsub_all)?;
+                self.apply_inner(b"allchannels", pubsub_all, roles)?;
             }
+        } else if is("resetroles") {
+            self.roles.clear();
+        } else if op.len() >= 5 && op[..5].eq_ignore_ascii_case(b"role=") {
+            self.roles = resolve_roles(&op[5..], roles)?;
         } else {
-            self.root_mut().apply(op)?;
+            apply_selector_op(&mut self.selectors, op, pubsub_all)?;
         }
         Ok(())
     }
 
     /// Apply a list of rules atomically: either all of them or none.
     /// `Err` is the ACL SETUSER error message (without `ERR `).
+    #[cfg(test)]
     pub fn apply_all(&self, args: &[Vec<u8>], pubsub_all: bool) -> Result<User, String> {
+        self.apply_all_with_roles(args, pubsub_all, &RoleMap::new())
+    }
+
+    /// Like [`User::apply_all`], resolving `role=` names in `roles`.
+    pub fn apply_all_with_roles(
+        &self,
+        args: &[Vec<u8>],
+        pubsub_all: bool,
+        roles: &RoleMap,
+    ) -> Result<User, String> {
         let merged = merge_selector_args(args).map_err(|i| {
             format!(
                 "Unmatched parenthesis in acl selector starting at '{}'.",
@@ -292,7 +408,7 @@ impl User {
         })?;
         let mut tmp = self.clone();
         for op in &merged {
-            tmp.apply(op, pubsub_all).map_err(|e| {
+            tmp.apply_with_roles(op, pubsub_all, roles).map_err(|e| {
                 format!(
                     "Error in ACL SETUSER modifier '{}': {}",
                     String::from_utf8_lossy(op),
@@ -315,17 +431,12 @@ impl User {
         })
     }
 
-    /// Flags in Redis's order (ACL GETUSER / LIST).
+    /// Flags in Valkey's order (ACL GETUSER / LIST).
     pub fn flag_names(&self) -> Vec<&'static str> {
         let mut flags = vec![if self.enabled { "on" } else { "off" }];
         if self.nopass {
             flags.push("nopass");
         }
-        flags.push(if self.skip_sanitize_payload {
-            "skip-sanitize-payload"
-        } else {
-            "sanitize-payload"
-        });
         flags
     }
 
@@ -341,28 +452,25 @@ impl User {
             out.extend_from_slice(p.as_bytes());
             out.push(b' ');
         }
-        for s in &self.selectors {
-            if s.root {
-                out.extend_from_slice(&s.describe());
-            } else {
-                out.extend_from_slice(b" (");
-                out.extend_from_slice(&s.describe());
-                out.push(b')');
-            }
+        out.extend_from_slice(&describe_selectors(&self.selectors));
+        for (i, r) in self.roles.iter().enumerate() {
+            out.extend_from_slice(if i == 0 { b" role=" } else { b"," });
+            out.extend_from_slice(r.name.as_bytes());
         }
         out
     }
 
-    /// Redis's ACLCheckAllUserCommandPerm: allowed if any selector allows
-    /// the whole command; otherwise the most relevant refusal.
-    pub fn check(&self, meta: &CmdMeta, args: &[Bytes]) -> Result<(), Denied> {
+    /// Valkey's ACLCheckAllUserCommandPerm, for a command run in database
+    /// `db`: allowed if any selector (own or a role's) allows the whole
+    /// command; otherwise the most relevant refusal.
+    pub fn check(&self, meta: &CmdMeta, args: &[Bytes], db: usize) -> Result<(), Denied> {
         if self.unrestricted {
             return Ok(());
         }
         let mut cache = KeyCache::default();
         let mut worst: Option<Denied> = None;
-        for s in &self.selectors {
-            match s.check(meta, args, &mut cache) {
+        for s in self.all_selectors() {
+            match s.check(meta, args, &mut cache, db) {
                 Ok(()) => return Ok(()),
                 Err(d) => {
                     let replace = match &worst {
@@ -380,13 +488,12 @@ impl User {
 
     /// Whether some selector allows the command with read access to every
     /// key (SORT's BY / GET patterns need this).
-    pub fn unrestricted_read(&self, meta: &CmdMeta, args: &[Bytes]) -> bool {
+    pub fn unrestricted_read(&self, meta: &CmdMeta, args: &[Bytes], db: usize) -> bool {
         if self.unrestricted {
             return true;
         }
         let mut cache = KeyCache::default();
-        self.selectors
-            .iter()
-            .any(|s| s.check(meta, args, &mut cache).is_ok() && s.unrestricted_keys(PERM_R))
+        self.all_selectors()
+            .any(|s| s.check(meta, args, &mut cache, db).is_ok() && s.unrestricted_keys(PERM_R))
     }
 }

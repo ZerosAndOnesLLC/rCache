@@ -1,5 +1,6 @@
 # Shared settings for the Redis test-suite scripts. Source, don't run.
-#   REDIS_SRC  Redis 7.2 source tree (tests/ and, for redis-cli tests, src/redis-cli)
+#   REDIS_SRC  Redis 7.2 or Valkey source tree (tests/ and, for CLI tests, the
+#              built src/redis-cli or src/valkey-cli)
 #   RCACHE_BIN rCache binary (default: this repo's target/release/rcache)
 #   WORK       scratch directory for logs and the harness tree (default: mktemp)
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)

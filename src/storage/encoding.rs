@@ -499,9 +499,12 @@ impl SetValue {
 /// Fields iterate in insertion order while compact, like a listpack.
 #[derive(Debug, Clone, Default)]
 pub struct HashValue {
-    items: IndexMap<Bytes, Bytes>,
+    pub(super) items: IndexMap<Bytes, Bytes>,
     hw_len: u32,
     hw_elem: u32,
+    /// Per-field expiry (hash field expiration); None while no field has
+    /// one, so plain hashes pay a single branch for it.
+    pub(super) ttl: Option<Box<super::hash_ttl::FieldTtl>>,
 }
 
 impl Deref for HashValue {
@@ -521,7 +524,7 @@ impl<'a> IntoIterator for &'a HashValue {
 
 impl PartialEq for HashValue {
     fn eq(&self, other: &Self) -> bool {
-        self.items == other.items
+        self.items == other.items && self.ttl == other.ttl
     }
 }
 
@@ -538,6 +541,7 @@ impl FromIterator<(Bytes, Bytes)> for HashValue {
             hw_len: clamp_u32(items.len()),
             hw_elem: clamp_u32(hw_elem),
             items,
+            ttl: None,
         }
     }
 }
@@ -564,9 +568,12 @@ impl HashValue {
     }
 
     /// Insert or overwrite a field (keeping its position), returning the
-    /// previous value.
+    /// previous value. The field loses any expiry it had.
     pub fn insert(&mut self, field: Bytes, value: Bytes) -> Option<Bytes> {
         self.note_elem_len(field.len().max(value.len()));
+        if self.ttl.is_some() {
+            self.clear_field_ttl(&field);
+        }
         let old = self.items.insert(field, value);
         self.hw_len = self.hw_len.max(clamp_u32(self.items.len()));
         old
@@ -583,6 +590,9 @@ impl HashValue {
     /// Remove a field, returning its value. Compact hashes keep their order;
     /// large ones use an O(1) swap-remove.
     pub fn remove(&mut self, field: &[u8]) -> Option<Bytes> {
+        if self.ttl.is_some() {
+            self.clear_field_ttl(field);
+        }
         if self.may_be_ordered() {
             self.items.shift_remove(field)
         } else {
@@ -601,12 +611,13 @@ impl HashValue {
     }
 }
 
-/// Sorted-set encoding from its history (see `SortedSetData`).
+/// Sorted-set encoding from its history (see `SortedSetData`). Valkey 9
+/// reports its non-listpack encoding as `btree`.
 pub fn zset_encoding(hw_len: u32, hw_elem: u32) -> &'static str {
     let entries = cfg("zset-max-listpack-entries") as u64;
     let value = cfg("zset-max-listpack-value") as u64;
     if hw_len as u64 > entries || hw_elem as u64 > value {
-        "skiplist"
+        "btree"
     } else {
         "listpack"
     }

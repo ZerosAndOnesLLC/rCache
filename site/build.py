@@ -32,12 +32,17 @@ DISCORD_URL = "https://discord.gg/VXCQvUSk4Q"
 # Handler module -> group shown in the reference.
 MODULE_GROUPS = {
     "strings": "Strings",
+    "strings_ext": "Strings",
     "keys": "Keys",
     "scan": "Keys",
     "sort": "Keys",
+    "path_hash": "Path hashes",
+    "commandlog": "Server and connection",
+    "hotkeys": "Server and connection",
     "list": "Lists",
     "set": "Sets",
     "hash": "Hashes",
+    "hash_expire": "Hashes",
     "sorted_set": "Sorted sets",
     "stream": "Streams",
     "bitmap": "Bitmaps",
@@ -89,9 +94,6 @@ NAME_GROUPS = {
     "MIGRATE": "Keys",
     "LCS": "Strings",
 }
-for _n in ("HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT", "HPERSIST", "HTTL", "HPTTL",
-           "HEXPIRETIME", "HPEXPIRETIME"):
-    NAME_GROUPS[_n] = "Hashes"
 
 # Commands that are recognised but limited. Everything else is "Supported".
 # Keep in sync with FEATURES.md.
@@ -129,9 +131,6 @@ LIMITED = {
     "BGREWRITEAOF": ("Partial", "Runs synchronously"),
     "JSON.GET": ("Partial", "Simple paths only"),
 }
-for _n in ("HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT", "HPERSIST", "HTTL", "HPTTL",
-           "HEXPIRETIME", "HPEXPIRETIME"):
-    LIMITED[_n] = ("Accepted", "Per-field expiration is not implemented yet")
 
 GROUP_ORDER = [
     "Strings", "Keys", "Lists", "Sets", "Hashes", "Sorted sets", "Streams", "Bitmaps",

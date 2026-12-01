@@ -11,19 +11,19 @@ use mlua::{Function, Lua, MultiValue, Value};
 use super::convert::{error_table, sanitize};
 use super::rdb_string;
 use super::run::{self, RunSpec};
-use super::shebang::{self, FLAG_NAMES, INVALID_NAME};
-use super::vm::{Limits, ScriptVm};
+use super::shebang::{self, FLAG_NAMES, INVALID_FUNCTION_NAME, INVALID_NAME};
+use super::vm::{Limits, ScriptVm, StoredFunction};
 use crate::command::CommandContext;
 use crate::protocol::RespValue;
 
 /// FUNCTION LOAD aborts library code running longer than this.
 const LOAD_TIMEOUT: Duration = Duration::from_millis(500);
 
-struct FunctionInfo {
+struct FunctionInfo<F = StoredFunction> {
     name: String,
     desc: Option<String>,
     flags: u32,
-    func: Function,
+    func: F,
 }
 
 struct Library {
@@ -94,6 +94,24 @@ fn with_engine<R>(f: impl FnOnce(&mut FunctionsEngine) -> R) -> Result<R, RespVa
     }
     let engine = guard.as_mut().expect("engine initialized above");
     let out = f(engine);
+    VM_MEMORY.store(
+        engine.vm.lua.used_memory(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    CACHE_MEMORY.store(
+        engine
+            .libs
+            .libraries
+            .values()
+            .map(|l| {
+                LIBRARY_OVERHEAD
+                    + l.name.len()
+                    + l.code.len()
+                    + l.functions.len() * FUNCTION_OVERHEAD
+            })
+            .sum(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     LIBRARY_COUNT.store(
         engine.libs.libraries.len(),
         std::sync::atomic::Ordering::Relaxed,
@@ -103,6 +121,24 @@ fn with_engine<R>(f: impl FnOnce(&mut FunctionsEngine) -> R) -> Result<R, RespVa
         std::sync::atomic::Ordering::Relaxed,
     );
     Ok(out)
+}
+
+/// Approximate bookkeeping per library and per function, for INFO
+/// used_memory_functions.
+const LIBRARY_OVERHEAD: usize = 128;
+const FUNCTION_OVERHEAD: usize = 96;
+
+/// INFO used_memory_vm_functions / used_memory_functions, refreshed after
+/// every use of the engine.
+static VM_MEMORY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CACHE_MEMORY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// (Lua VM bytes, library cache bytes) of the functions engine.
+pub(crate) fn memory() -> (usize, usize) {
+    (
+        VM_MEMORY.load(std::sync::atomic::Ordering::Relaxed),
+        CACHE_MEMORY.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Library/function counts, kept outside the engine lock so FUNCTION STATS
@@ -141,7 +177,7 @@ pub(crate) fn busy_stats() -> RespValue {
 
 /// Functions registered while FUNCTION LOAD runs a library's code.
 struct LoadCtx {
-    functions: Vec<FunctionInfo>,
+    functions: Vec<FunctionInfo<Function>>,
 }
 
 /// Value of a named/positional argument when it is a string (or a number,
@@ -155,18 +191,18 @@ fn lua_string(lua: &Lua, v: &Value) -> mlua::Result<Option<String>> {
     }
 }
 
-/// `redis.register_function` (library load API). Returns nil on success or
+/// `server.register_function` (library load API). Returns nil on success or
 /// an error table for the Lua wrapper to raise.
 pub(crate) fn register_function(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     let err = |m: &str| -> mlua::Result<Value> { Ok(Value::Table(error_table(lua, m)?)) };
     if lua.app_data_ref::<LoadCtx>().is_none() {
-        return err("redis.register_function can only be called on FUNCTION LOAD command");
+        return err("server.register_function can only be called on FUNCTION LOAD command");
     }
     let (name, desc, func, flags) = match args.len() {
         1 => {
             let Value::Table(t) = &args[0] else {
                 return err(
-                    "calling redis.register_function with a single argument is only applicable to Lua table (representing named arguments).",
+                    "calling server.register_function with a single argument is only applicable to Lua table (representing named arguments).",
                 );
             };
             let mut name = None;
@@ -177,7 +213,7 @@ pub(crate) fn register_function(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                 let (k, v) = pair?;
                 let Some(key) = lua_string(lua, &k)? else {
                     return err(
-                        "named argument key given to redis.register_function is not a string",
+                        "named argument key given to server.register_function is not a string",
                     );
                 };
                 match key.to_ascii_lowercase().as_str() {
@@ -185,7 +221,7 @@ pub(crate) fn register_function(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                         Some(s) => name = Some(s),
                         None => {
                             return err(
-                                "function_name argument given to redis.register_function must be a string",
+                                "function_name argument given to server.register_function must be a string",
                             );
                         }
                     },
@@ -193,7 +229,7 @@ pub(crate) fn register_function(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                         Some(s) => desc = Some(s),
                         None => {
                             return err(
-                                "description argument given to redis.register_function must be a string",
+                                "description argument given to server.register_function must be a string",
                             );
                         }
                     },
@@ -201,14 +237,14 @@ pub(crate) fn register_function(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                         Value::Function(f) => func = Some(f),
                         _ => {
                             return err(
-                                "callback argument given to redis.register_function must be a function",
+                                "callback argument given to server.register_function must be a function",
                             );
                         }
                     },
                     "flags" => {
                         let Value::Table(ft) = v else {
                             return err(
-                                "flags argument to redis.register_function must be a table representing function flags",
+                                "flags argument to server.register_function must be a table representing function flags",
                             );
                         };
                         let mut i = 1;
@@ -230,35 +266,39 @@ pub(crate) fn register_function(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                             i += 1;
                         }
                     }
-                    _ => return err("unknown argument given to redis.register_function"),
+                    _ => return err("unknown argument given to server.register_function"),
                 }
             }
             let Some(name) = name else {
-                return err("redis.register_function must get a function name argument");
+                return err("server.register_function must get a function name argument");
             };
             let Some(func) = func else {
-                return err("redis.register_function must get a callback argument");
+                return err("server.register_function must get a callback argument");
             };
             (name, desc, func, flags)
         }
         2 => {
             let Some(name) = lua_string(lua, &args[0])? else {
-                return err("first argument to redis.register_function must be a string");
+                return err("first argument to server.register_function must be a string");
             };
             let Value::Function(func) = &args[1] else {
-                return err("second argument to redis.register_function must be a function");
+                return err("second argument to server.register_function must be a function");
             };
             (name, None, func.clone(), 0)
         }
-        _ => return err("wrong number of arguments to redis.register_function"),
+        _ => return err("wrong number of arguments to server.register_function"),
     };
     if !shebang::valid_name(name.as_bytes()) {
-        return err(INVALID_NAME);
+        return err(INVALID_FUNCTION_NAME);
     }
     let Some(mut ctx) = lua.app_data_mut::<LoadCtx>() else {
-        return err("redis.register_function can only be called on FUNCTION LOAD command");
+        return err("server.register_function can only be called on FUNCTION LOAD command");
     };
-    if ctx.functions.iter().any(|f| f.name == name) {
+    if ctx
+        .functions
+        .iter()
+        .any(|f| f.name.eq_ignore_ascii_case(&name))
+    {
         return err("Function already exists in the library");
     }
     ctx.functions.push(FunctionInfo {
@@ -280,6 +320,7 @@ fn compile_library(vm: &ScriptVm, body: &[u8]) -> Result<Vec<FunctionInfo>, Stri
     };
     let swap = |index: &mlua::Table| env_meta.raw_set("__index", index.clone());
     let lua = &vm.lua;
+    let memory_before = lua.used_memory();
     lua.set_app_data(LoadCtx {
         functions: Vec::new(),
     });
@@ -304,6 +345,21 @@ fn compile_library(vm: &ScriptVm, body: &[u8]) -> Result<Vec<FunctionInfo>, Stri
     vm.hook.end();
     let restored = swap(&vm.globals);
     let ctx = lua.remove_app_data::<LoadCtx>();
+    // Library code that built large temporary values (a long description,
+    // say) leaves that much garbage: collect it now rather than leave it to
+    // the incremental collector. Ordinary loads skip the full collection,
+    // which would make loading many libraries quadratic.
+    // Each collection also halves Lua's shared string buffer, which a long
+    // concatenation grows, so collect while that keeps freeing memory.
+    let grown = lua.used_memory().saturating_sub(memory_before);
+    if grown > (1 << 20).max(memory_before) {
+        for _ in 0..16 {
+            let used = lua.used_memory();
+            if lua.gc_collect().is_err() || used - lua.used_memory().min(used) < 64 * 1024 {
+                break;
+            }
+        }
+    }
     if let Err(e) = restored {
         return Err(format!(
             "Error registering functions: {}",
@@ -311,7 +367,23 @@ fn compile_library(vm: &ScriptVm, body: &[u8]) -> Result<Vec<FunctionInfo>, Stri
         ));
     }
     outcome.map_err(|e| format!("Error registering functions: {e}"))?;
-    Ok(ctx.map(|c| c.functions).unwrap_or_default())
+    ctx.map(|c| c.functions)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| {
+            Ok(FunctionInfo {
+                func: vm.store_function(f.func).map_err(|e| {
+                    format!(
+                        "Error registering functions: {}",
+                        super::convert::error_message(&e)
+                    )
+                })?,
+                name: f.name,
+                desc: f.desc,
+                flags: f.flags,
+            })
+        })
+        .collect()
 }
 
 /// `functionsCreateWithLibraryCtx`: compile `code` and link it into `set`.
@@ -682,6 +754,17 @@ pub(crate) fn function_command(ctx: &mut CommandContext) -> RespValue {
                     return RespValue::error("ERR FUNCTION FLUSH only supports SYNC|ASYNC option");
                 }
             }
+            // Like Valkey, start over on a fresh interpreter so the memory
+            // of the flushed libraries is released.
+            match ScriptVm::new(true) {
+                Ok(vm) => engine.vm = vm,
+                Err(e) => {
+                    return RespValue::error(format!(
+                        "ERR failed to initialize the Lua interpreter: {}",
+                        super::convert::error_message(&e)
+                    ));
+                }
+            }
             engine.libs = LibSet::default();
             RespValue::ok()
         }
@@ -735,13 +818,22 @@ pub(crate) fn fcall_command(ctx: &mut CommandContext) -> RespValue {
             Ok(r) => r,
             Err(e) => return e,
         };
+        let func = match engine.vm.function(&f.func) {
+            Ok(func) => func,
+            Err(e) => {
+                return RespValue::error(format!(
+                    "ERR {}",
+                    sanitize(&super::convert::error_message(&e))
+                ));
+            }
+        };
         run::run(
             &engine.vm,
             store,
             RunSpec {
                 is_eval: false,
                 name: f.name.clone(),
-                func: f.func.clone(),
+                func,
                 keys: &args[3..3 + numkeys],
                 argv: &args[3 + numkeys..],
                 mode,
@@ -784,7 +876,7 @@ mod tests {
     #[test]
     fn load_call_dump_restore() {
         let mut s = Store::new(16);
-        let code = "#!lua name=unitlib\nredis.register_function{function_name='unit_f', \
+        let code = "#!lua name=unitlib\nserver.register_function{function_name='unit_f', \
                     callback=function(keys, args) return args[1] end, flags={'no-writes'}}";
         assert_eq!(
             run_cmd(

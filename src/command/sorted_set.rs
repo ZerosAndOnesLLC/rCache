@@ -99,13 +99,15 @@ fn parse_double(b: &[u8]) -> Option<f64> {
     (!v.is_nan()).then_some(v)
 }
 
-/// Parse a range bound like Redis' raw `strtod` use in zslParseRange:
-/// leading spaces are skipped and an empty string reads as 0.
+/// Parse a range bound like Valkey's `strtod` use in zslParseRange:
+/// leading spaces are skipped, hex floats are accepted, an empty bound is
+/// an error.
 fn parse_range_double(b: &[u8]) -> Option<f64> {
     if b.is_empty() {
-        return Some(0.0);
+        return None;
     }
-    parse_double(std::str::from_utf8(b).ok()?.trim_start().as_bytes())
+    let s = std::str::from_utf8(b).ok()?.trim_start();
+    parse_double(s.as_bytes()).or_else(|| super::parse::hex_float(s))
 }
 
 fn parse_long(b: &Bytes) -> Result<i64, RespValue> {
@@ -243,13 +245,38 @@ impl LexRange {
         }
     }
 
+    /// Valkey's zslIsInLexRange: the range is not empty and overlaps the
+    /// members at the two ends of the set (in score order).
+    fn may_overlap(&self, z: &SortedSetData) -> bool {
+        let empty = match (&self.min, &self.max) {
+            (LexBound::PosInf, _) | (_, LexBound::NegInf) => true,
+            (LexBound::Incl(a), LexBound::Incl(b)) => a > b,
+            (LexBound::Incl(a) | LexBound::Excl(a), LexBound::Incl(b) | LexBound::Excl(b)) => {
+                a >= b
+            }
+            _ => false,
+        };
+        if empty {
+            return false;
+        }
+        match (z.scores.first(), z.scores.last()) {
+            (Some(head), Some(tail)) => self.gte_min(&tail.member) && self.lte_max(&head.member),
+            _ => false,
+        }
+    }
+
     /// Members in range in set order (or reversed). Lex ranges are only
-    /// meaningful when all scores are equal, as in Redis.
+    /// meaningful when all scores are equal; with mixed scores the range is
+    /// the run starting at the first member past the start bound, as in
+    /// Valkey.
     fn iter<'a>(
         &'a self,
         z: &'a SortedSetData,
         rev: bool,
     ) -> Box<dyn Iterator<Item = &'a ScoreKey> + 'a> {
+        if !self.may_overlap(z) {
+            return Box::new(std::iter::empty());
+        }
         if !rev {
             Box::new(
                 z.scores
@@ -346,6 +373,8 @@ fn zrange_generic(
     let mut minidx = first + 1;
     let mut maxidx = first + 2;
     let mut withscores = false;
+    // XX: a missing key replies with a null array instead of an empty one.
+    let mut key_exist = false;
     let (mut offset, mut limit) = (0i64, -1i64);
 
     let mut j = first + 3;
@@ -354,6 +383,8 @@ fn zrange_generic(
         let a = &ctx.args[j];
         if store.is_none() && a.eq_ignore_ascii_case(b"WITHSCORES") {
             withscores = true;
+        } else if store.is_none() && a.eq_ignore_ascii_case(b"XX") {
+            key_exist = true;
         } else if a.eq_ignore_ascii_case(b"LIMIT") && left >= 2 {
             offset = match parse_long(&ctx.args[j + 1]) {
                 Ok(v) => v,
@@ -427,6 +458,7 @@ fn zrange_generic(
                     .collect(),
             }
         }
+        Ok(None) if key_exist => return RespValue::NullArray,
         Ok(None) => Vec::new(),
         Err(e) => return e,
     };

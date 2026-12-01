@@ -31,7 +31,10 @@ pub fn cmd_exists(ctx: &mut CommandContext) -> RespValue {
 }
 
 /// Parse NX/XX/GT/LT for the EXPIRE family, with Redis's error messages.
-fn parse_expire_flags(args: &[Bytes], start: usize) -> Result<(bool, bool, bool, bool), RespValue> {
+pub(super) fn parse_expire_flags(
+    args: &[Bytes],
+    start: usize,
+) -> Result<(bool, bool, bool, bool), RespValue> {
     let (mut nx, mut xx, mut gt, mut lt) = (false, false, false, false);
     for arg in &args[start..] {
         match String::from_utf8_lossy(arg).to_ascii_uppercase().as_str() {
@@ -109,9 +112,8 @@ fn expire_generic(ctx: &mut CommandContext, cmd: &str, seconds: bool, relative: 
         return RespValue::integer(0);
     }
 
-    if when <= clock::now_unix_ms() && !db.is_loading() {
-        db.remove(&key);
-        db.notify(notify::GENERIC, "del", &key);
+    if when <= clock::now_unix_ms() && !db.is_loading() && !crate::storage::pause::import_mode() {
+        db.delete_as_expired(&key);
     } else {
         db.set_expire(&key, clock::unix_ms_to_instant(when));
         db.notify(notify::GENERIC, "expire", &key);
@@ -420,20 +422,26 @@ pub fn cmd_touch(ctx: &mut CommandContext) -> RespValue {
 /// MOVE key db - move a key to another database
 pub fn cmd_move(ctx: &mut CommandContext) -> RespValue {
     let key = ctx.args[1].clone();
-    let target_db = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+    // MOVE key db [REPLACE]: REPLACE overwrites an existing destination key.
+    let replace = match ctx.args.len() {
+        3 => false,
+        4 if ctx.args[3].eq_ignore_ascii_case(b"REPLACE") => true,
+        _ => return RespValue::error("ERR syntax error"),
     };
-
-    if target_db >= ctx.store.db_count() {
-        return RespValue::error("ERR invalid DB index");
+    let target_db = match super::parse::int(&ctx.args[2]) {
+        Some(v) if (i32::MIN as i64..=i32::MAX as i64).contains(&v) => v,
+        _ => return RespValue::error("ERR value is not an integer or out of range"),
+    };
+    if target_db < 0 || target_db as usize >= ctx.store.db_count() {
+        return RespValue::error("ERR DB index is out of range");
     }
+    let target_db = target_db as usize;
 
     if target_db == ctx.db_index {
         return RespValue::error("ERR source and destination objects are the same");
     }
 
-    if !ctx.db().exists(&key) || ctx.store.db_mut(target_db).exists(&key) {
+    if !ctx.db().exists(&key) || (ctx.store.db_mut(target_db).exists(&key) && !replace) {
         return RespValue::integer(0);
     }
     // Capture the expiry before removing from source
@@ -527,6 +535,9 @@ pub fn cmd_restore(ctx: &mut CommandContext) -> RespValue {
     };
     if ttl < 0 {
         return RespValue::error("ERR Invalid TTL value, must be >= 0");
+    }
+    if !absttl && ttl > i64::MAX - clock::now_unix_ms() {
+        return RespValue::error("ERR invalid expire time in 'restore' command");
     }
 
     let value = match crate::persistence::dump::deserialize(&ctx.args[3]) {

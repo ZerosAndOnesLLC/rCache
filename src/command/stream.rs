@@ -556,6 +556,171 @@ pub fn cmd_xdel(ctx: &mut CommandContext) -> RespValue {
     RespValue::integer(deleted)
 }
 
+// === XDELEX / XACKDEL ===
+
+/// How XDELEX / XACKDEL treat references from consumer groups' PELs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PelMode {
+    /// Delete the entry, leaving PEL references (XDEL behaviour).
+    KeepRef,
+    /// Delete the entry and remove it from every PEL.
+    DelRef,
+    /// Delete only entries every group has acknowledged.
+    Acked,
+}
+
+/// XDELEX key [KEEPREF | DELREF | ACKED] IDS numids id [id ...]
+pub fn cmd_xdelex(ctx: &mut CommandContext) -> RespValue {
+    xdelex_generic(ctx, false)
+}
+
+/// XACKDEL key group [KEEPREF | DELREF | ACKED] IDS numids id [id ...]
+pub fn cmd_xackdel(ctx: &mut CommandContext) -> RespValue {
+    xdelex_generic(ctx, true)
+}
+
+/// Valkey's xdelGenericCommand for XDELEX and XACKDEL. Per ID: 1 deleted
+/// (or acknowledged), -1 not found (or not pending in the target group),
+/// 2 kept because a group still references it (ACKED).
+fn xdelex_generic(ctx: &mut CommandContext, has_group: bool) -> RespValue {
+    let args = ctx.args.clone();
+    let key = &args[1];
+    let exists = match lookup_ro(ctx, key) {
+        Ok(s) => s.is_some(),
+        Err(e) => return e,
+    };
+    let mut argi = if has_group { 3 } else { 2 };
+    let arg = |i: usize| args.get(i).map(|a| a.as_ref()).unwrap_or_default();
+    let mode = if arg(argi).eq_ignore_ascii_case(b"KEEPREF") {
+        argi += 1;
+        PelMode::KeepRef
+    } else if arg(argi).eq_ignore_ascii_case(b"DELREF") {
+        argi += 1;
+        PelMode::DelRef
+    } else if arg(argi).eq_ignore_ascii_case(b"ACKED") {
+        argi += 1;
+        PelMode::Acked
+    } else {
+        PelMode::KeepRef
+    };
+    if !arg(argi).eq_ignore_ascii_case(b"IDS") {
+        return syntax_err();
+    }
+    argi += 1;
+    let numids = match args.get(argi).and_then(super::parse::int) {
+        Some(n) if n > 0 => n as usize,
+        _ => return err("Number of IDs must be a positive integer"),
+    };
+    argi += 1;
+    if numids != args.len() - argi {
+        return syntax_err();
+    }
+    let not_found = || RespValue::array(vec![RespValue::integer(-1); numids]);
+    if !exists {
+        return not_found();
+    }
+    let group_name = has_group.then(|| args[2].clone());
+    let Ok(Lookup::Found(s)) = lookup(ctx, key) else {
+        return not_found();
+    };
+    if let Some(g) = &group_name
+        && !s.groups.contains_key(g)
+    {
+        return not_found();
+    }
+    let mut ids = Vec::with_capacity(numids);
+    for a in &args[argi..] {
+        match parse_strict_id(a, 0) {
+            Ok(id) => ids.push(id),
+            Err(e) => return e,
+        }
+    }
+
+    let mut resps = vec![1i64; numids];
+    let mut acked_flags = vec![false; numids];
+    let mut acked = 0u64;
+    // Phase 1 (XACKDEL): acknowledge in the target group; an entry not
+    // pending there is "not found".
+    if let Some(g) = &group_name
+        && let Some(group) = s.groups.get_mut(g)
+    {
+        for (j, id) in ids.iter().enumerate() {
+            if group.pel.contains_key(id) {
+                remove_nack(group, id);
+                acked += 1;
+                acked_flags[j] = true;
+            } else {
+                resps[j] = -1;
+            }
+        }
+    }
+    // Phase 2: the other groups' references.
+    if mode != PelMode::KeepRef {
+        let exists: Vec<bool> = ids.iter().map(|id| s.entries.contains_key(id)).collect();
+        for (name, cg) in s.groups.iter_mut() {
+            if group_name.as_ref() == Some(name) {
+                continue;
+            }
+            for (j, id) in ids.iter().enumerate() {
+                if resps[j] != 1 {
+                    continue;
+                }
+                match mode {
+                    PelMode::DelRef => {
+                        if cg.pel.contains_key(id) {
+                            remove_nack(cg, id);
+                            acked += 1;
+                        }
+                    }
+                    _ => {
+                        if cg.pel.contains_key(id) || (exists[j] && *id > cg.last_delivered) {
+                            resps[j] = 2;
+                        }
+                    }
+                }
+            }
+        }
+        if mode == PelMode::Acked && group_name.is_none() {
+            for (j, r) in resps.iter_mut().enumerate() {
+                if *r == 1 && !exists[j] {
+                    *r = -1;
+                }
+            }
+        }
+    }
+    // Deletion.
+    let mut deleted = 0u64;
+    let mut first_entry = false;
+    for (j, id) in ids.iter().enumerate() {
+        if resps[j] != 1 {
+            continue;
+        }
+        if s.delete_entry(id) {
+            deleted += 1;
+            if *id == s.first_id {
+                first_entry = true;
+            }
+            if *id > s.max_deleted_entry_id {
+                s.max_deleted_entry_id = id.clone();
+            }
+        } else if !acked_flags[j] {
+            resps[j] = -1;
+        }
+    }
+    if deleted > 0 {
+        if s.entries.is_empty() {
+            s.first_id = StreamId::zero();
+        } else if first_entry && let Some(first) = s.entries.keys().next() {
+            s.first_id = first.clone();
+        }
+    }
+    ctx.db().record_changes(deleted + acked);
+    if deleted > 0 {
+        ctx.notify(notify::STREAM, "xdel", key);
+    }
+    RespValue::array(resps.into_iter().map(RespValue::integer).collect())
+}
+
 // === XTRIM ===
 
 pub fn cmd_xtrim(ctx: &mut CommandContext) -> RespValue {
@@ -784,6 +949,20 @@ fn xread_generic(ctx: &mut CommandContext, xreadgroup: bool) -> RespValue {
             ids.push(Some(
                 s.map(|s| s.last_id.clone()).unwrap_or_else(StreamId::zero),
             ));
+        } else if id_arg.as_ref() == b"+" {
+            // XREAD's "+": the last entry of the stream (Valkey 8).
+            if xreadgroup {
+                return err(
+                    "The + ID is meaningless in the context of XREADGROUP: you want to read the history of this consumer by specifying a proper ID, or use the > ID to get new messages. The + ID would just return an empty result set.",
+                );
+            }
+            match s.filter(|s| !s.is_empty()) {
+                Some(s) => match s.last_id.decr() {
+                    Some(id) => ids.push(Some(id)),
+                    None => return err("the stream last element ID is 0-0"),
+                },
+                None => ids.push(Some(StreamId::zero())),
+            }
         } else if id_arg.as_ref() == b">" {
             if !xreadgroup {
                 return err(

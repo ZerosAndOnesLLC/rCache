@@ -442,6 +442,48 @@ fn in_set(set: &std::collections::HashSet<String>, args: &[Bytes]) -> bool {
     }
 }
 
+/// Container commands (those with subcommands), lower case.
+static CONTAINERS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+    TABLE
+        .keys()
+        .filter_map(|k| k.split_once('|').map(|(c, _)| c.to_ascii_lowercase()))
+        .collect()
+});
+
+/// A command's full name as Valkey reports it (INFO commandstats, CLIENT
+/// LIST `cmd=`): lower case, with the subcommand of a container command
+/// (`client|list`).
+pub fn full_name(args: &[Bytes]) -> String {
+    let Some(first) = args.first() else {
+        return "NULL".into();
+    };
+    let name = String::from_utf8_lossy(first).to_lowercase();
+    match args.get(1) {
+        Some(sub) if CONTAINERS.contains(&name) => {
+            format!("{}|{}", name, String::from_utf8_lossy(sub).to_lowercase())
+        }
+        _ => name,
+    }
+}
+
+static NO_MULTI: LazyLock<std::collections::HashSet<String>> =
+    LazyLock::new(|| flagged("NO_MULTI"));
+
+/// Whether the command in `args` can't be queued in a transaction (Valkey's
+/// NO_MULTI flag): its full name (`client|reply`) for the error.
+pub fn no_multi_name(args: &[Bytes]) -> Option<String> {
+    let name = String::from_utf8_lossy(args.first()?).to_ascii_uppercase();
+    if NO_MULTI.contains(&name) {
+        return Some(name.to_ascii_lowercase());
+    }
+    let full = format!(
+        "{}|{}",
+        name,
+        String::from_utf8_lossy(args.get(1)?).to_ascii_uppercase()
+    );
+    NO_MULTI.contains(&full).then(|| full.to_ascii_lowercase())
+}
+
 /// Whether the command in `args` is flagged READONLY.
 pub fn is_readonly(args: &[Bytes]) -> bool {
     in_set(&READONLY, args)
@@ -507,6 +549,13 @@ pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, St
     // Commands whose keys Redis extracts with a dedicated function (their
     // key specs are incomplete or have variable flags).
     match full.as_str() {
+        // execGetKeys: the keys EXEC's conditions read.
+        "EXEC" => {
+            return Ok(super::transaction::exec_condition_key_positions(args)
+                .into_iter()
+                .map(|i| (i, flag_list(&["RO", "ACCESS"])))
+                .collect());
+        }
         "SORT" | "SORT_RO" => {
             let mut keys = vec![(1, flag_list(&["RO", "ACCESS"]))];
             let mut store = None;
@@ -636,6 +685,25 @@ pub fn get_key_positions(args: &[Bytes]) -> Result<Vec<(usize, Vec<String>)>, St
             } else {
                 vec![(3, flags)]
             });
+        }
+        // evalGetKeys / functionGetKeys: no keys (rather than an error) when
+        // numkeys is out of range; the command itself reports that.
+        "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => {
+            let num = std::str::from_utf8(&args[2])
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            if num < 1 || num > args.len() as i64 - 3 {
+                return Ok(vec![]);
+            }
+            let flags: &[&str] = if full.ends_with("_RO") {
+                &["RO", "ACCESS"]
+            } else {
+                &["RW", "ACCESS", "UPDATE"]
+            };
+            return Ok((3..3 + num as usize)
+                .map(|i| (i, flag_list(flags)))
+                .collect());
         }
         _ => {}
     }
@@ -820,8 +888,17 @@ pub fn command(args: &[Bytes], registered: &HashMap<String, i32>) -> RespValue {
             RespValue::array(keep.iter().map(|n| bulk(n)).collect())
         }
         "GETKEYS" | "GETKEYSANDFLAGS" if args.len() >= 3 => match get_keys(&args[2..]) {
+            // Arguments flagged NOT_KEY (shard channels, CLUSTERSCAN's
+            // cursor) are not keys: a command with only those has none.
+            Ok(keys)
+                if !keys.is_empty()
+                    && keys.iter().all(|(_, f)| f.iter().any(|x| x == "NOT_KEY")) =>
+            {
+                RespValue::error("ERR The command has no key arguments")
+            }
             Ok(keys) => RespValue::array(
                 keys.into_iter()
+                    .filter(|(_, f)| !f.iter().any(|x| x == "NOT_KEY"))
                     .map(|(k, flags)| {
                         if sub == "GETKEYS" {
                             RespValue::bulk_string(k)

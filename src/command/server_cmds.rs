@@ -44,18 +44,20 @@ pub fn cmd_flushall(ctx: &mut CommandContext) -> RespValue {
 }
 
 pub fn cmd_swapdb(ctx: &mut CommandContext) -> RespValue {
-    let a = match super::parse::usize_(&ctx.args[1]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+    let index = |arg: &bytes::Bytes| {
+        super::parse::int(arg).filter(|v| (i32::MIN as i64..=i32::MAX as i64).contains(v))
     };
-    let b = match super::parse::usize_(&ctx.args[2]) {
-        Some(v) => v,
-        None => return RespValue::error("ERR value is not an integer or out of range"),
+    let Some(a) = index(&ctx.args[1]) else {
+        return RespValue::error("ERR invalid first DB index");
     };
-    if a >= ctx.store.db_count() || b >= ctx.store.db_count() {
-        return RespValue::error("ERR invalid DB index");
+    let Some(b) = index(&ctx.args[2]) else {
+        return RespValue::error("ERR invalid second DB index");
+    };
+    let n = ctx.store.db_count() as i64;
+    if !(0..n).contains(&a) || !(0..n).contains(&b) {
+        return RespValue::error("ERR DB index is out of range");
     }
-    ctx.store.swap_db(a, b);
+    ctx.store.swap_db(a as usize, b as usize);
     RespValue::ok()
 }
 
@@ -97,7 +99,8 @@ pub fn cmd_info(ctx: &mut CommandContext) -> RespValue {
 
     let info = format!(
         "# Server\r\n\
-         redis_version:7.2.0\r\n\
+         redis_version:7.2.4\r\n\
+         valkey_version:9.2.1\r\n\
          rcache_version:{}\r\n\
          redis_mode:standalone\r\n\
          os:{}\r\n\
@@ -205,6 +208,45 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
                 Err(e) => RespValue::error(e),
             }
         }
+        "INFO" if ctx.args.len() >= 3 => {
+            let patterns: Vec<String> = ctx.args[2..]
+                .iter()
+                .map(|a| String::from_utf8_lossy(a).to_string())
+                .collect();
+            let bulk = |s: &str| RespValue::bulk_string(bytes::Bytes::from(s.to_string()));
+            let entries = rc
+                .info_matching(&patterns)
+                .into_iter()
+                .map(|info| {
+                    // Field/value pairs (a map for RESP3 clients).
+                    let mut m = vec![
+                        bulk("name"),
+                        bulk(info.name),
+                        bulk("type"),
+                        bulk(info.kind),
+                        bulk("flags"),
+                        RespValue::array(info.flags.iter().map(|f| bulk(f)).collect()),
+                    ];
+                    if let Some(alias) = info.alias {
+                        m.extend([bulk("alias"), bulk(alias)]);
+                    }
+                    if let Some((lo, hi)) = info.range {
+                        m.extend([
+                            bulk("range"),
+                            RespValue::array(vec![bulk(&lo.to_string()), bulk(&hi.to_string())]),
+                        ]);
+                    }
+                    if let Some(values) = info.values {
+                        m.extend([
+                            bulk("values"),
+                            RespValue::array(values.iter().map(|v| bulk(v)).collect()),
+                        ]);
+                    }
+                    RespValue::array(m)
+                })
+                .collect();
+            RespValue::array(entries)
+        }
         // Handled by the connection, which owns the statistics.
         "RESETSTAT" if ctx.args.len() == 2 => RespValue::ok(),
         // rCache has no config file to rewrite.
@@ -222,6 +264,10 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
                 "    Reset statistics reported by the INFO command.",
                 "REWRITE",
                 "    Rewrite the configuration file.",
+                "INFO <pattern> [<pattern> ...]",
+                "    Return information about configs matching the glob-like <pattern>(s).",
+                "HELP",
+                "    Print this help.",
             ]
             .iter()
             .map(|s| RespValue::simple_string(*s))
@@ -233,99 +279,6 @@ pub fn cmd_config(ctx: &mut CommandContext) -> RespValue {
         )),
     }
 }
-
-/// SLOWLOG command - returns actual slow log entries from the global slowlog.
-pub fn cmd_slowlog(ctx: &mut CommandContext) -> RespValue {
-    if ctx.args.len() < 2 {
-        return RespValue::error("ERR wrong number of arguments for 'slowlog' command");
-    }
-    let subcmd = String::from_utf8_lossy(&ctx.args[1]).to_uppercase();
-    match subcmd.as_str() {
-        "HELP" if ctx.args.len() == 2 => super::parse::help_reply(
-            "SLOWLOG",
-            &[
-                "GET [<count>]",
-                "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
-                "    Entries are made of:",
-                "    id, timestamp, time in microseconds, arguments array, client IP and port,",
-                "    client name",
-                "LEN",
-                "    Return the length of the slowlog.",
-                "RESET",
-                "    Reset the slowlog.",
-            ],
-        ),
-        "GET" => {
-            // Default 10 entries; -1 means all.
-            let count = match ctx.args.get(2).map(super::parse::int) {
-                None => 10,
-                Some(Some(-1)) => usize::MAX,
-                Some(Some(n)) if n >= 0 => n as usize,
-                Some(Some(_)) => {
-                    return RespValue::error("ERR count should be greater than or equal to -1");
-                }
-                Some(None) => {
-                    return RespValue::error("ERR value is not an integer or out of range");
-                }
-            };
-            if let Ok(log) = GLOBAL_SLOWLOG.lock() {
-                let entries: Vec<RespValue> = log
-                    .iter()
-                    .rev()
-                    .take(count)
-                    .map(|entry| {
-                        let args: Vec<RespValue> = entry
-                            .args
-                            .iter()
-                            .map(|a| RespValue::bulk_string(bytes::Bytes::from(a.clone())))
-                            .collect();
-                        RespValue::array(vec![
-                            RespValue::integer(entry.id as i64),
-                            RespValue::integer(entry.timestamp as i64),
-                            RespValue::integer(entry.duration_us as i64),
-                            RespValue::array(args),
-                            RespValue::bulk_string(bytes::Bytes::from(entry.client_addr.clone())),
-                            RespValue::bulk_string(bytes::Bytes::from(entry.client_name.clone())),
-                        ])
-                    })
-                    .collect();
-                RespValue::array(entries)
-            } else {
-                RespValue::array(vec![])
-            }
-        }
-        "LEN" => {
-            let len = GLOBAL_SLOWLOG.lock().map(|log| log.len()).unwrap_or(0);
-            RespValue::integer(len as i64)
-        }
-        "RESET" => {
-            if let Ok(mut log) = GLOBAL_SLOWLOG.lock() {
-                log.clear();
-            }
-            RespValue::ok()
-        }
-        _ => RespValue::error(format!(
-            "ERR unknown subcommand or wrong number of arguments for 'slowlog|{}'",
-            subcmd.to_lowercase()
-        )),
-    }
-}
-
-/// Global slowlog accessible from command handlers.
-use std::sync::Mutex;
-
-#[derive(Debug, Clone)]
-pub struct SlowLogEntryGlobal {
-    pub id: u64,
-    pub timestamp: u64,
-    pub duration_us: u64,
-    pub args: Vec<String>,
-    pub client_addr: String,
-    pub client_name: String,
-}
-
-pub static GLOBAL_SLOWLOG: std::sync::LazyLock<Mutex<Vec<SlowLogEntryGlobal>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// MEMORY command stub.
 pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
@@ -362,7 +315,8 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
                     if let crate::storage::types::RedisObject::String(b) = obj {
                         size = crate::compression::original_size(b) + 32;
                     }
-                    RespValue::integer(size as i64)
+                    // Valkey embeds the key in the value object.
+                    RespValue::integer((size + key.len()) as i64)
                 }
                 None => RespValue::Null,
             }
@@ -384,14 +338,19 @@ pub fn cmd_memory(ctx: &mut CommandContext) -> RespValue {
 
 /// LOLWUT command - display server art.
 pub fn cmd_lolwut(_ctx: &mut CommandContext) -> RespValue {
+    let (name, version) = crate::server::info::wire_identity();
+    let name = if name == "redis" { "Redis" } else { "Valkey" };
     let art = format!(
         "rCache v{}\n\
          ____   ____          _          \n\
          |  _ \\ / ___|__ _ ___| |__   ___ \n\
          | |_) | |   / _` / __| '_ \\ / _ \\\n\
          |  _ <| |__| (_| \\__ \\ | | |  __/\n\
-         |_| \\_\\\\____\\__,_|___/_| |_|\\___|\n",
-        env!("CARGO_PKG_VERSION")
+         |_| \\_\\\\____\\__,_|___/_| |_|\\___|\n\
+         {} ver. {}\n",
+        env!("CARGO_PKG_VERSION"),
+        name,
+        version
     );
     RespValue::bulk_string(bytes::Bytes::from(art))
 }
@@ -425,10 +384,61 @@ pub fn cmd_debug(ctx: &mut CommandContext) -> RespValue {
             RespValue::ok()
         }
         "SET-ACTIVE-EXPIRE" => RespValue::ok(),
+        // DEBUG POPULATE count [prefix] [size]: create keys prefix:0 ..
+        // with values value:N (padded / cut to size); existing keys stay.
+        "POPULATE" if (3..=5).contains(&ctx.args.len()) => {
+            let Some(count) = super::parse::int(&ctx.args[2]).filter(|c| *c >= 0) else {
+                return RespValue::error("ERR value is out of range, must be positive");
+            };
+            let prefix = ctx
+                .args
+                .get(3)
+                .cloned()
+                .unwrap_or_else(|| bytes::Bytes::from_static(b"key"));
+            let size = match ctx.args.get(4).map(super::parse::int) {
+                None => None,
+                Some(Some(s)) if s >= 0 => Some(s as usize),
+                Some(_) => return RespValue::error("ERR value is out of range, must be positive"),
+            };
+            let db = ctx.db();
+            for i in 0..count {
+                let mut key = prefix.to_vec();
+                key.extend_from_slice(format!(":{}", i).as_bytes());
+                let key = bytes::Bytes::from(key);
+                if db.exists(&key) {
+                    continue;
+                }
+                let mut value = format!("value:{}", i).into_bytes();
+                if let Some(size) = size {
+                    value.resize(size, 0);
+                }
+                db.set(
+                    key,
+                    crate::storage::types::RedisObject::String(bytes::Bytes::from(value)),
+                );
+            }
+            RespValue::ok()
+        }
+        // DEBUG PAUSE-CRON 0|1: stop / resume the clients cron (query
+        // buffer release, client memory accounting).
+        "PAUSE-CRON" if ctx.args.len() == 3 => match &ctx.args[2][..] {
+            b"0" | b"1" => {
+                crate::server::clients::CRON_PAUSED.store(
+                    &ctx.args[2][..] == b"1",
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                RespValue::ok()
+            }
+            _ => RespValue::error("ERR value is not an integer or out of range"),
+        },
         "JMAP" => RespValue::ok(),
         "RELOAD" => RespValue::ok(),
         "LOADAOF" => RespValue::ok(),
         "OBJECT" => RespValue::ok(),
+        "CLIENT-ENFORCE-REPLY-LIST" if ctx.args.len() == 3 => {
+            crate::server::connection::set_enforce_reply_list(ctx.args[2].as_ref() != b"0");
+            RespValue::ok()
+        }
         _ => RespValue::error(format!("ERR unknown subcommand '{}'", subcmd)),
     }
 }
@@ -452,30 +462,10 @@ pub fn cmd_command(ctx: &mut CommandContext) -> RespValue {
     }
 }
 
-/// SHUTDOWN [NOSAVE|SAVE] - saves RDB and exits.
-pub fn cmd_shutdown(ctx: &mut CommandContext) -> RespValue {
-    let nosave =
-        ctx.args.len() >= 2 && String::from_utf8_lossy(&ctx.args[1]).to_uppercase() == "NOSAVE";
-
-    if !nosave {
-        // Save RDB before exit if there is data
-        let total_keys: usize = (0..ctx.store.db_count())
-            .map(|i| ctx.store.db(i).len())
-            .sum();
-        if total_keys > 0 {
-            let path = std::path::Path::new("dump.rdb");
-            match crate::persistence::rdb::save(ctx.store, path) {
-                Ok(()) => {
-                    tracing::info!("RDB saved on SHUTDOWN ({} keys)", total_keys);
-                }
-                Err(e) => {
-                    tracing::error!("Failed to save RDB on SHUTDOWN: {}", e);
-                }
-            }
-        }
-    }
-
-    // Signal shutdown by returning OK; in a full impl we'd use process::exit
-    // but that would prevent proper cleanup
-    RespValue::ok()
+/// SHUTDOWN - registry entry (for COMMAND); see `server::shutdown`.
+pub fn cmd_shutdown(_ctx: &mut CommandContext) -> RespValue {
+    // SHUTDOWN is carried out by the client connection (it saves, syncs the
+    // AOF and exits; see server::shutdown). Anything else reaching the
+    // registry handler gets an error rather than a silent OK.
+    RespValue::error("ERR SHUTDOWN can only be called by a client connection")
 }

@@ -40,6 +40,12 @@ pub struct Config {
     /// ACL settings: `aclfile`, `acl-pubsub-default`, `acllog-max-len` and
     /// `user` directives.
     pub acl: crate::command::acl::AclConfig,
+    /// Other `--name value` settings, applied to the runtime configuration
+    /// at startup (any parameter CONFIG SET knows, immutable ones too).
+    pub extra: Vec<(String, String)>,
+    /// `lua-enable-insecure-api` (alias `lua-enable-deprecated-api`):
+    /// expose setfenv/getfenv/newproxy to scripts.
+    pub lua_enable_insecure_api: bool,
 }
 
 impl std::fmt::Debug for Config {
@@ -75,6 +81,7 @@ impl std::fmt::Debug for Config {
             .field("acl_pubsub_default_all", &self.acl.pubsub_default_all)
             .field("acllog_max_len", &self.acl.log_max_len)
             .field("users", &self.acl.users.len())
+            .field("extra", &self.extra.len())
             .finish()
     }
 }
@@ -110,6 +117,8 @@ impl Default for Config {
                 log_max_len: 128,
                 ..Default::default()
             },
+            extra: Vec::new(),
+            lua_enable_insecure_api: false,
         }
     }
 }
@@ -350,13 +359,56 @@ impl Config {
                         config.acl.users.push(def);
                     }
                 }
+                "--lua-enable-insecure-api" | "--lua-enable-deprecated-api" => {
+                    i += 1;
+                    if i < args.len() {
+                        config.lua_enable_insecure_api = args[i].eq_ignore_ascii_case("yes");
+                    }
+                }
+                "--role" => {
+                    // One role definition: `name rule rule ...` (a config
+                    // `role` line without the keyword).
+                    i += 1;
+                    if i < args.len() {
+                        let def = crate::command::acl::split_config_args(args[i].as_bytes())
+                            .unwrap_or_default();
+                        let checked = if def.is_empty() {
+                            Err("Error in role declaration: missing role name".to_string())
+                        } else {
+                            crate::command::acl::validate_config_role(
+                                &def,
+                                &config.acl.roles,
+                                config.acl.pubsub_default_all,
+                            )
+                        };
+                        if let Err(e) = checked {
+                            eprintln!(
+                                "\n*** FATAL CONFIG ERROR ***\n>>> 'role {}'\n{}",
+                                args[i], e
+                            );
+                            std::process::exit(1);
+                        }
+                        config.acl.roles.push(def);
+                    }
+                }
                 "--slowlog-max-len" => {
                     i += 1;
                     if i < args.len() {
                         config.slowlog_max_len = args[i].parse().unwrap_or(128);
                     }
                 }
-                _ => {}
+                other => {
+                    // Any other `--name value [value ...]` (values up to the
+                    // next `--option`), as valkey-server accepts it.
+                    if let Some(name) = other.strip_prefix("--") {
+                        let mut values = Vec::new();
+                        while i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                            i += 1;
+                            values.push(args[i].clone());
+                        }
+                        config.extra.push((name.to_string(), values.join(" ")));
+                    }
+                }
             }
             i += 1;
         }

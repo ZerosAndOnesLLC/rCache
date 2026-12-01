@@ -27,7 +27,23 @@ pub fn cmd_save(ctx: &mut CommandContext) -> RespValue {
 
 /// BGSAVE - command handlers run under the store lock, so the snapshot is
 /// written synchronously; the reply matches Redis.
+/// BGSAVE [SCHEDULE | CANCEL]. rCache saves synchronously, so a save is
+/// never in progress or scheduled when this runs.
 pub fn cmd_bgsave(ctx: &mut CommandContext) -> RespValue {
+    for arg in &ctx.args[1..] {
+        if arg.eq_ignore_ascii_case(b"SCHEDULE") {
+            continue;
+        }
+        if arg.eq_ignore_ascii_case(b"CANCEL") {
+            if ctx.args.len() != 2 {
+                return RespValue::error("ERR Cancel cannot be combined with other options");
+            }
+            return RespValue::error(
+                "ERR Background saving is currently not in progress or scheduled",
+            );
+        }
+        return RespValue::error("ERR syntax error");
+    }
     match save_snapshot(ctx) {
         Ok(()) => RespValue::simple_string("Background saving started"),
         Err(e) => RespValue::error(format!("ERR background save failed: {}", e)),

@@ -443,6 +443,16 @@ async fn handle_command(
 
     let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
 
+    // Commands that act on the server process or a connection, not on data:
+    // SHUTDOWN in particular must not be a side door that saves and
+    // replies OK without shutting down.
+    if matches!(cmd_name.as_str(), "SHUTDOWN") {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error": "ERR SHUTDOWN is not supported over the HTTP API"}),
+        );
+    }
+
     // Enforce the same ACL command/key gating the RESP path applies, so the
     // HTTP command endpoint cannot bypass a user's restrictions.
     if state.registry.validate(&args).is_ok()
@@ -522,6 +532,20 @@ fn resp_object_to_json(obj: &crate::storage::RedisObject) -> Value {
             })
         }
         RedisObject::Json(v) => v.clone(),
+        RedisObject::PathHash(tree) => {
+            let lossy = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+            let map: serde_json::Map<String, Value> = tree
+                .iter()
+                .map(|(path, payload)| {
+                    let fields: serde_json::Map<String, Value> = payload
+                        .iter()
+                        .map(|(f, v)| (lossy(f), Value::String(lossy(v))))
+                        .collect();
+                    (lossy(path), Value::Object(fields))
+                })
+                .collect();
+            Value::Object(map)
+        }
     }
 }
 

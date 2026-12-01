@@ -1,14 +1,20 @@
 mod acl_clients;
+pub(crate) mod admission;
 pub(crate) mod aof_log;
 pub(crate) mod blocking;
+mod client_filter;
 pub(crate) mod clients;
-mod connection;
-mod info;
+pub(crate) mod connection;
+pub(crate) mod eventloop;
+pub(crate) mod info;
+mod latency_hist;
 pub(crate) mod listener;
 pub(crate) mod migrate;
 pub(crate) mod monitor;
+pub(crate) mod outbox;
 pub(crate) mod pubsub;
 mod resp3;
+mod shutdown;
 pub(crate) mod tracking;
 
 use bytes::Bytes;
@@ -39,18 +45,8 @@ pub struct LatencyStats {
     pub failed: u64,
     /// Calls refused before running (INFO commandstats rejected_calls).
     pub rejected: u64,
-}
-
-/// A slow log entry.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct SlowLogEntry {
-    pub id: u64,
-    pub timestamp: u64,
-    pub duration_us: u64,
-    pub args: Vec<String>,
-    pub client_addr: String,
-    pub client_name: String,
+    /// Latency distribution (INFO latencystats), while latency-tracking is on.
+    pub histogram: latency_hist::Histogram,
 }
 
 /// A named namespace containing its own store.
@@ -90,10 +86,6 @@ pub struct SharedState {
     pub function_library: FunctionLibrary,
     /// Per-command latency statistics.
     pub latency_stats: Mutex<HashMap<String, LatencyStats>>,
-    /// Slow log entries.
-    pub slowlog: Mutex<Vec<SlowLogEntry>>,
-    /// Next slow log entry ID.
-    pub slowlog_next_id: AtomicU64,
     /// Named namespaces (multi-tenancy).
     pub namespaces: Mutex<HashMap<String, Store>>,
     /// Per-IP AUTH failure tracking for brute-force backoff that survives
@@ -175,15 +167,49 @@ impl SharedState {
         self.commands_processed.store(0, Ordering::Relaxed);
         self.connections_total.store(0, Ordering::Relaxed);
         crate::command::acl::reset_counts();
+        for counter in [
+            &admission::REJECTED,
+            &admission::REJECTED_PRIORITY,
+            &clients::NET_INPUT_BYTES,
+            &clients::NET_OUTPUT_BYTES,
+            &clients::EVICTED_CLIENTS,
+            &clients::OBUF_DISCONNECTIONS,
+            &clients::QBUF_LIMIT_DISCONNECTIONS,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        eventloop::reset();
+        crate::scripting_engine::eval::reset_stats();
         self.store.lock().await.reset_stats();
     }
 
     /// Count an error reply under its prefix (`ERR`, `WRONGTYPE`, ...).
     pub fn record_error(&self, msg: &str) {
+        self.record_error_from(msg, false);
+    }
+
+    /// Count an error reply; `custom` marks an error a script made up
+    /// (`server.error_reply`), whose codes are arbitrary: once 128 codes are
+    /// tracked, new custom ones are counted as `ERRORSTATS_OVERFLOW` so the
+    /// table can't grow without bound (as in Valkey).
+    pub fn record_error_from(&self, msg: &str, custom: bool) {
+        const ERRORSTATS_LIMIT: usize = 128;
         self.total_error_replies.fetch_add(1, Ordering::Relaxed);
-        let prefix = msg.split(' ').next().unwrap_or("ERR").to_string();
+        // The code is the first word (at most 32 bytes), else ERR.
+        let head = &msg[..msg.len().min(32)];
+        let prefix = head.split_once(' ').map_or("ERR", |(code, _)| code);
         if let Ok(mut stats) = self.error_stats.lock() {
-            *stats.entry(prefix).or_default() += 1;
+            let key = if custom && stats.len() >= ERRORSTATS_LIMIT && !stats.contains_key(prefix) {
+                "ERRORSTATS_OVERFLOW"
+            } else {
+                prefix
+            };
+            match stats.get_mut(key) {
+                Some(n) => *n += 1,
+                None => {
+                    stats.insert(key.to_string(), 1);
+                }
+            }
         }
     }
 }
@@ -252,8 +278,6 @@ impl Server {
             script_cache: ScriptCache::new(),
             function_library: FunctionLibrary::new(),
             latency_stats: Mutex::new(HashMap::new()),
-            slowlog: Mutex::new(Vec::new()),
-            slowlog_next_id: AtomicU64::new(0),
             namespaces: Mutex::new(HashMap::new()),
             tracking: std::sync::Mutex::new(tracking::TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),
@@ -318,18 +342,55 @@ impl Server {
                 // CONFIG SET hz takes effect on the next cycle.
                 let hz = crate::runtime_config::get().int("hz").clamp(1, 500) as u64;
                 tokio::time::sleep(std::time::Duration::from_millis(1000 / hz)).await;
+                // maxmemory-scripts lowered (or maxmemory changed) at runtime.
+                crate::scripting_engine::eval::evict_over_memory_limit();
                 let mut store = expire_state.store.lock().await;
+                let tick = Instant::now();
                 manager.run_cycle(&mut store);
+                // Evict in the background too, so memory goes back under
+                // maxmemory without waiting for a command (e.g. after a
+                // CLIENT PAUSE, during which nothing is evicted).
+                let rc = crate::runtime_config::get();
+                if rc.maxmemory() > 0 && expire_state.active_pause().is_none() {
+                    let _ = store.check_memory_limit(
+                        rc.maxmemory(),
+                        &rc.maxmemory_policy(),
+                        rc.maxmemory_samples(),
+                        rc.lfu_log_factor(),
+                        rc.lfu_decay_time(),
+                    );
+                }
                 crate::notification::flush(&expire_state, &mut store).await;
                 tracking::process(&expire_state, &mut store, None);
                 if expire_state.aof_active {
                     let removed = aof_log::drain_removed(&mut store);
                     aof_log::append(&expire_state, &removed, false).await;
                 }
+                eventloop::cron(tick);
             }
         });
 
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(self.config.maxclients));
+        // SIGTERM / SIGINT shut down gracefully (shutdown-on-sigterm/-sigint).
+        #[cfg(unix)]
+        tokio::spawn(shutdown::handle_signals(Arc::clone(&state)));
+
+        // Clients cron: memory accounting / eviction and soft output-buffer
+        // limits of clients whose output is stuck.
+        let cron_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            loop {
+                tick.tick().await;
+                let start = Instant::now();
+                cron_state.clients.cron();
+                eventloop::cron(start);
+                eventloop::sample(
+                    cron_state.commands_processed.load(Ordering::Relaxed),
+                    clients::NET_INPUT_BYTES.load(Ordering::Relaxed),
+                    clients::NET_OUTPUT_BYTES.load(Ordering::Relaxed),
+                );
+            }
+        });
 
         // Start TLS listener if configured
         if let Some(tls_port) = self.config.tls_port {
@@ -350,7 +411,6 @@ impl Server {
             tracing::info!("TLS listening on {}", tls_addr);
 
             let tls_state = Arc::clone(&state);
-            let tls_semaphore = Arc::clone(&semaphore);
             tokio::spawn(async move {
                 loop {
                     let (socket, addr) = match tls_listener.accept().await {
@@ -370,18 +430,16 @@ impl Server {
                         continue;
                     }
 
-                    let permit = match tls_semaphore.clone().try_acquire_owned() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            tracing::warn!("Max clients reached, rejecting TLS {}", addr);
-                            continue;
-                        }
+                    // Refused before the handshake: the client just sees
+                    // the connection drop (as with Valkey over TLS).
+                    let Some(slot) = admission::admit(&state, addr.ip()) else {
+                        tracing::warn!("Max clients reached, rejecting TLS {}", addr);
+                        continue;
                     };
 
                     let acceptor = tls_acceptor.clone();
                     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
                     state.connections_total.fetch_add(1, Ordering::Relaxed);
-                    state.connected_clients.fetch_add(1, Ordering::Relaxed);
 
                     tokio::spawn(async move {
                         // Bound the TLS handshake so a client that completes TCP
@@ -406,6 +464,7 @@ impl Server {
                                     Some(addr),
                                     local,
                                 );
+                                conn.set_priority(slot.priority);
                                 if let Err(e) = conn.handle().await {
                                     tracing::debug!("TLS connection {} error: {}", addr, e);
                                 }
@@ -417,8 +476,7 @@ impl Server {
                                 tracing::debug!("TLS handshake timed out from {}", addr);
                             }
                         }
-                        state.connected_clients.fetch_sub(1, Ordering::Relaxed);
-                        drop(permit);
+                        drop(slot);
                         tracing::debug!("TLS connection {} closed", addr);
                     });
                 }
@@ -426,7 +484,7 @@ impl Server {
         }
 
         // Client listeners; CONFIG SET port/bind replaces them at runtime.
-        let listeners = listener::Listeners::start(&state, semaphore, listeners)?;
+        let listeners = listener::Listeners::start(&state, listeners)?;
         crate::runtime_config::set_listen_hook(Box::new(move |bind: &str, port: u16| {
             listeners.rebind(bind, port).map_err(|e| {
                 tracing::warn!("CONFIG SET could not listen on {}:{}: {}", bind, port, e);
