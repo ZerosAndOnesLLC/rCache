@@ -17,5 +17,5 @@ pub use encoding::{HashValue, ListValue, SetValue};
 pub use expiry::ExpirationManager;
 pub use path_hash::PathHashValue;
 pub use store::Store;
-pub use store_lock::StoreLock;
+pub use store_lock::{OwnedStoreGuard, StoreLock};
 pub use types::RedisObject;

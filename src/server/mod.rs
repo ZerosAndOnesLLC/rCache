@@ -61,7 +61,7 @@ pub struct NamespaceInfo {
 
 #[allow(dead_code)]
 pub struct SharedState {
-    pub store: crate::storage::StoreLock,
+    pub store: Arc<crate::storage::StoreLock>,
     pub config: Config,
     pub registry: CommandRegistry,
     pub start_time: Instant,
@@ -264,7 +264,7 @@ impl Server {
         ));
 
         let state = Arc::new(SharedState {
-            store: crate::storage::StoreLock::new(store),
+            store: Arc::new(crate::storage::StoreLock::new(store)),
             config: self.config.clone(),
             registry: CommandRegistry::new(),
             start_time: Instant::now(),

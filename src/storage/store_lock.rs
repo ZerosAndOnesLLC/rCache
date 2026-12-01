@@ -11,8 +11,9 @@
 //! being handed the lock, so the lock is never reserved for a thread that
 //! is not running.
 
-use std::sync::Mutex;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
@@ -39,20 +40,24 @@ pub struct StoreLock {
     wake: Notify,
 }
 
-/// Exclusive access to the store; releases the lock when dropped.
-pub struct StoreGuard<'a> {
-    lock: &'a StoreLock,
+/// Exclusive access to the store; releases the lock when dropped. `L` is
+/// how the guard refers to its lock: borrowed, or shared ownership for a
+/// guard that outlives the borrow (kept between pipelined commands).
+pub struct StoreGuard<L: Deref<Target = StoreLock>> {
+    lock: L,
     store: Option<Box<Store>>,
 }
 
-impl std::ops::Deref for StoreGuard<'_> {
+pub type OwnedStoreGuard = StoreGuard<Arc<StoreLock>>;
+
+impl<L: Deref<Target = StoreLock>> Deref for StoreGuard<L> {
     type Target = Store;
     fn deref(&self) -> &Store {
         self.store.as_deref().expect("store guard holds the store")
     }
 }
 
-impl std::ops::DerefMut for StoreGuard<'_> {
+impl<L: Deref<Target = StoreLock>> std::ops::DerefMut for StoreGuard<L> {
     fn deref_mut(&mut self) -> &mut Store {
         self.store
             .as_deref_mut()
@@ -60,12 +65,13 @@ impl std::ops::DerefMut for StoreGuard<'_> {
     }
 }
 
-impl Drop for StoreGuard<'_> {
+impl<L: Deref<Target = StoreLock>> Drop for StoreGuard<L> {
     fn drop(&mut self) {
-        *self.lock.slot.lock().unwrap_or_else(|e| e.into_inner()) = self.store.take();
-        self.lock.locked.store(false, Ordering::SeqCst);
-        if self.lock.sleepers.load(Ordering::SeqCst) > 0 {
-            self.lock.wake.notify_one();
+        let lock = &*self.lock;
+        *lock.slot.lock().unwrap_or_else(|e| e.into_inner()) = self.store.take();
+        lock.locked.store(false, Ordering::SeqCst);
+        if lock.sleepers.load(Ordering::SeqCst) > 0 {
+            lock.wake.notify_one();
         }
     }
 }
@@ -98,18 +104,45 @@ impl StoreLock {
     }
 
     /// The lock if it is free right now.
-    pub fn try_lock(&self) -> Option<StoreGuard<'_>> {
+    pub fn try_lock(&self) -> Option<StoreGuard<&StoreLock>> {
+        self.try_take()
+            .map(|store| StoreGuard { lock: self, store })
+    }
+
+    pub async fn lock(&self) -> StoreGuard<&StoreLock> {
+        let store = self.take().await;
+        StoreGuard { lock: self, store }
+    }
+
+    /// `try_lock` for a guard that keeps the lock alive.
+    pub fn try_lock_owned(self: &Arc<Self>) -> Option<OwnedStoreGuard> {
+        self.try_take().map(|store| StoreGuard {
+            lock: Arc::clone(self),
+            store,
+        })
+    }
+
+    /// `lock` for a guard that keeps the lock alive.
+    pub async fn lock_owned(self: &Arc<Self>) -> OwnedStoreGuard {
+        let store = self.take().await;
+        StoreGuard {
+            lock: Arc::clone(self),
+            store,
+        }
+    }
+
+    /// Acquire: the store moves out of the slot until the guard drops.
+    fn try_take(&self) -> Option<Option<Box<Store>>> {
         if self.locked.load(Ordering::Relaxed) || self.locked.swap(true, Ordering::SeqCst) {
             return None;
         }
-        let store = self.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-        Some(StoreGuard { lock: self, store })
+        Some(self.slot.lock().unwrap_or_else(|e| e.into_inner()).take())
     }
 
-    pub async fn lock(&self) -> StoreGuard<'_> {
+    async fn take(&self) -> Option<Box<Store>> {
         loop {
-            if let Some(guard) = self.spin() {
-                return guard;
+            if let Some(store) = self.spin() {
+                return store;
             }
             // Held for long: sleep until a release. Registering before the
             // last attempt means a release in between still wakes us.
@@ -117,8 +150,8 @@ impl StoreLock {
             let notified = self.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(guard) = self.try_lock() {
-                return guard;
+            if let Some(store) = self.try_take() {
+                return store;
             }
             notified.await;
             drop(sleeper);
@@ -126,16 +159,16 @@ impl StoreLock {
     }
 
     /// Retry for up to SPIN_LIMIT.
-    fn spin(&self) -> Option<StoreGuard<'_>> {
-        if let Some(guard) = self.try_lock() {
-            return Some(guard);
+    fn spin(&self) -> Option<Option<Box<Store>>> {
+        if let Some(store) = self.try_take() {
+            return Some(store);
         }
         let start = Instant::now();
         loop {
             for _ in 0..SPINS_PER_CHECK {
                 std::hint::spin_loop();
-                if let Some(guard) = self.try_lock() {
-                    return Some(guard);
+                if let Some(store) = self.try_take() {
+                    return Some(store);
                 }
             }
             let waited = start.elapsed();
@@ -152,13 +185,12 @@ impl StoreLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn serializes_and_survives_long_holders() {
         let lock = Arc::new(StoreLock::new(Store::new(1)));
         // A long holder: waiters give up spinning and sleep.
-        let guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
         let waiters: Vec<_> = (0..8)
             .map(|_| {
                 let lock = Arc::clone(&lock);
@@ -169,6 +201,7 @@ mod tests {
             .collect();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(lock.try_lock().is_none());
+        assert!(lock.try_lock_owned().is_none());
         drop(guard);
         for w in waiters {
             w.await.unwrap();
@@ -178,8 +211,12 @@ mod tests {
             .map(|_| {
                 let lock = Arc::clone(&lock);
                 tokio::spawn(async move {
-                    for _ in 0..1000 {
-                        lock.lock().await.last_save += 1;
+                    for i in 0..1000 {
+                        if i % 2 == 0 {
+                            lock.lock().await.last_save += 1;
+                        } else {
+                            lock.lock_owned().await.last_save += 1;
+                        }
                     }
                 })
             })

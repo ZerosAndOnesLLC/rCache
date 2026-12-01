@@ -89,6 +89,11 @@ impl BlockingRegistry {
         });
     }
 
+    /// Some woken blocked client is still waiting for its turn.
+    pub fn serving(&self) -> bool {
+        *self.serving_count.borrow() != 0
+    }
+
     /// Wait until no woken blocked client is still waiting for its turn.
     /// Called before each top-level command of every client.
     pub async fn wait_for_served(&self) {

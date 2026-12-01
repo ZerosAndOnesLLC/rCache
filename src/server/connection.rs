@@ -39,6 +39,9 @@ const OUT_FLUSH_THRESHOLD: usize = 1024 * 1024;
 /// Replies at least this big are kept as their own chunk instead of being
 /// copied into the batch.
 const OUT_CHUNK_MIN: usize = 16 * 1024;
+/// Commands a pipeline batch runs under one store-lock acquisition before
+/// letting other clients in.
+const BATCH_MAX_COMMANDS: u32 = 256;
 /// Memory accounted per watched key or subscription besides its name.
 const CLIENT_ENTRY_OVERHEAD: usize = 64;
 
@@ -181,6 +184,15 @@ pub struct Connection {
     out_chunks: Vec<Bytes>,
     out_tail: BytesMut,
     out_len: usize,
+    /// The store lock, kept between the commands of a pipeline batch so
+    /// they run under one acquisition (like Valkey running a client's whole
+    /// query buffer in one go). Released when the batch ends, before any
+    /// wait, and before commands handled outside the registry.
+    held_store: Option<crate::storage::OwnedStoreGuard>,
+    /// The command running may keep the store lock for the next one.
+    keep_store: bool,
+    /// Commands run under `held_store` so far.
+    held_cmds: u32,
 }
 
 /// CLIENT REPLY state.
@@ -384,6 +396,9 @@ impl Connection {
             out_chunks: Vec::new(),
             out_tail: BytesMut::new(),
             out_len: 0,
+            held_store: None,
+            keep_store: false,
+            held_cmds: 0,
         }
     }
 
@@ -581,6 +596,12 @@ impl Connection {
         while let Some(reply) = self.try_process_command().await? {
             *commands += 1;
             self.queue_reply(reply);
+            if self.held_store.is_some() {
+                self.held_cmds += 1;
+                if self.held_cmds >= BATCH_MAX_COMMANDS || self.buffer.is_empty() {
+                    self.release_store();
+                }
+            }
             if self.handle.is_killed() {
                 // Killed for its output-buffer limit: nothing more is
                 // written. Otherwise (CLIENT KILL, ACL DELUSER of its user)
@@ -598,7 +619,23 @@ impl Connection {
                 return Ok(false);
             }
         }
+        self.release_store();
         Ok(self.flush_out().await?)
+    }
+
+    /// Let other clients use the store (end of a pipeline batch).
+    fn release_store(&mut self) {
+        self.held_store = None;
+        self.held_cmds = 0;
+    }
+
+    /// The store: the lock kept from the previous command of the batch, or
+    /// a fresh acquisition.
+    async fn lock_store(&mut self) -> crate::storage::OwnedStoreGuard {
+        match self.held_store.take() {
+            Some(guard) => guard,
+            None => self.state.store.lock_owned().await,
+        }
     }
 
     /// Add output to the pending batch.
@@ -638,6 +675,8 @@ impl Connection {
     /// Write the pending batch. `Ok(false)` when the client was killed
     /// while the write was stuck.
     async fn flush_out(&mut self) -> std::io::Result<bool> {
+        // Never wait on the socket while holding the store.
+        self.release_store();
         if self.out_len == 0 {
             return Ok(true);
         }
@@ -1138,6 +1177,15 @@ impl Connection {
 
         let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
 
+        // Only commands run by run_command keep the store lock of a batch;
+        // the others may wait or take the lock themselves.
+        self.keep_store = false;
+        if self.held_store.is_some()
+            && (handled_by_connection(&cmd_name) || self.state.blocking.serving())
+        {
+            self.release_store();
+        }
+
         // Clients woken by the previous command are served first.
         self.state.blocking.wait_for_served().await;
 
@@ -1509,6 +1557,7 @@ impl Connection {
         if super::blocking::is_blocking(&cmd_name) {
             return self.handle_blocking(cmd_name, args).await;
         }
+        self.keep_store = true;
         self.run_command(cmd_name, args).await
     }
 
@@ -1525,16 +1574,21 @@ impl Connection {
         // Execute command with store lock. A long-running script holds the
         // lock; once it passes busy-reply-threshold, reply BUSY instead of
         // waiting (as Redis does).
-        let state = Arc::clone(&self.state);
-        let mut store = loop {
-            tokio::select! {
-                guard = state.store.lock() => break guard,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                    if let Some(reply) = self.busy_reply(&cmd_name, &args_for_busy) {
-                        return reply;
+        let mut store = match self.held_store.take() {
+            Some(guard) => guard,
+            None => match self.state.store.try_lock_owned() {
+                Some(guard) => guard,
+                None => loop {
+                    tokio::select! {
+                        guard = self.state.store.lock_owned() => break guard,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                            if let Some(reply) = self.busy_reply(&cmd_name, &args_for_busy) {
+                                return reply;
+                            }
+                        }
                     }
-                }
-            }
+                },
+            },
         };
 
         // Evict before every command while maxmemory is set (as Redis does);
@@ -1643,7 +1697,13 @@ impl Connection {
             }
         }
 
-        drop(store);
+        // Keep the lock for the next command of a pipeline batch, unless
+        // this one woke blocked clients: they are served first.
+        if self.keep_store && !self.state.blocking.serving() {
+            self.held_store = Some(store);
+        } else {
+            drop(store);
+        }
 
         match resp3_hint {
             Some(hint) => hint.apply(result),
@@ -2174,6 +2234,7 @@ impl Connection {
             if !all && !pausable_on_write_pause(cmd_name, args) {
                 break;
             }
+            self.release_store();
             // Earlier pipelined replies go out before waiting.
             let _ = self.flush_out().await;
             self.handle.set_flag(flag::BLOCKED, true);
@@ -3003,8 +3064,7 @@ impl Connection {
             return None;
         }
         // Give the eviction policy a chance first.
-        let state = Arc::clone(&self.state);
-        let mut store = state.store.lock().await;
+        let mut store = self.lock_store().await;
         let over = store
             .check_memory_limit(
                 max,
@@ -3407,6 +3467,38 @@ fn is_script_command(cmd_name: &str) -> bool {
         cmd_name,
         "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
     )
+}
+
+/// Commands execute_command handles itself (or that may wait, like the
+/// blocking ones) rather than passing them to run_command: they don't run
+/// under the store lock kept by a pipeline batch.
+fn handled_by_connection(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "QUIT"
+            | "AUTH"
+            | "HELLO"
+            | "RESET"
+            | "CLIENT"
+            | "SHUTDOWN"
+            | "INFO"
+            | "MEMORY"
+            | "COMMAND"
+            | "CONFIG"
+            | "NAMESPACE"
+            | "PUBSUB"
+            | "MULTI"
+            | "EXEC"
+            | "DISCARD"
+            | "WATCH"
+            | "UNWATCH"
+            | "MIGRATE"
+            | "BGREWRITEAOF"
+            | "WAITAOF"
+            | "MONITOR"
+            | "SELECT"
+    ) || subscription_command(cmd).is_some()
+        || super::blocking::is_blocking(cmd)
 }
 
 /// The pub/sub (un)subscribe commands: their namespace and whether they
