@@ -16,7 +16,7 @@ The full list of recognised commands is generated from the source on the
 |---|---|---|
 | RESP2 | Yes | |
 | RESP3 (`HELLO 3`) | Yes | Redis 7 reply shapes: maps, sets, doubles, `[member, score]` pairs, verbatim `INFO` |
-| Pipelining | Yes | |
+| Pipelining | Yes | The commands of a pipeline already received run as one batch under one store-lock acquisition (up to 256), like Valkey runs a client's query buffer |
 | `AUTH` / `HELLO AUTH` | Yes | Per-IP backoff on failed attempts |
 | Protected mode | Yes | |
 | TLS | Yes | rustls; client certificate authentication not yet supported |
@@ -27,7 +27,8 @@ The full list of recognised commands is generated from the source on the
 | `CLIENT LIST` / `KILL` filters | Yes | Valkey 9.2 filters, including `NOT-*`, `IP`, `CAPA`, `FLAGS`, `NAME`, `LIB-NAME`, `LIB-VER`, `DB`, `IDLE` |
 | `CLIENT CAPA` | Yes | `redirect` is recorded (`capa=r`) |
 | Inline commands | Yes | Valkey 9.2 quoting (`"a"b'c'` is one argument); raw NUL bytes refused |
-| Pipelined replies | Yes | Replies of a pipeline are written together |
+| Pipelined replies | Yes | Replies of a pipeline are serialized into one output batch and written together |
+| Multi-threaded I/O | Yes | `--worker-threads N` (default: cores, at most 4) threads read, parse and reply in parallel; commands execute one at a time, as in Valkey with `io-threads` ([shard-per-core design](docs/design/sharded-execution.md) proposed) |
 | `client-output-buffer-limit` | Yes | Hard and soft limits for normal clients' pending replies and for pub/sub and MONITOR queues |
 | `maxmemory-clients` (client eviction) | Partial | Query buffers, watched keys, subscriptions, tracking prefixes and pending output count; a client that stops reading is held back (its replies wait) rather than buffered, so it is not evicted for output |
 | `maxclients`, `maxclients-reserved`, `priority-subnets` | Yes | Admission control at runtime; priority clients show flag `H` |
