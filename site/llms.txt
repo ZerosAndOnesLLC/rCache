@@ -1,6 +1,6 @@
 # rCache
 
-> rCache is an open-source, MIT-licensed, Redis-compatible in-memory data store written in Rust. It implements the Redis wire protocol (RESP2 and RESP3), so Redis and Valkey clients connect to it unchanged. Current version: {{VERSION}}. Maintained by Zeros And Ones LLC.
+> rCache is an open-source, MIT-licensed, Valkey-compatible in-memory data store written in Rust. It follows Valkey 9.2 and implements the RESP2/RESP3 wire protocol, so Valkey and Redis clients connect to it unchanged. Current version: {{VERSION}}. Maintained by Zeros And Ones LLC.
 
 Key facts:
 
