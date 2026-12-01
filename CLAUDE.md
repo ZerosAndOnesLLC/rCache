@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-rCache is a Redis/Valkey-compatible in-memory data store written in Rust. Wire-compatible with Redis 7.2+ clients. MIT licensed, owned by Zeros And Ones LLC.
+rCache is a Valkey-compatible in-memory data store written in Rust. Follows Valkey 9.2.1 behaviour; works with Valkey and Redis clients. MIT licensed, owned by Zeros And Ones LLC.
 
 ## Build Commands
 
@@ -45,7 +45,7 @@ cargo clippy         # Lint
 
 ## Development Rules
 
-- Increment `Cargo.toml` version before each commit (major=breaking, minor=features, patch=fixes)
+- Bump the `Cargo.toml` version only when cutting a release, never on ordinary commits (major=breaking, minor=features, patch=fixes; pre-1.0 breaking changes go in a minor). Keep `Cargo.lock` and `CITATION.cff` in step, and rename the CHANGELOG's "Unreleased" section to the new version.
 - Run `cargo check` before committing; fix all errors and warnings properly
 - Use async when possible
 - No paid crates without explicit approval

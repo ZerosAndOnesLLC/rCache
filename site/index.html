@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rCache: Redis-compatible in-memory data store written in Rust</title>
-<meta name="description" content="rCache is an open-source, MIT-licensed, Redis-compatible in-memory data store written in Rust. It speaks RESP2 and RESP3, so Redis and Valkey clients work unchanged, and supports persistence, blocking commands, Lua, ACLs and TLS.">
+<title>rCache: Valkey-compatible in-memory data store written in Rust</title>
+<meta name="description" content="rCache is an open-source, MIT-licensed, Valkey-compatible in-memory data store written in Rust. It follows Valkey 9.2 and speaks RESP2 and RESP3, so Valkey and Redis clients work unchanged, and supports persistence, blocking commands, Lua, ACLs and TLS.">
 <link rel="canonical" href="{{BASE_URL}}">
 <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large">
 <meta name="author" content="Zeros And Ones LLC">
@@ -12,16 +12,16 @@
 
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="rCache">
-<meta property="og:title" content="rCache: Redis-compatible in-memory data store written in Rust">
-<meta property="og:description" content="Open-source, MIT-licensed Redis/Valkey-compatible server in Rust. RESP2 and RESP3, RDB and AOF persistence, blocking commands, Lua, ACLs, TLS.">
+<meta property="og:title" content="rCache: Valkey-compatible in-memory data store written in Rust">
+<meta property="og:description" content="Open-source, MIT-licensed Valkey-compatible server in Rust. RESP2 and RESP3, RDB and AOF persistence, blocking commands, Lua, ACLs, TLS.">
 <meta property="og:url" content="{{BASE_URL}}">
 <meta property="og:image" content="{{BASE_URL}}og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="rCache: a Redis-compatible in-memory data store written in Rust">
+<meta property="og:image:alt" content="rCache: a Valkey-compatible in-memory data store written in Rust">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="rCache: Redis-compatible in-memory data store written in Rust">
-<meta name="twitter:description" content="Open-source Redis/Valkey-compatible server in Rust. RESP2 and RESP3, persistence, blocking commands, Lua, ACLs, TLS.">
+<meta name="twitter:title" content="rCache: Valkey-compatible in-memory data store written in Rust">
+<meta name="twitter:description" content="Open-source Valkey-compatible server in Rust. RESP2 and RESP3, persistence, blocking commands, Lua, ACLs, TLS.">
 <meta name="twitter:image" content="{{BASE_URL}}og.png">
 
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -50,7 +50,7 @@
       "@type": "SoftwareSourceCode",
       "@id": "{{BASE_URL}}#code",
       "name": "rCache",
-      "description": "Open-source, Redis-compatible in-memory data store written in Rust. Implements the Redis wire protocol (RESP2 and RESP3), core data types, blocking commands, transactions, Lua scripting, ACLs, TLS and RDB/AOF persistence.",
+      "description": "Open-source, Valkey-compatible in-memory data store written in Rust. Follows Valkey 9.2 and implements the RESP2/RESP3 wire protocol used by Valkey and Redis, core data types, blocking commands, transactions, Lua scripting, ACLs, TLS and RDB/AOF persistence.",
       "codeRepository": "{{REPO_URL}}",
       "programmingLanguage": {"@type": "ComputerLanguage", "name": "Rust"},
       "license": "https://opensource.org/licenses/MIT",
@@ -88,7 +88,7 @@
         {"@type": "Question", "name": "What is rCache?",
          "acceptedAnswer": {"@type": "Answer", "text": "rCache is an open-source, MIT-licensed in-memory data store written in Rust that implements the Redis wire protocol (RESP2 and RESP3). Redis and Valkey clients, libraries and redis-cli connect to it unchanged."}},
         {"@type": "Question", "name": "Is rCache a drop-in replacement for Redis?",
-         "acceptedAnswer": {"@type": "Answer", "text": "For applications that use a single server and the supported commands, yes: it speaks the same protocol and returns Redis-compatible replies and errors. It does not yet implement replication or cluster mode, and its RDB and DUMP formats are not interchangeable with Redis. Check the command reference before migrating."}},
+         "acceptedAnswer": {"@type": "Answer", "text": "For applications that use a single server and the supported commands, yes: it speaks the same protocol and returns Valkey-compatible replies and errors. It does not yet implement replication or cluster mode, and its RDB and DUMP formats are not interchangeable with Redis. Check the command reference before migrating."}},
         {"@type": "Question", "name": "Which Redis clients work with rCache?",
          "acceptedAnswer": {"@type": "Answer", "text": "Any client that speaks RESP2 or RESP3, such as redis-cli, redis-py, ioredis, node-redis, Jedis, Lettuce, go-redis and redis-rs. rCache's own test suite uses redis-rs, including RESP3 mode."}},
         {"@type": "Question", "name": "Does rCache persist data to disk?",
@@ -127,7 +127,7 @@
 <main id="main" class="wrap">
   <div class="hero">
     <div>
-      <h1>A <span class="nowrap">Redis-compatible</span> <span class="nowrap">in-memory</span> data store, written in&nbsp;Rust</h1>
+      <h1>A <span class="nowrap">Valkey-compatible</span> <span class="nowrap">in-memory</span> data store, written in&nbsp;Rust</h1>
       <p class="lede"><strong>rCache speaks the Redis protocol</strong>, so the Redis and Valkey clients you already use connect to it unchanged. Open source under the MIT license.</p>
       <div class="actions">
         <a class="button primary" href="{{REPO_URL}}/releases">Download a release</a>
@@ -156,8 +156,8 @@
   <section aria-labelledby="what">
     <div class="section-head">
       <h2 id="what">What rCache is</h2>
-      <p>rCache is an independent implementation of the Redis server in Rust. It accepts the same commands over the same wire protocol (RESP2, and RESP3 after <code>HELLO 3</code>) and returns Redis-compatible replies and error messages. Applications, frameworks and tools built for Redis 7.2 or Valkey 8 can point at it without code changes, as long as they use the supported commands.</p>
-      <p>Commands run one at a time against shared state while connections are handled asynchronously on Tokio, the same execution model as Redis.</p>
+      <p>rCache is an independent, Valkey-compatible server written in Rust. It accepts the same commands over the same wire protocol (RESP2, and RESP3 after <code>HELLO 3</code>) and returns Valkey-compatible replies and error messages. Applications, frameworks and tools built for Valkey or Redis can point at it without code changes, as long as they use the supported commands.</p>
+      <p>Commands run one at a time against shared state while connections are handled asynchronously on Tokio, the same execution model as Valkey.</p>
     </div>
   </section>
 
@@ -258,7 +258,7 @@ redis-cli -a secret GET greeting</code></pre>
     </details>
     <details>
       <summary>Is rCache a drop-in replacement for Redis?</summary>
-      <div><p>For applications that use a single server and the supported commands, yes: it speaks the same protocol and returns Redis-compatible replies and errors. It does not yet implement replication or cluster mode, and its RDB and <code>DUMP</code> formats are not interchangeable with Redis. Check the <a href="commands.html">command reference</a> before migrating.</p></div>
+      <div><p>For applications that use a single server and the supported commands, yes: it speaks the same protocol and returns Valkey-compatible replies and errors. It does not yet implement replication or cluster mode, and its RDB and <code>DUMP</code> formats are not interchangeable with Redis. Check the <a href="commands.html">command reference</a> before migrating.</p></div>
     </details>
     <details>
       <summary>Which Redis clients work with rCache?</summary>

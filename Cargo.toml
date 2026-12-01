@@ -1,15 +1,36 @@
 [package]
-name = "rcache"
+name = "rcache-server"
 version = "0.13.0"
 edition = "2024"
-description = "Redis-compatible in-memory data store written in Rust (RESP2/RESP3, persistence, blocking commands, Lua, ACL, TLS)"
-license = "MIT"
+description = "Valkey-compatible in-memory data store written in Rust: Valkey 9.2 commands over RESP2/RESP3, works with Valkey and Redis clients, persistence, Lua, ACL, TLS"
+# MIT for rCache; BSD-3-Clause for the embedded command metadata generated
+# from Valkey's command definitions (see THIRD_PARTY_NOTICES.md).
+license = "MIT AND BSD-3-Clause"
 authors = ["Zeros And Ones LLC <support@zerosandones.us>"]
 repository = "https://github.com/ZerosAndOnesLLC/rCache"
 homepage = "https://zerosandonesllc.github.io/rCache/"
 readme = "README.md"
 keywords = ["redis", "valkey", "cache", "database", "key-value"]
 categories = ["database-implementations", "caching", "network-programming"]
+# Published package: sources plus user-facing docs (the website, CI, test
+# suites and design notes stay in the repository).
+include = [
+    "/src/**/*",
+    "/tests/**/*",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/FEATURES.md",
+    "/SECURITY.md",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+]
+
+# The installed program is `rcache` (the crate name `rcache` is taken).
+[[bin]]
+name = "rcache"
+path = "src/main.rs"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal", "fs"] }

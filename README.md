@@ -5,9 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/VXCQvUSk4Q)
 
-**rCache is an open-source, Redis-compatible in-memory data store written in Rust.** It speaks the
-Redis wire protocol (RESP2 and RESP3), so existing Redis and Valkey clients, libraries and
-`redis-cli` connect to it unchanged. It is MIT licensed and maintained by Zeros And Ones LLC.
+**rCache is an open-source, Valkey-compatible in-memory data store written in Rust.** It follows
+Valkey 9.2 and speaks the RESP2/RESP3 wire protocol, so existing Valkey and Redis clients, libraries,
+`valkey-cli` and `redis-cli` connect to it unchanged. It is MIT licensed and maintained by Zeros And Ones LLC.
 
 Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 [commands](https://zerosandonesllc.github.io/rCache/commands.html) · Compatibility matrix:
@@ -66,7 +66,11 @@ Website: **https://zerosandonesllc.github.io/rCache/** · Command reference:
 ## Quick start
 
 ```bash
-# Build (requires a recent stable Rust toolchain)
+# Install from crates.io (installs the `rcache` program)
+cargo install rcache-server
+rcache --port 6379
+
+# Or build from source (requires a recent stable Rust toolchain)
 cargo build --release
 
 # Run on the default port 6379
@@ -75,8 +79,8 @@ cargo build --release
 # Run with authentication, the HTTP API and an append-only file
 ./target/release/rcache --port 6380 --requirepass secret --http-port 8080 --appendonly yes
 
-# Connect with any Redis client
-redis-cli -p 6380 -a secret
+# Connect with any Valkey or Redis client
+valkey-cli -p 6380 -a secret
 ```
 
 Prebuilt binaries for Linux (x86_64, aarch64) and macOS (x86_64, Apple silicon) are attached to
@@ -198,6 +202,8 @@ Benchmarks are being re-measured with a reproducible setup and will be published
 
 - **Pull requests** run `cargo fmt --check`, `cargo clippy --all-targets -D warnings` and
   `cargo test` on `ubuntu-latest`.
+- **Valkey test suite**: every pull request runs Valkey 9.2.1's Tcl test suite against rCache
+  and fails if any unit passes fewer tests than `scripts/redis-suite/valkey-baseline.tsv`.
 - **Security audit** checks dependencies against the RustSec advisory database on pull requests
   that change dependencies and weekly.
 - **Dependabot** opens weekly update pull requests for Cargo crates and GitHub Actions.
@@ -220,3 +226,7 @@ Bugs and feature requests go in [GitHub issues](https://github.com/ZerosAndOnesL
 ## License
 
 MIT License. Copyright (c) 2026 Zeros And Ones LLC.
+
+The command metadata in `src/command/command_table.json` is generated from Valkey's command
+definitions and is BSD-3-Clause licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+The crate's license is therefore `MIT AND BSD-3-Clause`.
