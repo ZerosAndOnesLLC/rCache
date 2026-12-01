@@ -108,6 +108,9 @@ pub struct SharedState {
     pub total_error_replies: AtomicU64,
     /// CLIENT PAUSE: deadline and whether all commands (vs writes) pause.
     pause: std::sync::Mutex<Option<(Instant, bool)>>,
+    /// A pause was set and not lifted (it may have expired): `pause` must
+    /// be looked at. Every command checks this.
+    pause_set: std::sync::atomic::AtomicBool,
     pause_notify: tokio::sync::Notify,
     /// Random 40-hex-digit server run id (INFO run_id).
     pub run_id: String,
@@ -135,6 +138,7 @@ impl SharedState {
                 _ => (until, all),
             };
             *p = Some(merged);
+            self.pause_set.store(true, Ordering::SeqCst);
             crate::storage::pause::pause_expiry_until(crate::storage::clock::instant_to_unix_ms(
                 merged.0,
             ));
@@ -144,6 +148,7 @@ impl SharedState {
     pub fn unpause(&self) {
         if let Ok(mut p) = self.pause.lock() {
             *p = None;
+            self.pause_set.store(false, Ordering::SeqCst);
         }
         crate::storage::pause::resume_expiry();
         self.pause_notify.notify_waiters();
@@ -151,6 +156,9 @@ impl SharedState {
 
     /// The active pause, if any: (deadline, pauses all commands).
     pub fn active_pause(&self) -> Option<(Instant, bool)> {
+        if !self.pause_set.load(Ordering::SeqCst) {
+            return None;
+        }
         let p = self.pause.lock().ok()?;
         p.filter(|(until, _)| *until > Instant::now())
     }
@@ -288,6 +296,7 @@ impl Server {
             error_stats: std::sync::Mutex::new(HashMap::new()),
             total_error_replies: AtomicU64::new(0),
             pause: std::sync::Mutex::new(None),
+            pause_set: std::sync::atomic::AtomicBool::new(false),
             pause_notify: tokio::sync::Notify::new(),
             run_id: {
                 use rand::RngExt;

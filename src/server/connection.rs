@@ -822,11 +822,14 @@ impl Connection {
                 let _ = self.buffer.split_to(consumed);
                 self.report_query_buffer();
 
-                let cmd_name = args
-                    .first()
-                    .map(|b| String::from_utf8_lossy(b).to_uppercase())
-                    .unwrap_or_else(|| "UNKNOWN".into());
-                let label = command_label(&args);
+                // Known commands by their canonical name (no allocation).
+                let cmd_name: std::borrow::Cow<'static, str> =
+                    match args.first().map(|b| (self.state.registry.canonical(b), b)) {
+                        Some((Some(name), _)) => std::borrow::Cow::Borrowed(name),
+                        Some((None, b)) => String::from_utf8_lossy(b).to_uppercase().into(),
+                        None => "UNKNOWN".into(),
+                    };
+                let label = self.state.registry.label(&args);
                 super::clients::ClientHandle::set_text(&self.handle.cmd, &label);
                 self.handle.touch();
 
@@ -836,7 +839,7 @@ impl Connection {
                 self.queued_cmd = false;
                 self.last_exec_us = None;
                 let start = std::time::Instant::now();
-                let response = self.execute_command(args.clone()).await;
+                let response = self.execute_command(args.clone(), &cmd_name).await;
                 // CLIENT CACHING applies to the next command or transaction.
                 if self.tracking_caching && !self.in_multi && cmd_name != "CLIENT" {
                     self.tracking_caching = false;
@@ -849,7 +852,7 @@ impl Connection {
                 let response = self.convert_to_resp3(response);
                 // (Un)subscribe confirmations are push messages, even in RESP2.
                 let pubsub_push = matches!(
-                    cmd_name.as_str(),
+                    &*cmd_name,
                     "SUBSCRIBE"
                         | "PSUBSCRIBE"
                         | "SSUBSCRIBE"
@@ -864,7 +867,7 @@ impl Connection {
                 };
                 self.sync_handle();
                 if matches!(
-                    cmd_name.as_str(),
+                    &*cmd_name,
                     "WATCH"
                         | "UNWATCH"
                         | "MULTI"
@@ -922,9 +925,9 @@ impl Connection {
                         }
                         // Unknown commands only count as errors.
                         if !unknown && !queued {
-                            let entry = match stats.get_mut(label.as_str()) {
+                            let entry = match stats.get_mut(&*label) {
                             Some(e) => e,
-                            None => stats.entry(label).or_default(),
+                            None => stats.entry(label.into_owned()).or_default(),
                         };
                             let unblocked =
                                 matches!(&response, RespValue::Error(e) if e.starts_with("UNBLOCKED"));
@@ -980,7 +983,7 @@ impl Connection {
                     self.commandlog_record(&call_args, usec, 0, 0);
                 }
                 // AUTH and HELLO are never logged (they carry credentials).
-                if !matches!(cmd_name.as_str(), "AUTH" | "HELLO") && !auth_rejected {
+                if !matches!(&*cmd_name, "AUTH" | "HELLO") && !auth_rejected {
                     let reply_len = reply.as_ref().map_or(0, |r| r.len() as u64);
                     self.commandlog_record(&args, elapsed_us, consumed as u64, reply_len);
                 }
@@ -1086,7 +1089,7 @@ impl Connection {
             },
             Ordering::Relaxed,
         );
-        if h.user() != self.auth_username {
+        if !ClientHandle::text_is(&h.user, &self.auth_username) {
             ClientHandle::set_text(&h.user, &self.auth_username);
         }
     }
@@ -1176,18 +1179,16 @@ impl Connection {
         commandlog::record(args, &redacted, &caller, duration_us, req, reply);
     }
 
-    async fn execute_command(&mut self, args: Vec<Bytes>) -> RespValue {
+    async fn execute_command(&mut self, args: Vec<Bytes>, cmd_name: &str) -> RespValue {
         if args.is_empty() {
             return RespValue::error("ERR empty command");
         }
-
-        let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
 
         // Only commands run by run_command keep the store lock of a batch;
         // the others may wait or take the lock themselves.
         self.keep_store = false;
         if self.held_store.is_some()
-            && (handled_by_connection(&cmd_name) || self.state.blocking.serving())
+            && (handled_by_connection(cmd_name) || self.state.blocking.serving())
         {
             self.release_store();
         }
@@ -1207,35 +1208,35 @@ impl Connection {
         // EXEC (as in Valkey).
         if cmd_name == "AUTH" && !(self.in_multi && self.authenticated) {
             // Fed (with the password redacted) whether or not it succeeds, as in Redis.
-            self.feed_monitors(&cmd_name, &args);
+            self.feed_monitors(cmd_name, &args);
             return self.handle_auth(&args).await;
         }
 
         // Check authentication: only AUTH, HELLO, QUIT and RESET (Redis's
         // no-auth commands) run before it.
-        if !self.authenticated && !matches!(cmd_name.as_str(), "HELLO" | "RESET") {
+        if !self.authenticated && !matches!(cmd_name, "HELLO" | "RESET") {
             return RespValue::error("NOAUTH Authentication required.");
         }
 
         // ACL check: the user's current rules (ACL SETUSER changes apply to
         // connected clients immediately).
-        if let Err(msg) = self.acl_check(&cmd_name, &args) {
-            return self.reject(&cmd_name, msg);
+        if let Err(msg) = self.acl_check(cmd_name, &args) {
+            return self.reject(cmd_name, msg);
         }
 
         // Feed MONITOR clients (only commands that passed auth and ACL checks).
         // Like Valkey, a transaction shows as MULTI, its commands when EXEC
         // runs them, then EXEC: queued commands and EXEC are fed later.
-        let queued = self.in_multi && !matches!(cmd_name.as_str(), "DISCARD" | "QUIT" | "RESET");
+        let queued = self.in_multi && !matches!(cmd_name, "DISCARD" | "QUIT" | "RESET");
         if cmd_name != "EXEC" && !queued {
-            self.feed_monitors(&cmd_name, &args);
+            self.feed_monitors(cmd_name, &args);
         }
 
         // A script running past busy-reply-threshold: only ALLOW_BUSY
         // commands are served; everything else gets BUSY.
-        if let Some(reply) = self.busy_reply(&cmd_name, &args) {
+        if let Some(reply) = self.busy_reply(cmd_name, &args) {
             return match reply {
-                RespValue::Error(e) => self.reject(&cmd_name, e.to_string()),
+                RespValue::Error(e) => self.reject(cmd_name, e.to_string()),
                 other => other,
             };
         }
@@ -1243,20 +1244,20 @@ impl Connection {
         // min-replicas-to-write: write commands are refused (scripts check
         // their own flags and calls).
         if crate::runtime_config::too_few_replicas()
-            && crate::persistence::propagate::is_write_command(&cmd_name)
+            && crate::persistence::propagate::is_write_command(cmd_name)
             && !matches!(
-                cmd_name.as_str(),
+                cmd_name,
                 "EVAL" | "EVALSHA" | "FCALL" | "FUNCTION" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO"
             )
         {
-            return self.reject(&cmd_name, crate::runtime_config::NOREPLICAS.to_string());
+            return self.reject(cmd_name, crate::runtime_config::NOREPLICAS.to_string());
         }
 
         // Over maxmemory (after evicting what the policy allows): refuse
         // DENYOOM commands, and anything but EXEC/DISCARD/QUIT/RESET while
         // queuing a transaction, as Redis does.
-        if let Some(e) = self.oom_refusal(&cmd_name, &args).await {
-            return self.reject(&cmd_name, e);
+        if let Some(e) = self.oom_refusal(cmd_name, &args).await {
+            return self.reject(cmd_name, e);
         }
 
         // CLIENT PAUSE: like Redis, every command (ALL) or every write
@@ -1265,17 +1266,17 @@ impl Connection {
         if self.state.active_pause().is_some() {
             if let Err(e) = self.state.registry.validate(&args) {
                 self.tx_error |= self.in_multi;
-                self.note_rejection(&cmd_name);
+                self.note_rejection(cmd_name);
                 return e;
             }
-            self.wait_if_paused(&cmd_name, &args).await;
+            self.wait_if_paused(cmd_name, &args).await;
         }
 
         // Inside MULTI only transaction control runs immediately; everything
         // else is validated (existence, arity) and queued. A queue-time error
         // makes EXEC fail with EXECABORT, as in Redis.
         if self.in_multi {
-            match cmd_name.as_str() {
+            match cmd_name {
                 "EXEC" | "DISCARD" | "QUIT" | "RESET" => {}
                 _ if let Some(full) = crate::command::command_info::no_multi_name(&args) => {
                     // Commands flagged NO_MULTI (MULTI, WATCH, SAVE, ...)
@@ -1285,14 +1286,14 @@ impl Connection {
                         return e;
                     }
                     return self.reject(
-                        &cmd_name,
+                        cmd_name,
                         format!("ERR Command '{}' not allowed inside a transaction", full),
                     );
                 }
                 _ => {
                     if let Err(e) = self.state.registry.validate(&args) {
                         self.tx_error = true;
-                        self.note_rejection(&cmd_name);
+                        self.note_rejection(cmd_name);
                         return e;
                     }
                     if self.tx_queue.is_empty() {
@@ -1330,7 +1331,7 @@ impl Connection {
             return self.handle_info(&args).await;
         }
 
-        if is_memory_stats(&cmd_name, &args) {
+        if is_memory_stats(cmd_name, &args) {
             let store = self.state.store.lock().await;
             return super::info::memory_stats(&store, self.state.clients.total_memory() as u64);
         }
@@ -1352,7 +1353,7 @@ impl Connection {
         // Handle connection-level commands that need special handling
 
         // Pub/Sub commands handled in connection layer
-        if let Some((kind, subscribe)) = subscription_command(&cmd_name) {
+        if let Some((kind, subscribe)) = subscription_command(cmd_name) {
             return self.handle_subscription(kind, subscribe, &args).await;
         }
         if cmd_name == "PUBSUB" {
@@ -1384,7 +1385,7 @@ impl Connection {
         }
         if cmd_name == "EXEC" {
             let reply = self.handle_exec(&args).await;
-            self.feed_monitors(&cmd_name, &args);
+            self.feed_monitors(cmd_name, &args);
             return reply;
         }
         if cmd_name == "DISCARD" {
@@ -1560,7 +1561,7 @@ impl Connection {
             return RespValue::simple_string("RESET");
         }
 
-        if super::blocking::is_blocking(&cmd_name) {
+        if super::blocking::is_blocking(cmd_name) {
             return self.handle_blocking(cmd_name, args).await;
         }
         self.keep_store = true;
@@ -1570,13 +1571,15 @@ impl Connection {
     /// Execute one command through the registry under the store lock, with
     /// eviction, AOF logging, blocked-client wake-ups, client-side caching and
     /// RESP3 shaping.
-    async fn run_command(&mut self, cmd_name: String, args: Vec<Bytes>) -> RespValue {
-        // Only clone args for the AOF when this is a write command — saves a
-        // Vec<Bytes> clone per read for every connection (P7 from the audit).
-        let is_write = crate::persistence::propagate::is_write_command(&cmd_name);
-        let args_for_aof: Vec<Bytes> = if is_write { args.clone() } else { Vec::new() };
+    async fn run_command(&mut self, cmd_name: &str, args: Vec<Bytes>) -> RespValue {
+        // Only clone args for the AOF when it is on and this is a write.
+        let is_write = crate::persistence::propagate::is_write_command(cmd_name);
+        let args_for_aof: Vec<Bytes> = if is_write && self.state.aof_active {
+            args.clone()
+        } else {
+            Vec::new()
+        };
 
-        let args_for_busy: Vec<Bytes> = args.iter().take(2).cloned().collect();
         // Execute command with store lock. A long-running script holds the
         // lock; once it passes busy-reply-threshold, reply BUSY instead of
         // waiting (as Redis does).
@@ -1588,7 +1591,7 @@ impl Connection {
                     tokio::select! {
                         guard = self.state.store.lock_owned() => break guard,
                         _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                            if let Some(reply) = self.busy_reply(&cmd_name, &args_for_busy) {
+                            if let Some(reply) = self.busy_reply(cmd_name, &args) {
                                 return reply;
                             }
                         }
@@ -1622,8 +1625,7 @@ impl Connection {
         }
 
         // RESP3 reply shape depends on the command and its options.
-        let resp3_hint =
-            (self.resp_version == 3).then(|| super::resp3::Hint::new(&cmd_name, &args));
+        let resp3_hint = (self.resp_version == 3).then(|| super::resp3::Hint::new(cmd_name, &args));
 
         let mut ctx = CommandContext {
             store: &mut store,
@@ -1635,7 +1637,7 @@ impl Connection {
         let exec_db = self.db_index;
         crate::command::acl::set_current(&self.auth_username, Some(&self.handle));
         let exec_start = std::time::Instant::now();
-        let is_script = is_script_command(&cmd_name);
+        let is_script = is_script_command(cmd_name);
         if is_script {
             crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
         }
@@ -1649,7 +1651,7 @@ impl Connection {
         let import_source = crate::storage::pause::ImportSourceGuard::new(
             self.handle.has_flag(super::clients::flag::IMPORT_SOURCE),
         );
-        let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        let result = execute_maybe_long(&self.state.registry, cmd_name, &mut ctx);
         drop(import_source);
         match crate::command::CommandRegistry::take_rejection() {
             Some(true) => self.unknown_cmd = true,
@@ -1657,7 +1659,7 @@ impl Connection {
             None => {}
         }
         if crate::command::hotkeys::enabled() && !matches!(result, RespValue::Error(_)) {
-            match cmd_name.as_str() {
+            match cmd_name {
                 "FLUSHALL" => crate::command::hotkeys::purge(None),
                 "FLUSHDB" => crate::command::hotkeys::purge(Some(exec_db)),
                 _ => {}
@@ -1692,7 +1694,7 @@ impl Connection {
             let entries = super::aof_log::command_entries(
                 &mut store,
                 exec_db,
-                &cmd_name,
+                cmd_name,
                 &args_for_aof,
                 &result,
             );
@@ -1803,10 +1805,10 @@ impl Connection {
     /// Run a blocking command: retry its non-blocking form whenever one of its
     /// keys is modified, until it yields data, times out, is released by
     /// CLIENT UNBLOCK, or the client disconnects.
-    async fn handle_blocking(&mut self, cmd_name: String, mut args: Vec<Bytes>) -> RespValue {
+    async fn handle_blocking(&mut self, cmd_name: &str, mut args: Vec<Bytes>) -> RespValue {
         use super::blocking::{self, Unblock};
 
-        let spec = match blocking::parse(&cmd_name, &args) {
+        let spec = match blocking::parse(cmd_name, &args) {
             Ok(Some(spec)) => spec,
             Ok(None) => return self.run_command(cmd_name, args).await,
             Err(e) => return e,
@@ -1843,11 +1845,11 @@ impl Connection {
         let reply = loop {
             // A client woken up runs the command again, so its permissions
             // are checked again (they may have changed while it was blocked).
-            if !first_attempt && let Err(msg) = self.acl_check(&cmd_name, &args) {
+            if !first_attempt && let Err(msg) = self.acl_check(cmd_name, &args) {
                 self.state.blocking.pass_on(self.client_id, db, &spec.keys);
-                break self.reject(&cmd_name, msg);
+                break self.reject(cmd_name, msg);
             }
-            let result = self.run_command(cmd_name.clone(), args.clone()).await;
+            let result = self.run_command(cmd_name, args.clone()).await;
             // On a wake-up, a key that changed to another type does not
             // release the client (Redis serves only keys of the right type);
             // XREADGROUP is the exception and reports the error.
@@ -1856,7 +1858,7 @@ impl Connection {
                 && matches!(&result, RespValue::Error(e) if e.starts_with("WRONGTYPE"));
             // BLMOVE / BRPOPLPUSH: only the source decides; a list source with
             // a wrong-type destination reports the error.
-            if wrong_type_on_retry && matches!(cmd_name.as_str(), "BLMOVE" | "BRPOPLPUSH") {
+            if wrong_type_on_retry && matches!(cmd_name, "BLMOVE" | "BRPOPLPUSH") {
                 let store = self.state.store.lock().await;
                 if matches!(
                     store.db(db).peek(&args[1]),

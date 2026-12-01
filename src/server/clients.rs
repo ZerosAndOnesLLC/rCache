@@ -206,6 +206,11 @@ impl ClientHandle {
         }
     }
 
+    /// Whether a text field holds `value` (without copying it out).
+    pub fn text_is(field: &Mutex<String>, value: &str) -> bool {
+        field.lock().is_ok_and(|f| *f == value)
+    }
+
     fn text(field: &Mutex<String>) -> String {
         field.lock().map(|f| f.clone()).unwrap_or_default()
     }
