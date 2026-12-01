@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (2026-12-01)
 
 ### Performance
 Measured with `scripts/bench/bench.sh` (valkey-benchmark, 50 clients,
