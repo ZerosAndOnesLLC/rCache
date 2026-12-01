@@ -12,7 +12,7 @@ pub mod stream;
 pub mod tracking_log;
 pub mod types;
 
-pub use db::Database;
+pub use db::{Database, VersionTracking, set_maxmemory_policy};
 pub use encoding::{HashValue, ListValue, SetValue};
 pub use expiry::ExpirationManager;
 pub use path_hash::PathHashValue;

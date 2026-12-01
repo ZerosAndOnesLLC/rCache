@@ -128,6 +128,8 @@ pub struct Connection {
     tx_error: bool,
     /// WATCHed (db, key)s and their versions when first watched.
     watch_keys: std::collections::HashMap<(usize, Bytes), Option<u64>>,
+    /// Keeps key versions recorded while this client watches keys.
+    version_tracking: Option<crate::storage::VersionTracking>,
     // Client-side caching: options while tracking is on, the CLIENT CACHING
     // flag for the next command or transaction, and the message channel
     // (also used by clients redirecting to this one).
@@ -369,6 +371,7 @@ impl Connection {
             tx_db: 0,
             tx_error: false,
             watch_keys: std::collections::HashMap::new(),
+            version_tracking: None,
             tracking: None,
             tracking_caching: false,
             tracking_tx,
@@ -877,6 +880,9 @@ impl Connection {
                         | "CLIENT"
                 ) {
                     self.update_client_mem();
+                    if self.watch_keys.is_empty() {
+                        self.version_tracking = None;
+                    }
                 }
                 // maxmemory-clients: the command may have grown the client.
                 self.state.clients.account(&self.handle);
@@ -1599,7 +1605,7 @@ impl Connection {
             let over = store
                 .check_memory_limit(
                     cfg.maxmemory(),
-                    &cfg.maxmemory_policy(),
+                    cfg.maxmemory_policy_name(),
                     cfg.maxmemory_samples(),
                     cfg.lfu_log_factor(),
                     cfg.lfu_decay_time(),
@@ -1720,6 +1726,9 @@ impl Connection {
             Ok(r) => r,
             Err(e) => return e,
         };
+        // Transferred keys modified meanwhile are not deleted: that needs
+        // their versions.
+        let _versions = crate::storage::VersionTracking::start();
 
         let items: Vec<DumpedKey> = {
             let mut store = self.state.store.lock().await;
@@ -2159,7 +2168,7 @@ impl Connection {
     /// state, or `None` to process it normally.
     fn busy_reply(&self, cmd_name: &str, args: &[Bytes]) -> Option<RespValue> {
         use crate::scripting_engine::{functions, run};
-        let threshold_ms = crate::runtime_config::get().int("lua-time-limit").max(0) as u64;
+        let threshold_ms = crate::runtime_config::get().lua_time_limit_ms();
         let is_eval = run::busy_script(std::time::Duration::from_millis(threshold_ms))?;
         let sub = args
             .get(1)
@@ -3068,7 +3077,7 @@ impl Connection {
         let over = store
             .check_memory_limit(
                 max,
-                &cfg.maxmemory_policy(),
+                cfg.maxmemory_policy_name(),
                 cfg.maxmemory_samples(),
                 cfg.lfu_log_factor(),
                 cfg.lfu_decay_time(),
@@ -3324,6 +3333,11 @@ impl Connection {
         }
 
         let keys: Vec<Bytes> = args[1..].to_vec();
+        // Versions are recorded from now on (before the lock, so every
+        // write after this snapshot is versioned).
+        if self.version_tracking.is_none() {
+            self.version_tracking = Some(crate::storage::VersionTracking::start());
+        }
         let mut store = self.state.store.lock().await;
         let db = store.db_mut(self.db_index);
 

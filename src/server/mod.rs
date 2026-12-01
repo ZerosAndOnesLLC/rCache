@@ -359,7 +359,7 @@ impl Server {
                 if rc.maxmemory() > 0 && expire_state.active_pause().is_none() {
                     let _ = store.check_memory_limit(
                         rc.maxmemory(),
-                        &rc.maxmemory_policy(),
+                        rc.maxmemory_policy_name(),
                         rc.maxmemory_samples(),
                         rc.lfu_log_factor(),
                         rc.lfu_decay_time(),

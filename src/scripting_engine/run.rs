@@ -36,6 +36,9 @@ struct Running {
 }
 
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+/// Mirrors `RUNNING.is_some()`, so the per-command BUSY check costs one
+/// atomic load instead of a global lock.
+static ANY_RUNNING: AtomicBool = AtomicBool::new(false);
 
 fn running() -> std::sync::MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner())
@@ -71,6 +74,9 @@ pub(crate) fn kill(is_eval: bool) -> RespValue {
 /// If a script has been running for at least `threshold`, whether it is an
 /// EVAL script (`true`) or a function (`false`).
 pub(crate) fn busy_script(threshold: Duration) -> Option<bool> {
+    if !ANY_RUNNING.load(Ordering::Acquire) {
+        return None;
+    }
     let guard = running();
     let r = guard.as_ref()?;
     (r.started.elapsed() >= threshold).then_some(r.is_eval)
@@ -630,6 +636,7 @@ pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespVa
         dirty: dirty.clone(),
         kill: kill.clone(),
     });
+    ANY_RUNNING.store(true, Ordering::Release);
     vm.hook.begin(Limits {
         deadline: None,
         timeout_msg: TIMEOUT_MSG,
@@ -690,6 +697,7 @@ pub(crate) fn run(vm: &ScriptVm, store: &mut Store, spec: RunSpec<'_>) -> RespVa
     vm.hook.end();
     vm.gc_tick();
     *running() = None;
+    ANY_RUNNING.store(false, Ordering::Release);
     let state = state.into_inner();
     if collect_effects {
         super::effects::store(spec.db, state.effects);

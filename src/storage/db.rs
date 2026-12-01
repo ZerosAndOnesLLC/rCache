@@ -2,15 +2,48 @@ use super::types::RedisObject;
 use crate::notification as notify;
 use bytes::Bytes;
 use indexmap::IndexMap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
-/// High bit of a key's version: its string value was last written by a
-/// command that leaves Redis' string object unencoded (APPEND, SETRANGE,
-/// SETBIT, ...), so OBJECT ENCODING reports `raw` whatever the content.
-/// Stored in the version map so plain GET/SET pay nothing for it: every
-/// write assigns a fresh version, which clears the flag.
-const RAW_STRING: u64 = 1 << 63;
+/// Clients (and MIGRATEs) relying on per-key versions: while there are
+/// none, writes don't record versions (an extra hash-map insert per write
+/// that nothing reads).
+static VERSION_USERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Keeps per-key versions recorded while it exists (WATCH, MIGRATE).
+pub struct VersionTracking(());
+
+impl VersionTracking {
+    pub fn start() -> Self {
+        VERSION_USERS.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for VersionTracking {
+    fn drop(&mut self) {
+        VERSION_USERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn versions_tracked() -> bool {
+    VERSION_USERS.load(Ordering::Relaxed) > 0
+}
+
+/// An LFU maxmemory policy is selected: key accesses update LFU counters
+/// instead of LRU times (like Valkey, which keeps one or the other in the
+/// object header).
+static LFU_POLICY: AtomicBool = AtomicBool::new(false);
+
+/// Follow `maxmemory-policy`.
+pub fn set_maxmemory_policy(policy: &str) {
+    LFU_POLICY.store(policy.ends_with("-lfu"), Ordering::Relaxed);
+}
+
+fn lfu_policy() -> bool {
+    LFU_POLICY.load(Ordering::Relaxed)
+}
 
 /// Initial LFU counter value for new keys (matches Redis LFU_INIT_VAL).
 const LFU_INIT_VAL: u8 = 5;
@@ -33,13 +66,11 @@ impl LfuCounter {
     }
 }
 
-/// Returns the current time in minutes, wrapping at u16::MAX.
+/// Returns the current time in minutes, wrapping at u16::MAX (from the
+/// cached LRU clock: no clock call per access).
 fn current_minutes() -> u16 {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    ((secs / 60) & 0xFFFF) as u16
+    let ms = super::clock::lru_clock_ms().max(0) as u64;
+    ((ms / 60_000) & 0xFFFF) as u16
 }
 
 /// A single Redis database (one of the 16 numbered databases).
@@ -60,10 +91,15 @@ pub struct Database {
     pub(crate) lfu_map: HashMap<Bytes, LfuCounter>,
     /// Approximate memory usage in bytes.
     pub(crate) used_memory: usize,
-    /// Monotonic per-key version. Bumped on every mutation path (set, remove,
-    /// get_mut, get_or_insert_with). WATCH uses this to detect changes in O(1)
-    /// instead of rehashing the entire value.
+    /// Monotonic per-key version, recorded on every mutation path (set,
+    /// remove, get_mut, get_or_insert_with) while a `VersionTracking`
+    /// exists. WATCH uses this to detect changes in O(1) instead of
+    /// rehashing the entire value.
     pub(crate) versions: HashMap<Bytes, u64>,
+    /// Strings last written by a command that leaves Redis' string object
+    /// unencoded (APPEND, SETRANGE, SETBIT, ...): OBJECT ENCODING reports
+    /// `raw` whatever the content. Any other write clears the mark.
+    raw_strings: HashSet<Bytes>,
     pub(crate) version_clock: u64,
     /// Version bumps that are not separate changes for the dirty counter
     /// (see `discount_change`).
@@ -111,6 +147,7 @@ impl Database {
             lfu_map: HashMap::new(),
             used_memory: 0,
             versions: HashMap::new(),
+            raw_strings: HashSet::new(),
             version_clock: 0,
             uncounted: 0,
             loading: false,
@@ -447,26 +484,37 @@ impl Database {
     fn bump_version(&mut self, key: &Bytes) {
         self.track_change(key, false);
         self.version_clock = self.version_clock.wrapping_add(1);
-        self.versions.insert(key.clone(), self.version_clock);
+        if versions_tracked() {
+            self.versions.insert(key.clone(), self.version_clock);
+        } else if !self.versions.is_empty() {
+            // Nobody compares versions any more: the next tracking starts
+            // from content hashes (see `key_version`).
+            self.versions = HashMap::new();
+        }
+        if !self.raw_strings.is_empty() {
+            self.raw_strings.remove(key);
+        }
         if !self.watched.is_empty() && self.watched.contains_key(key) {
             self.ready.push(key.clone());
         }
     }
 
-    /// Mark the string at `key` as raw-encoded (see `RAW_STRING`). Call after
-    /// the write that produced it.
+    /// Mark the string at `key` as raw-encoded (see `raw_strings`). Call
+    /// after the write that produced it.
     pub fn mark_raw_string(&mut self, key: &Bytes) {
         if self.data.contains_key(key) {
-            *self.versions.entry(key.clone()).or_insert(0) |= RAW_STRING;
+            self.raw_strings.insert(key.clone());
         }
     }
 
     /// Whether the string at `key` was marked raw by `mark_raw_string`.
     pub fn is_raw_string(&self, key: &Bytes) -> bool {
-        self.versions.get(key).is_some_and(|v| v & RAW_STRING != 0)
+        !self.raw_strings.is_empty() && self.raw_strings.contains(key)
     }
 
-    /// Monotonic key version. Returns None if the key doesn't exist.
+    /// Key version: changes whenever the key is written while a
+    /// `VersionTracking` exists; 0 if it was not written since (callers
+    /// then compare content). None if the key doesn't exist.
     pub fn key_version(&self, key: &Bytes) -> Option<u64> {
         if self.data.contains_key(key) {
             self.versions.get(key).copied().or(Some(0))
@@ -481,9 +529,11 @@ impl Database {
             self.key_miss(key);
             return None;
         }
-        self.touch_lru(key);
-        self.touch_lfu(key);
-        let value = self.data.get(key);
+        let found = self.data.contains_key(key);
+        if found {
+            self.touch(key);
+        }
+        let value = if found { self.data.get(key) } else { None };
         if value.is_some() {
             self.hits += 1;
         } else {
@@ -542,9 +592,8 @@ impl Database {
         if self.expire_lazily(key) {
             return None;
         }
-        self.touch_lru(key);
-        self.touch_lfu(key);
         if self.data.contains_key(key) {
+            self.touch(key);
             self.before_change(key);
             self.bump_version(key);
         }
@@ -560,8 +609,7 @@ impl Database {
         default: F,
     ) -> &mut RedisObject {
         self.expire_lazily(key);
-        self.touch_lru(key);
-        self.touch_lfu(key);
+        self.touch(key);
         self.bump_version(key);
         self.before_change(key);
         if let Some(snap) = self.snapshot.as_deref_mut() {
@@ -588,8 +636,7 @@ impl Database {
         self.expire_before_overwrite(&key);
         self.before_change(&key);
         self.expires.remove(&key);
-        self.touch_lru(&key);
-        self.touch_lfu(&key);
+        self.touch(&key);
         self.bump_version(&key);
         // Update memory tracking
         let new_size = key.len() + value.estimate_memory() + 64;
@@ -643,8 +690,7 @@ impl Database {
     pub fn set_keep_ttl(&mut self, key: Bytes, value: RedisObject) {
         self.expire_before_overwrite(&key);
         self.before_change(&key);
-        self.touch_lru(&key);
-        self.touch_lfu(&key);
+        self.touch(&key);
         self.bump_version(&key);
         // Update memory tracking
         let new_size = key.len() + value.estimate_memory() + 64;
@@ -683,9 +729,13 @@ impl Database {
         self.before_change(key);
         self.expires.remove(key);
         self.untrack_volatile(key);
-        self.lru_map.remove(key);
-        self.lfu_map.remove(key);
-        self.versions.remove(key);
+        self.forget_access(key);
+        if !self.versions.is_empty() {
+            self.versions.remove(key);
+        }
+        if !self.raw_strings.is_empty() {
+            self.raw_strings.remove(key);
+        }
         if let Some(obj) = self.data_remove(key) {
             // Deleting a key wakes clients blocked on it (XREADGROUP must
             // learn its stream is gone).
@@ -788,9 +838,10 @@ impl Database {
         // Fresh tables: the memory goes back to the allocator.
         self.data = IndexMap::new();
         self.expires = HashMap::new();
-        self.lru_map.clear();
-        self.lfu_map.clear();
+        self.lru_map = HashMap::new();
+        self.lfu_map = HashMap::new();
         self.versions.clear();
+        self.raw_strings.clear();
         self.volatile_keys.clear();
         self.used_memory = 0;
         self.ready.extend(self.watched.keys().cloned());
@@ -898,8 +949,7 @@ impl Database {
             self.track_change(from, false);
             let expire = self.expires.remove(from);
             // [C1] Remove source from lru/lfu maps
-            self.lru_map.remove(from);
-            self.lfu_map.remove(from);
+            self.forget_access(from);
             // [C2] If destination already exists, subtract its memory before overwriting
             if let Some(old_dest) = self.data.get(&to) {
                 let old_dest_size = to.len() + old_dest.estimate_memory() + 64;
@@ -907,8 +957,7 @@ impl Database {
             }
             // Remove destination's old expiry/lru/lfu if it existed
             self.expires.remove(&to);
-            self.lru_map.remove(&to);
-            self.lfu_map.remove(&to);
+            self.forget_access(&to);
             self.untrack_volatile(from);
             self.retrack_volatile(&to, &value);
             self.data_insert(to.clone(), value);
@@ -917,11 +966,11 @@ impl Database {
             }
             self.notify(notify::NEW, "new", &to);
             // [C1] Add destination to lru/lfu maps
-            self.touch_lru(&to);
-            self.touch_lfu(&to);
+            self.touch(&to);
             // The destination changed: WATCH and blocked clients must see it.
             let raw = self.is_raw_string(from);
             self.versions.remove(from);
+            self.raw_strings.remove(from);
             self.bump_version(&to);
             if raw {
                 self.mark_raw_string(&to);
@@ -947,6 +996,7 @@ impl Database {
         std::mem::swap(&mut self.snapshot, &mut other.snapshot);
         std::mem::swap(&mut self.lru_map, &mut other.lru_map);
         std::mem::swap(&mut self.lfu_map, &mut other.lfu_map);
+        std::mem::swap(&mut self.raw_strings, &mut other.raw_strings);
         // [M4] Also swap used_memory
         std::mem::swap(&mut self.used_memory, &mut other.used_memory);
         std::mem::swap(&mut self.volatile_keys, &mut other.volatile_keys);
@@ -972,8 +1022,7 @@ impl Database {
                 self.used_memory = self.used_memory.saturating_sub(old_dest_size);
             }
             // [C4] Remove old destination's lru/lfu entries if replacing
-            self.lru_map.remove(&to);
-            self.lfu_map.remove(&to);
+            self.forget_access(&to);
             // The copy carries the source's TTL, not the replaced key's.
             self.expires.remove(&to);
             // [C3] Add new destination's memory
@@ -986,8 +1035,7 @@ impl Database {
             }
             self.notify(notify::NEW, "new", &to);
             // [C4] Add destination to lru/lfu maps
-            self.touch_lru(&to);
-            self.touch_lfu(&to);
+            self.touch(&to);
             let raw = self.is_raw_string(from);
             self.bump_version(&to);
             if raw {
@@ -1049,10 +1097,37 @@ impl Database {
         (new_cursor, result)
     }
 
+    /// Record an access to an existing key: its LFU counter under an LFU
+    /// policy, else its LRU time.
+    #[inline]
+    fn touch(&mut self, key: &Bytes) {
+        if lfu_policy() {
+            self.touch_lfu(key);
+        } else {
+            self.touch_lru(key);
+        }
+    }
+
+    /// Drop a key's access data.
+    #[inline]
+    fn forget_access(&mut self, key: &Bytes) {
+        if !self.lru_map.is_empty() {
+            self.lru_map.remove(key);
+        }
+        if !self.lfu_map.is_empty() {
+            self.lfu_map.remove(key);
+        }
+    }
+
     fn touch_lru(&mut self, key: &Bytes) {
         self.lru_clock += 1;
-        self.lru_map
-            .insert(key.clone(), super::clock::lru_clock_ms().max(0) as u64);
+        let now = super::clock::lru_clock_ms().max(0) as u64;
+        match self.lru_map.get_mut(key) {
+            Some(at) => *at = now,
+            None => {
+                self.lru_map.insert(key.clone(), now);
+            }
+        }
     }
 
     /// Update the LFU counter for a key using default parameters (log_factor=10, decay_time=1).
@@ -1066,10 +1141,13 @@ impl Database {
         use rand::RngExt;
 
         let now_minutes = current_minutes();
-        let entry = self
-            .lfu_map
-            .entry(key.clone())
-            .or_insert_with(LfuCounter::new);
+        let entry = match self.lfu_map.get_mut(key) {
+            Some(e) => e,
+            None => self
+                .lfu_map
+                .entry(key.clone())
+                .or_insert_with(LfuCounter::new),
+        };
 
         // Decay: reduce counter based on elapsed time
         let elapsed = if now_minutes >= entry.decr_time {
@@ -1135,8 +1213,7 @@ impl Database {
         }
         self.used_memory += new_size;
         // [H6] Create lru/lfu entries for the key
-        self.touch_lru(&key);
-        self.touch_lfu(&key);
+        self.touch(&key);
         self.retrack_volatile(&key, &value);
         self.data_insert(key, value);
     }
@@ -1380,6 +1457,8 @@ mod tests {
 
     #[test]
     fn test_lfu_counter_new_key() {
+        // LFU counters are kept under an LFU policy (no other test needs LRU).
+        set_maxmemory_policy("allkeys-lfu");
         let mut db = Database::new();
         let key = Bytes::from("test");
         db.set(
@@ -1394,6 +1473,8 @@ mod tests {
 
     #[test]
     fn test_lfu_counter_increments_on_access() {
+        // LFU counters are kept under an LFU policy (no other test needs LRU).
+        set_maxmemory_policy("allkeys-lfu");
         let mut db = Database::new();
         let key = Bytes::from("test");
         db.set(
@@ -1418,6 +1499,8 @@ mod tests {
 
     #[test]
     fn test_lfu_counter_removed_on_delete() {
+        // LFU counters are kept under an LFU policy (no other test needs LRU).
+        set_maxmemory_policy("allkeys-lfu");
         let mut db = Database::new();
         let key = Bytes::from("test");
         db.set(
@@ -1431,6 +1514,8 @@ mod tests {
 
     #[test]
     fn test_lfu_counter_cleared_on_flush() {
+        // LFU counters are kept under an LFU policy (no other test needs LRU).
+        set_maxmemory_policy("allkeys-lfu");
         let mut db = Database::new();
         let key = Bytes::from("test");
         db.set(

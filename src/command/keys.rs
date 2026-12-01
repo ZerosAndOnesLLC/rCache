@@ -248,7 +248,7 @@ pub fn cmd_keys(ctx: &mut CommandContext) -> RespValue {
 /// Whether an LFU eviction policy is configured (OBJECT FREQ/IDLETIME).
 fn lfu_policy() -> bool {
     crate::runtime_config::get()
-        .maxmemory_policy()
+        .maxmemory_policy_name()
         .ends_with("-lfu")
 }
 
