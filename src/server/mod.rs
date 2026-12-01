@@ -5,6 +5,7 @@ mod background_save;
 pub(crate) mod blocking;
 mod client_filter;
 pub(crate) mod clients;
+mod command_stats;
 pub(crate) mod connection;
 pub(crate) mod eventloop;
 pub(crate) mod info;
@@ -60,7 +61,7 @@ pub struct NamespaceInfo {
 
 #[allow(dead_code)]
 pub struct SharedState {
-    pub store: Mutex<Store>,
+    pub store: Arc<crate::storage::StoreLock>,
     pub config: Config,
     pub registry: CommandRegistry,
     pub start_time: Instant,
@@ -86,7 +87,7 @@ pub struct SharedState {
     /// Function library.
     pub function_library: FunctionLibrary,
     /// Per-command latency statistics.
-    pub latency_stats: Mutex<HashMap<String, LatencyStats>>,
+    pub latency_stats: command_stats::CommandStats,
     /// Named namespaces (multi-tenancy).
     pub namespaces: Mutex<HashMap<String, Store>>,
     /// Per-IP AUTH failure tracking for brute-force backoff that survives
@@ -107,6 +108,9 @@ pub struct SharedState {
     pub total_error_replies: AtomicU64,
     /// CLIENT PAUSE: deadline and whether all commands (vs writes) pause.
     pause: std::sync::Mutex<Option<(Instant, bool)>>,
+    /// A pause was set and not lifted (it may have expired): `pause` must
+    /// be looked at. Every command checks this.
+    pause_set: std::sync::atomic::AtomicBool,
     pause_notify: tokio::sync::Notify,
     /// Random 40-hex-digit server run id (INFO run_id).
     pub run_id: String,
@@ -134,6 +138,7 @@ impl SharedState {
                 _ => (until, all),
             };
             *p = Some(merged);
+            self.pause_set.store(true, Ordering::SeqCst);
             crate::storage::pause::pause_expiry_until(crate::storage::clock::instant_to_unix_ms(
                 merged.0,
             ));
@@ -143,6 +148,7 @@ impl SharedState {
     pub fn unpause(&self) {
         if let Ok(mut p) = self.pause.lock() {
             *p = None;
+            self.pause_set.store(false, Ordering::SeqCst);
         }
         crate::storage::pause::resume_expiry();
         self.pause_notify.notify_waiters();
@@ -150,6 +156,9 @@ impl SharedState {
 
     /// The active pause, if any: (deadline, pauses all commands).
     pub fn active_pause(&self) -> Option<(Instant, bool)> {
+        if !self.pause_set.load(Ordering::SeqCst) {
+            return None;
+        }
         let p = self.pause.lock().ok()?;
         p.filter(|(until, _)| *until > Instant::now())
     }
@@ -160,7 +169,7 @@ impl SharedState {
 
     /// CONFIG RESETSTAT: reset INFO statistics (not the slowlog).
     pub async fn reset_stats(&self) {
-        self.latency_stats.lock().await.clear();
+        self.latency_stats.clear();
         if let Ok(mut e) = self.error_stats.lock() {
             e.clear();
         }
@@ -263,7 +272,7 @@ impl Server {
         ));
 
         let state = Arc::new(SharedState {
-            store: Mutex::new(store),
+            store: Arc::new(crate::storage::StoreLock::new(store)),
             config: self.config.clone(),
             registry: CommandRegistry::new(),
             start_time: Instant::now(),
@@ -278,7 +287,7 @@ impl Server {
             connected_clients: AtomicU64::new(0),
             script_cache: ScriptCache::new(),
             function_library: FunctionLibrary::new(),
-            latency_stats: Mutex::new(HashMap::new()),
+            latency_stats: command_stats::CommandStats::default(),
             namespaces: Mutex::new(HashMap::new()),
             tracking: std::sync::Mutex::new(tracking::TrackingState::default()),
             monitors: monitor::MonitorRegistry::default(),
@@ -287,6 +296,7 @@ impl Server {
             error_stats: std::sync::Mutex::new(HashMap::new()),
             total_error_replies: AtomicU64::new(0),
             pause: std::sync::Mutex::new(None),
+            pause_set: std::sync::atomic::AtomicBool::new(false),
             pause_notify: tokio::sync::Notify::new(),
             run_id: {
                 use rand::RngExt;
@@ -358,7 +368,7 @@ impl Server {
                 if rc.maxmemory() > 0 && expire_state.active_pause().is_none() {
                     let _ = store.check_memory_limit(
                         rc.maxmemory(),
-                        &rc.maxmemory_policy(),
+                        rc.maxmemory_policy_name(),
                         rc.maxmemory_samples(),
                         rc.lfu_log_factor(),
                         rc.lfu_decay_time(),
@@ -424,6 +434,8 @@ impl Server {
                             continue;
                         }
                     };
+                    // Replies go out immediately (no Nagle delay), as in Valkey.
+                    let _ = socket.set_nodelay(true);
                     let local = connection::LocalEnd::of(&socket);
 
                     let state = Arc::clone(&tls_state);

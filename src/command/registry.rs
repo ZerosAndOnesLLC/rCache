@@ -72,17 +72,36 @@ struct CommandEntry {
     handler: CommandHandler,
     /// Arity: positive = exact count, negative = minimum count (including command name).
     arity: i32,
+    /// Canonical (uppercase) name.
+    name: &'static str,
+    /// Lowercase name as INFO commandstats and CLIENT LIST show it, unless
+    /// the command has subcommands (then the label depends on them).
+    label: Option<&'static str>,
+}
+
+/// Longest command name looked up without allocating.
+const MAX_INLINE_NAME: usize = 64;
+
+/// `name` uppercased into `buf` (ASCII only; other bytes are kept, so a
+/// non-ASCII name simply finds nothing).
+fn upper_into<'b>(name: &[u8], buf: &'b mut [u8; MAX_INLINE_NAME]) -> Option<&'b str> {
+    let out = buf.get_mut(..name.len())?;
+    for (o, b) in out.iter_mut().zip(name) {
+        *o = b.to_ascii_uppercase();
+    }
+    std::str::from_utf8(out).ok()
 }
 
 pub struct CommandRegistry {
-    commands: HashMap<String, CommandEntry>,
+    /// Fixed names: a fast hasher (looked up for every command).
+    commands: HashMap<String, CommandEntry, foldhash::fast::RandomState>,
     arities: HashMap<String, i32>,
 }
 
 impl CommandRegistry {
     pub fn new() -> Self {
         let mut registry = Self {
-            commands: HashMap::new(),
+            commands: HashMap::default(),
             arities: HashMap::new(),
         };
         registry.register_all();
@@ -94,19 +113,61 @@ impl CommandRegistry {
         registry
     }
 
-    fn register(&mut self, name: &str, handler: CommandHandler, arity: i32) {
-        self.commands
-            .insert(name.to_uppercase(), CommandEntry { handler, arity });
+    fn register(&mut self, name: &'static str, handler: CommandHandler, arity: i32) {
+        debug_assert_eq!(
+            name,
+            name.to_ascii_uppercase(),
+            "register {name} in uppercase"
+        );
+        let lower = name.to_ascii_lowercase();
+        // Labels live as long as the program (one small string per command).
+        let label = (!super::command_info::is_container(&lower))
+            .then(|| &*Box::leak(lower.into_boxed_str()));
+        self.commands.insert(
+            name.to_string(),
+            CommandEntry {
+                handler,
+                arity,
+                name,
+                label,
+            },
+        );
+    }
+
+    /// The entry for a command name in any case, without allocating.
+    fn find(&self, name: &[u8]) -> Option<&CommandEntry> {
+        let mut buf = [0u8; MAX_INLINE_NAME];
+        match upper_into(name, &mut buf) {
+            Some(upper) => self.commands.get(upper),
+            None if name.len() > MAX_INLINE_NAME => self
+                .commands
+                .get(&String::from_utf8_lossy(name).to_ascii_uppercase()),
+            None => None,
+        }
+    }
+
+    /// The canonical (uppercase) name of a known command.
+    pub fn canonical(&self, name: &[u8]) -> Option<&'static str> {
+        self.find(name).map(|e| e.name)
+    }
+
+    /// The command's name as INFO commandstats / CLIENT LIST show it
+    /// (`get`, `client|list`), without allocating for most commands.
+    pub fn label(&self, args: &[Bytes]) -> std::borrow::Cow<'static, str> {
+        match args
+            .first()
+            .and_then(|n| self.find(n))
+            .and_then(|e| e.label)
+        {
+            Some(label) => std::borrow::Cow::Borrowed(label),
+            None => std::borrow::Cow::Owned(super::command_info::full_name(args)),
+        }
     }
 
     pub fn execute(&self, ctx: &mut CommandContext) -> RespValue {
         let found = self.lookup(&ctx.args);
         if found.is_err() {
-            let unknown = ctx.args.first().is_none_or(|n| {
-                !self
-                    .commands
-                    .contains_key(&String::from_utf8_lossy(n).to_uppercase())
-            });
+            let unknown = ctx.args.first().is_none_or(|n| self.find(n).is_none());
             REJECTION.with(|r| r.set(Some(unknown)));
         }
         match found {
@@ -114,9 +175,7 @@ impl CommandRegistry {
                 // Key misses of write commands emit no `keymiss` (only
                 // checked while that event class is enabled).
                 let write = crate::notification::enabled(crate::notification::KEY_MISS)
-                    && crate::persistence::propagate::is_write_command(
-                        &String::from_utf8_lossy(&ctx.args[0]).to_ascii_uppercase(),
-                    );
+                    && crate::persistence::propagate::is_write_command(entry.name);
                 if crate::storage::tracking_log::active() {
                     return run_tracked(ctx, |ctx| {
                         crate::notification::with_write_lookups(write, || (entry.handler)(ctx))
@@ -145,8 +204,7 @@ impl CommandRegistry {
         let Some(name) = args.first() else {
             return Err(RespValue::error("ERR empty command"));
         };
-        let cmd_name = String::from_utf8_lossy(name).to_uppercase();
-        let Some(entry) = self.commands.get(&cmd_name) else {
+        let Some(entry) = self.find(name) else {
             // Redis: ERR unknown command 'foo', with args beginning with: 'a' 'b'
             let mut msg = format!(
                 "ERR unknown command '{}', with args beginning with: ",
@@ -165,7 +223,7 @@ impl CommandRegistry {
         };
         let argc = args.len() as i32;
         if (entry.arity > 0 && argc != entry.arity) || (entry.arity < 0 && argc < -entry.arity) {
-            return Err(RespValue::wrong_arity(&cmd_name.to_lowercase()));
+            return Err(RespValue::wrong_arity(&entry.name.to_lowercase()));
         }
         Ok(entry)
     }

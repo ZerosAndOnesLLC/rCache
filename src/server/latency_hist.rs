@@ -50,6 +50,20 @@ impl Histogram {
         self.total == 0
     }
 
+    /// Add another histogram's samples.
+    pub fn merge(&mut self, other: &Histogram) {
+        if other.counts.is_empty() {
+            return;
+        }
+        if self.counts.is_empty() {
+            self.counts = vec![0; BUCKETS];
+        }
+        for (a, b) in self.counts.iter_mut().zip(&other.counts) {
+            *a += b;
+        }
+        self.total += other.total;
+    }
+
     /// The value at percentile `p` (0-100), in microseconds.
     pub fn percentile(&self, p: f64) -> f64 {
         if self.total == 0 {
@@ -68,6 +82,19 @@ impl Histogram {
 }
 
 impl super::LatencyStats {
+    /// Add another shard's statistics for the same command.
+    pub fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.total_us += other.total_us;
+        self.failed += other.failed;
+        self.rejected += other.rejected;
+        if other.min_us != 0 && (self.min_us == 0 || other.min_us < self.min_us) {
+            self.min_us = other.min_us;
+        }
+        self.max_us = self.max_us.max(other.max_us);
+        self.histogram.merge(&other.histogram);
+    }
+
     /// Count a call that ran for `us` microseconds.
     pub fn record_call(&mut self, us: u64, failed: bool, histogram: bool) {
         self.count += 1;

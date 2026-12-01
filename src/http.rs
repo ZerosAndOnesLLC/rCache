@@ -551,7 +551,7 @@ fn resp_object_to_json(obj: &crate::storage::RedisObject) -> Value {
 
 fn resp_value_to_json(value: &RespValue) -> Value {
     match value {
-        RespValue::SimpleString(s) => Value::String(s.clone()),
+        RespValue::SimpleString(s) => Value::String(s.to_string()),
         RespValue::Error(s) => json!({"error": s}),
         RespValue::Integer(n) => json!(n),
         RespValue::BulkString(b) => Value::String(String::from_utf8_lossy(b).to_string()),
@@ -568,7 +568,7 @@ fn resp_value_to_json(value: &RespValue) -> Value {
             let mut map = serde_json::Map::new();
             for (k, v) in entries {
                 let key = match k {
-                    RespValue::SimpleString(s) => s.clone(),
+                    RespValue::SimpleString(s) => s.to_string(),
                     RespValue::BulkString(b) => String::from_utf8_lossy(b).to_string(),
                     other => other.to_string_lossy(),
                 };

@@ -4,6 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -32,6 +33,8 @@ const QUERY_BUF_BASE: usize = 16 * 1024;
 const QUERY_BUF_RESIZE_THRESHOLD: usize = 32 * 1024;
 /// An empty query buffer is released after this much idle time.
 const QUERY_BUF_IDLE_RELEASE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Shortest wait between two idle checks of a connection.
+const IDLE_CHECK_MIN: std::time::Duration = std::time::Duration::from_millis(100);
 /// Replies of pipelined commands are batched and written together (like
 /// Valkey's per-event-loop write); a batch is written early once it holds
 /// this much.
@@ -39,6 +42,9 @@ const OUT_FLUSH_THRESHOLD: usize = 1024 * 1024;
 /// Replies at least this big are kept as their own chunk instead of being
 /// copied into the batch.
 const OUT_CHUNK_MIN: usize = 16 * 1024;
+/// Commands a pipeline batch runs under one store-lock acquisition before
+/// letting other clients in.
+const BATCH_MAX_COMMANDS: u32 = 256;
 /// Memory accounted per watched key or subscription besides its name.
 const CLIENT_ENTRY_OVERHEAD: usize = 64;
 
@@ -125,6 +131,8 @@ pub struct Connection {
     tx_error: bool,
     /// WATCHed (db, key)s and their versions when first watched.
     watch_keys: std::collections::HashMap<(usize, Bytes), Option<u64>>,
+    /// Keeps key versions recorded while this client watches keys.
+    version_tracking: Option<crate::storage::VersionTracking>,
     // Client-side caching: options while tracking is on, the CLIENT CACHING
     // flag for the next command or transaction, and the message channel
     // (also used by clients redirecting to this one).
@@ -181,6 +189,22 @@ pub struct Connection {
     out_chunks: Vec<Bytes>,
     out_tail: BytesMut,
     out_len: usize,
+    /// The store lock, kept between the commands of a pipeline batch so
+    /// they run under one acquisition (like Valkey running a client's whole
+    /// query buffer in one go). Released when the batch ends, before any
+    /// wait, and before commands handled outside the registry.
+    held_store: Option<crate::storage::OwnedStoreGuard>,
+    /// The command running may keep the store lock for the next one.
+    keep_store: bool,
+    /// Commands run under `held_store` so far.
+    held_cmds: u32,
+    /// The arguments run_command executed, handed back so the caller
+    /// needs no copy of them (command log).
+    returned_args: Option<Vec<Bytes>>,
+    /// The CLIENT LIST `cmd` label last published, when static.
+    published_label: Option<&'static str>,
+    /// The registry entry was synced at least once.
+    handle_synced: bool,
 }
 
 /// CLIENT REPLY state.
@@ -357,6 +381,7 @@ impl Connection {
             tx_db: 0,
             tx_error: false,
             watch_keys: std::collections::HashMap::new(),
+            version_tracking: None,
             tracking: None,
             tracking_caching: false,
             tracking_tx,
@@ -384,6 +409,12 @@ impl Connection {
             out_chunks: Vec::new(),
             out_tail: BytesMut::new(),
             out_len: 0,
+            held_store: None,
+            keep_store: false,
+            held_cmds: 0,
+            returned_args: None,
+            published_label: None,
+            handle_synced: false,
         }
     }
 
@@ -394,6 +425,13 @@ impl Connection {
     }
 
     pub async fn handle(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // One timer for the idle checks (query buffer release, idle
+        // timeout), re-armed only when it fires: arming timers around every
+        // read cost more than the read itself (the timer wheel is shared).
+        // Idle time is measured on the cron-refreshed clock from
+        // `idle_since` (the last read, or the last idle check that acted).
+        let mut idle_timer = Box::pin(tokio::time::sleep(QUERY_BUF_IDLE_RELEASE));
+        let mut idle_since = crate::storage::clock::lru_clock_ms();
         loop {
             let in_pubsub = self.monitoring || self.in_pubsub_mode();
 
@@ -472,7 +510,7 @@ impl Connection {
                 let can_release = (self.buffer.is_empty() && self.buffer.capacity() > 0)
                     || self.buffer.capacity() - self.buffer.len() > QUERY_BUF_BASE;
                 let read = tokio::select! {
-                    r = tokio::time::timeout(READ_IDLE_TIMEOUT, self.stream.read_buf(&mut self.buffer)) => r,
+                    r = self.stream.read_buf(&mut self.buffer) => r,
                     _ = self.handle.killed() => {
                         // CLIENT KILL from another connection.
                         self.cleanup_pubsub().await;
@@ -482,44 +520,59 @@ impl Connection {
                     // redirected here by another client).
                     Some(push) = self.tracking_rx.recv() => {
                         self.write_tracking_push(push).await?;
+                        idle_since = crate::storage::clock::lru_clock_ms();
                         continue;
                     }
-                    // Idle with an empty buffer: release it (like Redis's
-                    // clientsCron), then keep waiting.
-                    _ = tokio::time::sleep(QUERY_BUF_IDLE_RELEASE), if can_release => {
-                        if super::clients::CRON_PAUSED.load(Ordering::Relaxed) {
-                            // DEBUG PAUSE-CRON: try again later.
+                    _ = &mut idle_timer => {
+                        let idle = Duration::from_millis(
+                            (crate::storage::clock::lru_clock_ms() - idle_since).max(0) as u64,
+                        );
+                        if can_release && idle >= QUERY_BUF_IDLE_RELEASE {
+                            // Idle with an empty buffer: release it (like
+                            // Redis's clientsCron), then keep waiting.
+                            idle_timer.as_mut().reset(tokio::time::Instant::now() + QUERY_BUF_IDLE_RELEASE);
+                            if super::clients::CRON_PAUSED.load(Ordering::Relaxed) {
+                                // DEBUG PAUSE-CRON: try again later.
+                                continue;
+                            }
+                            idle_since = crate::storage::clock::lru_clock_ms();
+                            if self.buffer.is_empty() {
+                                self.buffer = BytesMut::new();
+                                self.qbuf_private = false;
+                            } else {
+                                // Partial command: keep only what is buffered.
+                                let mut trimmed = BytesMut::with_capacity(self.buffer.len());
+                                trimmed.extend_from_slice(&self.buffer);
+                                self.buffer = trimmed;
+                                // Don't pre-size again until more data arrives.
+                                self.qbuf_trimmed = true;
+                            }
+                            self.report_query_buffer();
                             continue;
                         }
-                        if self.buffer.is_empty() {
-                            self.buffer = BytesMut::new();
-                            self.qbuf_private = false;
-                        } else {
-                            // Partial command: keep only what is buffered.
-                            let mut trimmed = BytesMut::with_capacity(self.buffer.len());
-                            trimmed.extend_from_slice(&self.buffer);
-                            self.buffer = trimmed;
-                            // Don't pre-size again until more data arrives.
-                            self.qbuf_trimmed = true;
+                        if idle >= READ_IDLE_TIMEOUT {
+                            // Idle timeout: reap slow/partial or pre-auth
+                            // connections, but let an authenticated client
+                            // with no pending data keep its connection open.
+                            if self.buffer.is_empty() && self.authenticated {
+                                idle_since = crate::storage::clock::lru_clock_ms();
+                                idle_timer.as_mut().reset(tokio::time::Instant::now() + QUERY_BUF_IDLE_RELEASE);
+                                continue;
+                            }
+                            self.cleanup_pubsub().await;
+                            return Ok(());
                         }
-                        self.report_query_buffer();
+                        // Not idle long enough yet: check again when the
+                        // next limit could be reached.
+                        let next = if can_release { QUERY_BUF_IDLE_RELEASE } else { READ_IDLE_TIMEOUT };
+                        let wait = next.saturating_sub(idle).max(IDLE_CHECK_MIN);
+                        idle_timer.as_mut().reset(tokio::time::Instant::now() + wait);
                         continue;
                     }
                 };
                 self.qbuf_trimmed = false;
-                let n = match read {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        // Idle timeout: reap slow/partial or pre-auth connections,
-                        // but let an authenticated client with no pending data
-                        // keep its connection open.
-                        if self.buffer.is_empty() && self.authenticated {
-                            continue;
-                        }
-                        self.cleanup_pubsub().await;
-                        return Ok(());
-                    }
-                };
+                idle_since = crate::storage::clock::lru_clock_ms();
+                let n = read?;
                 if n == 0 {
                     self.cleanup_pubsub().await;
                     return Ok(());
@@ -578,9 +631,14 @@ impl Connection {
         &mut self,
         commands: &mut u64,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        while let Some(reply) = self.try_process_command().await? {
+        while self.try_process_command().await? {
             *commands += 1;
-            self.queue_reply(reply);
+            if self.held_store.is_some() {
+                self.held_cmds += 1;
+                if self.held_cmds >= BATCH_MAX_COMMANDS || self.buffer.is_empty() {
+                    self.release_store();
+                }
+            }
             if self.handle.is_killed() {
                 // Killed for its output-buffer limit: nothing more is
                 // written. Otherwise (CLIENT KILL, ACL DELUSER of its user)
@@ -598,7 +656,23 @@ impl Connection {
                 return Ok(false);
             }
         }
+        self.release_store();
         Ok(self.flush_out().await?)
+    }
+
+    /// Let other clients use the store (end of a pipeline batch).
+    fn release_store(&mut self) {
+        self.held_store = None;
+        self.held_cmds = 0;
+    }
+
+    /// The store: the lock kept from the previous command of the batch, or
+    /// a fresh acquisition.
+    async fn lock_store(&mut self) -> crate::storage::OwnedStoreGuard {
+        match self.held_store.take() {
+            Some(guard) => guard,
+            None => self.state.store.lock_owned().await,
+        }
     }
 
     /// Add output to the pending batch.
@@ -614,18 +688,33 @@ impl Connection {
         }
     }
 
-    /// Queue a reply together with the tracking messages the command
-    /// produced for this client: those from evictions ahead of the command
-    /// first, the rest after the reply (as in Redis). The output counts
-    /// against the client's output-buffer limit.
-    fn queue_reply(&mut self, reply: Option<Bytes>) {
+    /// Queue the tracking messages produced for this client ahead of the
+    /// command (evictions), then the reply, serialized straight into the
+    /// pending output. Returns the output size before this command and the
+    /// reply's position and length in `out_tail` (see `finish_reply`).
+    fn queue_reply(&mut self, reply: Option<&RespValue>) -> (usize, usize, usize) {
         let before = self.out_len;
         for push in std::mem::take(&mut self.pushes_before) {
             self.out_push(push.serialize());
         }
-        if let Some(response) = reply {
-            self.out_push(response);
+        let mark = self.out_tail.len();
+        if let Some(reply) = reply {
+            reply.write_to(&mut self.out_tail);
         }
+        let len = self.out_tail.len() - mark;
+        self.out_len += len;
+        (before, mark, len)
+    }
+
+    /// Drop a reply queued by `queue_reply` (a client refused output).
+    fn unqueue_reply(&mut self, mark: usize, len: usize) {
+        self.out_tail.truncate(mark);
+        self.out_len -= len;
+    }
+
+    /// Queue the tracking messages produced after the command, and count
+    /// the command's output against the client's output-buffer limit.
+    fn finish_reply(&mut self, before: usize) {
         for push in std::mem::take(&mut self.pushes_after) {
             self.out_push(push.serialize());
         }
@@ -638,6 +727,8 @@ impl Connection {
     /// Write the pending batch. `Ok(false)` when the client was killed
     /// while the write was stuck.
     async fn flush_out(&mut self) -> std::io::Result<bool> {
+        // Never wait on the socket while holding the store.
+        self.release_store();
         if self.out_len == 0 {
             return Ok(true);
         }
@@ -738,28 +829,26 @@ impl Connection {
         }
     }
 
-    /// Parse and run the next complete command in the buffer, returning its
-    /// serialized reply.
+    /// Parse and run the next complete command in the buffer, queuing its
+    /// reply (unless CLIENT REPLY OFF / SKIP suppresses it).
     ///
-    /// Returns `Ok(None)` when no complete command is buffered, and
-    /// `Ok(Some(None))` when a command ran but its reply is suppressed
-    /// (CLIENT REPLY OFF / SKIP).
+    /// Returns `Ok(false)` when no complete command is buffered.
     async fn try_process_command(
         &mut self,
-    ) -> Result<Option<Option<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         if self.buffer.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
 
         loop {
             let (args, consumed) =
                 match crate::protocol::request::parse_client(&self.buffer, self.authenticated) {
-                    crate::protocol::request::Request::Incomplete => return Ok(None),
+                    crate::protocol::request::Request::Incomplete => return Ok(false),
                     crate::protocol::request::Request::Empty(n) => {
                         // Empty line or zero-length multibulk: nothing to run.
                         let _ = self.buffer.split_to(n);
                         if self.buffer.is_empty() {
-                            return Ok(None);
+                            return Ok(false);
                         }
                         continue;
                     }
@@ -768,9 +857,10 @@ impl Connection {
                         // protocol error the stream can't be resynchronised.
                         self.buffer.clear();
                         self.close_after_reply = true;
-                        return Ok(Some(Some(
-                            RespValue::error(format!("ERR Protocol error: {}", msg)).serialize(),
-                        )));
+                        let error = RespValue::error(format!("ERR Protocol error: {}", msg));
+                        let (before, _, _) = self.queue_reply(Some(&error));
+                        self.finish_reply(before);
+                        return Ok(true);
                     }
                     crate::protocol::request::Request::Command(args, n) => (args, n),
                 };
@@ -780,12 +870,27 @@ impl Connection {
                 let _ = self.buffer.split_to(consumed);
                 self.report_query_buffer();
 
-                let cmd_name = args
-                    .first()
-                    .map(|b| String::from_utf8_lossy(b).to_uppercase())
-                    .unwrap_or_else(|| "UNKNOWN".into());
-                let label = command_label(&args);
-                super::clients::ClientHandle::set_text(&self.handle.cmd, &label);
+                // Known commands by their canonical name (no allocation).
+                let cmd_name: std::borrow::Cow<'static, str> =
+                    match args.first().map(|b| (self.state.registry.canonical(b), b)) {
+                        Some((Some(name), _)) => std::borrow::Cow::Borrowed(name),
+                        Some((None, b)) => String::from_utf8_lossy(b).to_uppercase().into(),
+                        None => "UNKNOWN".into(),
+                    };
+                let label = self.state.registry.label(&args);
+                let static_label = match &label {
+                    std::borrow::Cow::Borrowed(l) => Some(*l),
+                    std::borrow::Cow::Owned(_) => None,
+                };
+                if static_label.is_none()
+                    || !std::ptr::eq(
+                        static_label.unwrap_or_default(),
+                        self.published_label.unwrap_or_default(),
+                    )
+                {
+                    super::clients::ClientHandle::set_text(&self.handle.cmd, &label);
+                    self.published_label = static_label;
+                }
                 self.handle.touch();
 
                 self.suppress_reply = false;
@@ -793,8 +898,16 @@ impl Connection {
                 self.unknown_cmd = false;
                 self.queued_cmd = false;
                 self.last_exec_us = None;
-                let start = std::time::Instant::now();
-                let response = self.execute_command(args.clone()).await;
+                // A plain command reaches run_command, which times it and
+                // hands its arguments back; the others keep a copy.
+                let plain = !self.in_multi && !handled_by_connection(&cmd_name);
+                let kept_args = (!plain).then(|| args.clone());
+                let start = (!plain).then(std::time::Instant::now);
+                self.returned_args = None;
+                let response = self.execute_command(args, &cmd_name).await;
+                let args = kept_args
+                    .or_else(|| self.returned_args.take())
+                    .unwrap_or_default();
                 // CLIENT CACHING applies to the next command or transaction.
                 if self.tracking_caching && !self.in_multi && cmd_name != "CLIENT" {
                     self.tracking_caching = false;
@@ -802,12 +915,12 @@ impl Connection {
                 // Blocking commands report only their final, non-blocked run.
                 let elapsed_us = self
                     .last_exec_us
-                    .unwrap_or_else(|| start.elapsed().as_micros() as u64);
+                    .unwrap_or_else(|| start.map_or(0, |start| start.elapsed().as_micros() as u64));
                 super::eventloop::command(elapsed_us);
                 let response = self.convert_to_resp3(response);
                 // (Un)subscribe confirmations are push messages, even in RESP2.
                 let pubsub_push = matches!(
-                    cmd_name.as_str(),
+                    &*cmd_name,
                     "SUBSCRIBE"
                         | "PSUBSCRIBE"
                         | "SSUBSCRIBE"
@@ -820,9 +933,13 @@ impl Connection {
                 } else {
                     response
                 };
-                self.sync_handle();
+                // Plain commands don't change what the registry entry shows.
+                if !plain || !self.handle_synced {
+                    self.sync_handle();
+                    self.handle_synced = true;
+                }
                 if matches!(
-                    cmd_name.as_str(),
+                    &*cmd_name,
                     "WATCH"
                         | "UNWATCH"
                         | "MULTI"
@@ -838,6 +955,9 @@ impl Connection {
                         | "CLIENT"
                 ) {
                     self.update_client_mem();
+                    if self.watch_keys.is_empty() {
+                        self.version_tracking = None;
+                    }
                 }
                 // maxmemory-clients: the command may have grown the client.
                 self.state.clients.account(&self.handle);
@@ -856,40 +976,46 @@ impl Connection {
                 let exec_stats = std::mem::take(&mut self.exec_stats);
                 if !auth_rejected {
                     let histograms = crate::runtime_config::get().latency_tracking();
-                    let mut stats = self.state.latency_stats.lock().await;
-                    for (run, _) in &script_stats {
-                        for (name, c) in &run.commands {
-                            let entry = stats.entry(name.to_lowercase()).or_default();
-                            entry.count += c.calls;
-                            entry.failed += c.failed;
-                            entry.rejected += c.rejected;
-                            entry.total_us += c.usec;
+                    let (unknown, queued, rejected) =
+                        (self.unknown_cmd, self.queued_cmd, self.rejected);
+                    self.state.latency_stats.with(|stats| {
+                        for (run, _) in &script_stats {
+                            for (name, c) in &run.commands {
+                                let entry = stats.entry(name.to_lowercase()).or_default();
+                                entry.count += c.calls;
+                                entry.failed += c.failed;
+                                entry.rejected += c.rejected;
+                                entry.total_us += c.usec;
+                            }
                         }
-                    }
-                    // Commands EXEC ran count individually.
-                    for (name, us, failed) in exec_stats {
-                        stats
-                            .entry(name)
-                            .or_default()
-                            .record_call(us, failed, histograms);
-                    }
-                    // Unknown commands only count as errors.
-                    if !self.unknown_cmd && !self.queued_cmd {
-                        let entry = stats.entry(label).or_default();
-                        let unblocked =
-                            matches!(&response, RespValue::Error(e) if e.starts_with("UNBLOCKED"));
-                        if self.rejected {
-                            entry.rejected += 1;
-                        } else if unblocked {
-                            // CLIENT UNBLOCK ... ERROR: the call is refused
-                            // after it was made.
-                            entry.count += 1;
-                            entry.rejected += 1;
-                        } else {
-                            let failed = matches!(response, RespValue::Error(_));
-                            entry.record_call(elapsed_us, failed, histograms);
+                        // Commands EXEC ran count individually.
+                        for (name, us, failed) in exec_stats {
+                            stats
+                                .entry(name)
+                                .or_default()
+                                .record_call(us, failed, histograms);
                         }
-                    }
+                        // Unknown commands only count as errors.
+                        if !unknown && !queued {
+                            let entry = match stats.get_mut(&*label) {
+                            Some(e) => e,
+                            None => stats.entry(label.into_owned()).or_default(),
+                        };
+                            let unblocked =
+                                matches!(&response, RespValue::Error(e) if e.starts_with("UNBLOCKED"));
+                            if rejected {
+                                entry.rejected += 1;
+                            } else if unblocked {
+                                // CLIENT UNBLOCK ... ERROR: the call is refused
+                                // after it was made.
+                                entry.count += 1;
+                                entry.rejected += 1;
+                            } else {
+                                let failed = matches!(response, RespValue::Error(_));
+                                entry.record_call(elapsed_us, failed, histograms);
+                            }
+                        }
+                    });
                 }
                 let script_calls: u64 = script_stats
                     .iter()
@@ -920,18 +1046,16 @@ impl Connection {
                         .record_error_from(e, is_script_command(&cmd_name));
                 }
 
-                let reply = self
-                    .apply_reply_mode(response, pubsub_push)
-                    .map(|r| r.serialize());
+                let reply = self.apply_reply_mode(response, pubsub_push);
+                let (out_before, reply_at, reply_len) = self.queue_reply(reply.as_ref());
 
                 // Commands scripts ran are logged before the script command.
                 for (call_args, usec) in script_slow_calls {
                     self.commandlog_record(&call_args, usec, 0, 0);
                 }
                 // AUTH and HELLO are never logged (they carry credentials).
-                if !matches!(cmd_name.as_str(), "AUTH" | "HELLO") && !auth_rejected {
-                    let reply_len = reply.as_ref().map_or(0, |r| r.len() as u64);
-                    self.commandlog_record(&args, elapsed_us, consumed as u64, reply_len);
+                if !matches!(&*cmd_name, "AUTH" | "HELLO") && !auth_rejected {
+                    self.commandlog_record(&args, elapsed_us, consumed as u64, reply_len as u64);
                 }
 
                 self.state
@@ -940,18 +1064,18 @@ impl Connection {
                 if !self.authenticated && !self.ever_authenticated {
                     // A client that never authenticated may not make the
                     // server hold more than a little output for it.
-                    let size = reply.as_ref().map_or(0, |r| r.len());
                     let size = if ENFORCE_REPLY_LIST.load(Ordering::Relaxed) {
-                        size.max(REPLY_LIST_BLOCK)
+                        reply_len.max(REPLY_LIST_BLOCK)
                     } else {
-                        size
+                        reply_len
                     };
                     if size > UNAUTHENTICATED_REPLY_LIMIT {
+                        self.unqueue_reply(reply_at, reply_len);
                         self.handle.kill();
-                        return Ok(Some(None));
                     }
                 }
-                return Ok(Some(reply));
+                self.finish_reply(out_before);
+                return Ok(true);
             }
         }
     }
@@ -1035,7 +1159,7 @@ impl Connection {
             },
             Ordering::Relaxed,
         );
-        if h.user() != self.auth_username {
+        if !ClientHandle::text_is(&h.user, &self.auth_username) {
             ClientHandle::set_text(&h.user, &self.auth_username);
         }
     }
@@ -1125,12 +1249,19 @@ impl Connection {
         commandlog::record(args, &redacted, &caller, duration_us, req, reply);
     }
 
-    async fn execute_command(&mut self, args: Vec<Bytes>) -> RespValue {
+    async fn execute_command(&mut self, args: Vec<Bytes>, cmd_name: &str) -> RespValue {
         if args.is_empty() {
             return RespValue::error("ERR empty command");
         }
 
-        let cmd_name = String::from_utf8_lossy(&args[0]).to_uppercase();
+        // Only commands run by run_command keep the store lock of a batch;
+        // the others may wait or take the lock themselves.
+        self.keep_store = false;
+        if self.held_store.is_some()
+            && (handled_by_connection(cmd_name) || self.state.blocking.serving())
+        {
+            self.release_store();
+        }
 
         // Clients woken by the previous command are served first.
         self.state.blocking.wait_for_served().await;
@@ -1147,35 +1278,35 @@ impl Connection {
         // EXEC (as in Valkey).
         if cmd_name == "AUTH" && !(self.in_multi && self.authenticated) {
             // Fed (with the password redacted) whether or not it succeeds, as in Redis.
-            self.feed_monitors(&cmd_name, &args);
+            self.feed_monitors(cmd_name, &args);
             return self.handle_auth(&args).await;
         }
 
         // Check authentication: only AUTH, HELLO, QUIT and RESET (Redis's
         // no-auth commands) run before it.
-        if !self.authenticated && !matches!(cmd_name.as_str(), "HELLO" | "RESET") {
+        if !self.authenticated && !matches!(cmd_name, "HELLO" | "RESET") {
             return RespValue::error("NOAUTH Authentication required.");
         }
 
         // ACL check: the user's current rules (ACL SETUSER changes apply to
         // connected clients immediately).
-        if let Err(msg) = self.acl_check(&cmd_name, &args) {
-            return self.reject(&cmd_name, msg);
+        if let Err(msg) = self.acl_check(cmd_name, &args) {
+            return self.reject(cmd_name, msg);
         }
 
         // Feed MONITOR clients (only commands that passed auth and ACL checks).
         // Like Valkey, a transaction shows as MULTI, its commands when EXEC
         // runs them, then EXEC: queued commands and EXEC are fed later.
-        let queued = self.in_multi && !matches!(cmd_name.as_str(), "DISCARD" | "QUIT" | "RESET");
+        let queued = self.in_multi && !matches!(cmd_name, "DISCARD" | "QUIT" | "RESET");
         if cmd_name != "EXEC" && !queued {
-            self.feed_monitors(&cmd_name, &args);
+            self.feed_monitors(cmd_name, &args);
         }
 
         // A script running past busy-reply-threshold: only ALLOW_BUSY
         // commands are served; everything else gets BUSY.
-        if let Some(reply) = self.busy_reply(&cmd_name, &args) {
+        if let Some(reply) = self.busy_reply(cmd_name, &args) {
             return match reply {
-                RespValue::Error(e) => self.reject(&cmd_name, e.to_string()),
+                RespValue::Error(e) => self.reject(cmd_name, e.to_string()),
                 other => other,
             };
         }
@@ -1183,20 +1314,20 @@ impl Connection {
         // min-replicas-to-write: write commands are refused (scripts check
         // their own flags and calls).
         if crate::runtime_config::too_few_replicas()
-            && crate::persistence::propagate::is_write_command(&cmd_name)
+            && crate::persistence::propagate::is_write_command(cmd_name)
             && !matches!(
-                cmd_name.as_str(),
+                cmd_name,
                 "EVAL" | "EVALSHA" | "FCALL" | "FUNCTION" | "EVAL_RO" | "EVALSHA_RO" | "FCALL_RO"
             )
         {
-            return self.reject(&cmd_name, crate::runtime_config::NOREPLICAS.to_string());
+            return self.reject(cmd_name, crate::runtime_config::NOREPLICAS.to_string());
         }
 
         // Over maxmemory (after evicting what the policy allows): refuse
         // DENYOOM commands, and anything but EXEC/DISCARD/QUIT/RESET while
         // queuing a transaction, as Redis does.
-        if let Some(e) = self.oom_refusal(&cmd_name, &args).await {
-            return self.reject(&cmd_name, e);
+        if let Some(e) = self.oom_refusal(cmd_name, &args).await {
+            return self.reject(cmd_name, e);
         }
 
         // CLIENT PAUSE: like Redis, every command (ALL) or every write
@@ -1205,17 +1336,17 @@ impl Connection {
         if self.state.active_pause().is_some() {
             if let Err(e) = self.state.registry.validate(&args) {
                 self.tx_error |= self.in_multi;
-                self.note_rejection(&cmd_name);
+                self.note_rejection(cmd_name);
                 return e;
             }
-            self.wait_if_paused(&cmd_name, &args).await;
+            self.wait_if_paused(cmd_name, &args).await;
         }
 
         // Inside MULTI only transaction control runs immediately; everything
         // else is validated (existence, arity) and queued. A queue-time error
         // makes EXEC fail with EXECABORT, as in Redis.
         if self.in_multi {
-            match cmd_name.as_str() {
+            match cmd_name {
                 "EXEC" | "DISCARD" | "QUIT" | "RESET" => {}
                 _ if let Some(full) = crate::command::command_info::no_multi_name(&args) => {
                     // Commands flagged NO_MULTI (MULTI, WATCH, SAVE, ...)
@@ -1225,14 +1356,14 @@ impl Connection {
                         return e;
                     }
                     return self.reject(
-                        &cmd_name,
+                        cmd_name,
                         format!("ERR Command '{}' not allowed inside a transaction", full),
                     );
                 }
                 _ => {
                     if let Err(e) = self.state.registry.validate(&args) {
                         self.tx_error = true;
-                        self.note_rejection(&cmd_name);
+                        self.note_rejection(cmd_name);
                         return e;
                     }
                     if self.tx_queue.is_empty() {
@@ -1270,7 +1401,7 @@ impl Connection {
             return self.handle_info(&args).await;
         }
 
-        if is_memory_stats(&cmd_name, &args) {
+        if is_memory_stats(cmd_name, &args) {
             let store = self.state.store.lock().await;
             return super::info::memory_stats(&store, self.state.clients.total_memory() as u64);
         }
@@ -1292,7 +1423,7 @@ impl Connection {
         // Handle connection-level commands that need special handling
 
         // Pub/Sub commands handled in connection layer
-        if let Some((kind, subscribe)) = subscription_command(&cmd_name) {
+        if let Some((kind, subscribe)) = subscription_command(cmd_name) {
             return self.handle_subscription(kind, subscribe, &args).await;
         }
         if cmd_name == "PUBSUB" {
@@ -1324,7 +1455,7 @@ impl Connection {
         }
         if cmd_name == "EXEC" {
             let reply = self.handle_exec(&args).await;
-            self.feed_monitors(&cmd_name, &args);
+            self.feed_monitors(cmd_name, &args);
             return reply;
         }
         if cmd_name == "DISCARD" {
@@ -1500,35 +1631,43 @@ impl Connection {
             return RespValue::simple_string("RESET");
         }
 
-        if super::blocking::is_blocking(&cmd_name) {
+        if super::blocking::is_blocking(cmd_name) {
             return self.handle_blocking(cmd_name, args).await;
         }
+        self.keep_store = true;
         self.run_command(cmd_name, args).await
     }
 
     /// Execute one command through the registry under the store lock, with
     /// eviction, AOF logging, blocked-client wake-ups, client-side caching and
     /// RESP3 shaping.
-    async fn run_command(&mut self, cmd_name: String, args: Vec<Bytes>) -> RespValue {
-        // Only clone args for the AOF when this is a write command — saves a
-        // Vec<Bytes> clone per read for every connection (P7 from the audit).
-        let is_write = crate::persistence::propagate::is_write_command(&cmd_name);
-        let args_for_aof: Vec<Bytes> = if is_write { args.clone() } else { Vec::new() };
+    async fn run_command(&mut self, cmd_name: &str, args: Vec<Bytes>) -> RespValue {
+        // Only clone args for the AOF when it is on and this is a write.
+        let is_write = crate::persistence::propagate::is_write_command(cmd_name);
+        let args_for_aof: Vec<Bytes> = if is_write && self.state.aof_active {
+            args.clone()
+        } else {
+            Vec::new()
+        };
 
-        let args_for_busy: Vec<Bytes> = args.iter().take(2).cloned().collect();
         // Execute command with store lock. A long-running script holds the
         // lock; once it passes busy-reply-threshold, reply BUSY instead of
         // waiting (as Redis does).
-        let state = Arc::clone(&self.state);
-        let mut store = loop {
-            tokio::select! {
-                guard = state.store.lock() => break guard,
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
-                    if let Some(reply) = self.busy_reply(&cmd_name, &args_for_busy) {
-                        return reply;
+        let mut store = match self.held_store.take() {
+            Some(guard) => guard,
+            None => match self.state.store.try_lock_owned() {
+                Some(guard) => guard,
+                None => loop {
+                    tokio::select! {
+                        guard = self.state.store.lock_owned() => break guard,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {
+                            if let Some(reply) = self.busy_reply(cmd_name, &args) {
+                                return reply;
+                            }
+                        }
                     }
-                }
-            }
+                },
+            },
         };
 
         // Evict before every command while maxmemory is set (as Redis does);
@@ -1539,7 +1678,7 @@ impl Connection {
             let over = store
                 .check_memory_limit(
                     cfg.maxmemory(),
-                    &cfg.maxmemory_policy(),
+                    cfg.maxmemory_policy_name(),
                     cfg.maxmemory_samples(),
                     cfg.lfu_log_factor(),
                     cfg.lfu_decay_time(),
@@ -1556,8 +1695,7 @@ impl Connection {
         }
 
         // RESP3 reply shape depends on the command and its options.
-        let resp3_hint =
-            (self.resp_version == 3).then(|| super::resp3::Hint::new(&cmd_name, &args));
+        let resp3_hint = (self.resp_version == 3).then(|| super::resp3::Hint::new(cmd_name, &args));
 
         let mut ctx = CommandContext {
             store: &mut store,
@@ -1569,7 +1707,7 @@ impl Connection {
         let exec_db = self.db_index;
         crate::command::acl::set_current(&self.auth_username, Some(&self.handle));
         let exec_start = std::time::Instant::now();
-        let is_script = is_script_command(&cmd_name);
+        let is_script = is_script_command(cmd_name);
         if is_script {
             crate::scripting_engine::stats::set_monitoring(self.state.monitors.is_active());
         }
@@ -1583,7 +1721,7 @@ impl Connection {
         let import_source = crate::storage::pause::ImportSourceGuard::new(
             self.handle.has_flag(super::clients::flag::IMPORT_SOURCE),
         );
-        let result = execute_maybe_long(&self.state.registry, &cmd_name, &mut ctx);
+        let result = execute_maybe_long(&self.state.registry, cmd_name, &mut ctx);
         drop(import_source);
         match crate::command::CommandRegistry::take_rejection() {
             Some(true) => self.unknown_cmd = true,
@@ -1591,7 +1729,7 @@ impl Connection {
             None => {}
         }
         if crate::command::hotkeys::enabled() && !matches!(result, RespValue::Error(_)) {
-            match cmd_name.as_str() {
+            match cmd_name {
                 "FLUSHALL" => crate::command::hotkeys::purge(None),
                 "FLUSHDB" => crate::command::hotkeys::purge(Some(exec_db)),
                 _ => {}
@@ -1614,6 +1752,7 @@ impl Connection {
 
         // Update db_index in case SELECT was called via some path
         self.db_index = ctx.db_index;
+        self.returned_args = Some(std::mem::take(&mut ctx.args));
 
         super::blocking::signal_ready(&self.state, &mut store);
         crate::notification::flush(&self.state, &mut store).await;
@@ -1626,7 +1765,7 @@ impl Connection {
             let entries = super::aof_log::command_entries(
                 &mut store,
                 exec_db,
-                &cmd_name,
+                cmd_name,
                 &args_for_aof,
                 &result,
             );
@@ -1637,7 +1776,13 @@ impl Connection {
             }
         }
 
-        drop(store);
+        // Keep the lock for the next command of a pipeline batch, unless
+        // this one woke blocked clients: they are served first.
+        if self.keep_store && !self.state.blocking.serving() {
+            self.held_store = Some(store);
+        } else {
+            drop(store);
+        }
 
         match resp3_hint {
             Some(hint) => hint.apply(result),
@@ -1654,6 +1799,9 @@ impl Connection {
             Ok(r) => r,
             Err(e) => return e,
         };
+        // Transferred keys modified meanwhile are not deleted: that needs
+        // their versions.
+        let _versions = crate::storage::VersionTracking::start();
 
         let items: Vec<DumpedKey> = {
             let mut store = self.state.store.lock().await;
@@ -1728,10 +1876,10 @@ impl Connection {
     /// Run a blocking command: retry its non-blocking form whenever one of its
     /// keys is modified, until it yields data, times out, is released by
     /// CLIENT UNBLOCK, or the client disconnects.
-    async fn handle_blocking(&mut self, cmd_name: String, mut args: Vec<Bytes>) -> RespValue {
+    async fn handle_blocking(&mut self, cmd_name: &str, mut args: Vec<Bytes>) -> RespValue {
         use super::blocking::{self, Unblock};
 
-        let spec = match blocking::parse(&cmd_name, &args) {
+        let spec = match blocking::parse(cmd_name, &args) {
             Ok(Some(spec)) => spec,
             Ok(None) => return self.run_command(cmd_name, args).await,
             Err(e) => return e,
@@ -1768,11 +1916,11 @@ impl Connection {
         let reply = loop {
             // A client woken up runs the command again, so its permissions
             // are checked again (they may have changed while it was blocked).
-            if !first_attempt && let Err(msg) = self.acl_check(&cmd_name, &args) {
+            if !first_attempt && let Err(msg) = self.acl_check(cmd_name, &args) {
                 self.state.blocking.pass_on(self.client_id, db, &spec.keys);
-                break self.reject(&cmd_name, msg);
+                break self.reject(cmd_name, msg);
             }
-            let result = self.run_command(cmd_name.clone(), args.clone()).await;
+            let result = self.run_command(cmd_name, args.clone()).await;
             // On a wake-up, a key that changed to another type does not
             // release the client (Redis serves only keys of the right type);
             // XREADGROUP is the exception and reports the error.
@@ -1781,7 +1929,7 @@ impl Connection {
                 && matches!(&result, RespValue::Error(e) if e.starts_with("WRONGTYPE"));
             // BLMOVE / BRPOPLPUSH: only the source decides; a list source with
             // a wrong-type destination reports the error.
-            if wrong_type_on_retry && matches!(cmd_name.as_str(), "BLMOVE" | "BRPOPLPUSH") {
+            if wrong_type_on_retry && matches!(cmd_name, "BLMOVE" | "BRPOPLPUSH") {
                 let store = self.state.store.lock().await;
                 if matches!(
                     store.db(db).peek(&args[1]),
@@ -2093,7 +2241,10 @@ impl Connection {
     /// state, or `None` to process it normally.
     fn busy_reply(&self, cmd_name: &str, args: &[Bytes]) -> Option<RespValue> {
         use crate::scripting_engine::{functions, run};
-        let threshold_ms = crate::runtime_config::get().int("lua-time-limit").max(0) as u64;
+        if !run::script_running() {
+            return None;
+        }
+        let threshold_ms = crate::runtime_config::get().lua_time_limit_ms();
         let is_eval = run::busy_script(std::time::Duration::from_millis(threshold_ms))?;
         let sub = args
             .get(1)
@@ -2168,6 +2319,7 @@ impl Connection {
             if !all && !pausable_on_write_pause(cmd_name, args) {
                 break;
             }
+            self.release_store();
             // Earlier pipelined replies go out before waiting.
             let _ = self.flush_out().await;
             self.handle.set_flag(flag::BLOCKED, true);
@@ -2997,12 +3149,11 @@ impl Connection {
             return None;
         }
         // Give the eviction policy a chance first.
-        let state = Arc::clone(&self.state);
-        let mut store = state.store.lock().await;
+        let mut store = self.lock_store().await;
         let over = store
             .check_memory_limit(
                 max,
-                &cfg.maxmemory_policy(),
+                cfg.maxmemory_policy_name(),
                 cfg.maxmemory_samples(),
                 cfg.lfu_log_factor(),
                 cfg.lfu_decay_time(),
@@ -3258,6 +3409,11 @@ impl Connection {
         }
 
         let keys: Vec<Bytes> = args[1..].to_vec();
+        // Versions are recorded from now on (before the lock, so every
+        // write after this snapshot is versioned).
+        if self.version_tracking.is_none() {
+            self.version_tracking = Some(crate::storage::VersionTracking::start());
+        }
         let mut store = self.state.store.lock().await;
         let db = store.db_mut(self.db_index);
 
@@ -3371,19 +3527,16 @@ fn compute_key_version(db: &mut crate::storage::Database, key: &Bytes) -> Option
 }
 
 /// Run a command through the registry. Scripts can run for a long time
-/// (until SCRIPT KILL), so they run under `block_in_place`: otherwise tasks
-/// queued on this worker thread (including the clients that would send SCRIPT
-/// KILL) could not be scheduled until the script ends.
+/// (until SCRIPT KILL), so they run in a way that keeps the other clients
+/// of this runtime worker served (see `run::run_script_command`).
 fn execute_maybe_long(
     registry: &crate::command::CommandRegistry,
     cmd_name: &str,
     ctx: &mut CommandContext,
 ) -> RespValue {
-    if is_script_command(cmd_name)
-        && tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-    {
-        tokio::task::block_in_place(|| registry.execute(ctx))
+    if is_script_command(cmd_name) {
+        let id = ctx.args.get(1).cloned().unwrap_or_default();
+        crate::scripting_engine::run::run_script_command(&id, || registry.execute(ctx))
     } else {
         registry.execute(ctx)
     }
@@ -3401,6 +3554,38 @@ fn is_script_command(cmd_name: &str) -> bool {
         cmd_name,
         "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO"
     )
+}
+
+/// Commands execute_command handles itself (or that may wait, like the
+/// blocking ones) rather than passing them to run_command: they don't run
+/// under the store lock kept by a pipeline batch.
+fn handled_by_connection(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "QUIT"
+            | "AUTH"
+            | "HELLO"
+            | "RESET"
+            | "CLIENT"
+            | "SHUTDOWN"
+            | "INFO"
+            | "MEMORY"
+            | "COMMAND"
+            | "CONFIG"
+            | "NAMESPACE"
+            | "PUBSUB"
+            | "MULTI"
+            | "EXEC"
+            | "DISCARD"
+            | "WATCH"
+            | "UNWATCH"
+            | "MIGRATE"
+            | "BGREWRITEAOF"
+            | "WAITAOF"
+            | "MONITOR"
+            | "SELECT"
+    ) || subscription_command(cmd).is_some()
+        || super::blocking::is_blocking(cmd)
 }
 
 /// The pub/sub (un)subscribe commands: their namespace and whether they

@@ -7,13 +7,15 @@ pub mod path_hash;
 pub mod pause;
 pub mod snapshot;
 mod store;
+mod store_lock;
 pub mod stream;
 pub mod tracking_log;
 pub mod types;
 
-pub use db::Database;
+pub use db::{Database, VersionTracking, set_maxmemory_policy};
 pub use encoding::{HashValue, ListValue, SetValue};
 pub use expiry::ExpirationManager;
 pub use path_hash::PathHashValue;
 pub use store::Store;
+pub use store_lock::{OwnedStoreGuard, StoreLock};
 pub use types::RedisObject;

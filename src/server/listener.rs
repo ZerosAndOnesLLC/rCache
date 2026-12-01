@@ -174,6 +174,11 @@ async fn accept_loop(
             }
         };
 
+        // Replies go out immediately: with Nagle's algorithm a reply split
+        // over two writes (a pipeline arriving in several reads) waits for
+        // the client's delayed ACK, ~40 ms. Valkey sets TCP_NODELAY too.
+        let _ = socket.set_nodelay(true);
+
         // Protected mode: refuse non-loopback clients when no auth is set.
         if protected_mode_reject(addr.ip()) {
             tracing::warn!("Protected mode: rejecting connection from {}", addr);

@@ -453,6 +453,11 @@ static CONTAINERS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|
 /// A command's full name as Valkey reports it (INFO commandstats, CLIENT
 /// LIST `cmd=`): lower case, with the subcommand of a container command
 /// (`client|list`).
+/// Whether `lower` (a lowercase command name) has subcommands.
+pub fn is_container(lower: &str) -> bool {
+    CONTAINERS.contains(lower)
+}
+
 pub fn full_name(args: &[Bytes]) -> String {
     let Some(first) = args.first() else {
         return "NULL".into();

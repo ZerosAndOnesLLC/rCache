@@ -144,7 +144,7 @@ fn single(lua: &Lua, key: &str, value: impl mlua::IntoLua) -> mlua::Result<Value
 /// protocol selected with `redis.setresp()`.
 pub(crate) fn resp_to_lua(lua: &Lua, resp: &RespValue, resp3: bool) -> mlua::Result<Value> {
     Ok(match resp {
-        RespValue::SimpleString(s) => single(lua, "ok", s.as_str())?,
+        RespValue::SimpleString(s) => single(lua, "ok", s.as_ref())?,
         RespValue::Error(e) => Value::Table(error_table(lua, &format!("-{e}"))?),
         RespValue::Integer(n) => Value::Number(*n as f64),
         RespValue::BulkString(b) => Value::String(lua.create_string(b.as_ref())?),
@@ -275,7 +275,7 @@ fn table_to_resp(t: &Table, resp3: bool, depth: usize) -> RespValue {
         return RespValue::Error(sanitize(&err.to_string_lossy()));
     }
     if let Some(ok) = raw_string(t, "ok") {
-        return RespValue::SimpleString(sanitize(&ok.to_string_lossy()));
+        return RespValue::SimpleString(sanitize(&ok.to_string_lossy()).into());
     }
     if let Some(d) = t
         .raw_get::<Value>("double")

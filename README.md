@@ -82,6 +82,40 @@ redis-cli -p 6380 -a secret
 Prebuilt binaries for Linux (x86_64, aarch64) and macOS (x86_64, Apple silicon) are attached to
 each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 
+## Performance
+
+Commands execute one at a time under a store lock (as on Valkey's main thread) while
+`--worker-threads` threads (default: cores, at most 4) read, parse and write replies in parallel;
+the commands of a pipeline run as one batch. `scripts/bench/bench.sh` compares rCache with Valkey
+using identical `valkey-benchmark` settings (each server in its own directory, no persistence,
+median of 3 runs). Excerpt, 50 clients, `--threads 4`, `-r 100000`, 3-byte values, on a 24-core
+WSL2 machine (client and servers on the same host; requests/s):
+
+| test | rCache | Valkey 9.2.1 | Valkey `--io-threads 4` |
+|---|---|---|---|
+| GET, no pipeline | 333k | 139k | 545k |
+| SET, no pipeline | 333k | 136k | 500k |
+| LPUSH, no pipeline | 353k | 143k | 500k |
+| MSET (10 keys), no pipeline | 105k | 109k | 333k |
+| EVAL (SET + GET), no pipeline | 40k | 94k | 266k |
+| GET, pipeline 16 | 889k | 1.26M | 2.67M |
+| SET, pipeline 16 | 800k | 1.09M | 2.00M |
+| LPUSH, pipeline 16 | 1.33M | 1.20M | 2.40M |
+
+rCache is about 2.4x Valkey's default configuration without pipelining (p99 0.29 ms vs 0.66 ms),
+but Valkey with I/O threads, and Valkey on deep pipelines, execute each command with less work
+than rCache does; scripts are the slowest path. One client without pipelining is round-trip bound
+(~25k for both). Run it yourself:
+
+```bash
+cargo build --release
+VALKEY_SRC=/path/to/valkey-9.2.1 scripts/bench/bench.sh /tmp/bench   # markdown report + raw CSV
+```
+
+Benchmark on an otherwise idle machine; the report records the load average. Scaling command
+execution itself past one core is the subject of a design proposal:
+[docs/design/sharded-execution.md](docs/design/sharded-execution.md).
+
 ## Configuration
 
 | Flag | Default | Description |
@@ -92,6 +126,7 @@ each [GitHub release](https://github.com/ZerosAndOnesLLC/rCache/releases).
 | `--protected-mode` | `yes` | With no password set, accept loopback clients only |
 | `--databases` | `16` | Number of databases |
 | `--maxclients` | `10000` | Maximum concurrent connections |
+| `--worker-threads` | cores, at most 4 | Threads serving connections (read, parse, reply); commands still execute one at a time |
 | `--maxmemory` | `0` (unlimited) | Memory limit in bytes |
 | `--maxmemory-policy` | `noeviction` | `noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl` |
 | `--maxmemory-samples` | `5` | Keys sampled per eviction |

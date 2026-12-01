@@ -203,7 +203,11 @@ pub fn help_reply(cmd: &str, lines: &[&str]) -> crate::protocol::RespValue {
         "{} <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
         cmd.to_ascii_uppercase()
     ))];
-    out.extend(lines.iter().map(|l| RespValue::simple_string(*l)));
+    out.extend(
+        lines
+            .iter()
+            .map(|l| RespValue::simple_string(l.to_string())),
+    );
     out.push(RespValue::simple_string("HELP"));
     out.push(RespValue::simple_string("    Print this help."));
     RespValue::array(out)

@@ -586,7 +586,7 @@ fn list(set: &LibSet, args: &[Bytes]) -> RespValue {
                 let flags = FLAG_NAMES
                     .iter()
                     .filter(|(flag, _)| f.flags & flag != 0)
-                    .map(|(_, n)| RespValue::SimpleString((*n).to_string()))
+                    .map(|(_, n)| RespValue::SimpleString((*n).to_string().into()))
                     .collect();
                 RespValue::array(vec![
                     bulk("name"),

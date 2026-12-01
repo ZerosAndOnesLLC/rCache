@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Performance
+Measured with `scripts/bench/bench.sh` (valkey-benchmark, 50 clients,
+`--threads 4`, random keys) on a 24-core machine; see the README's
+Performance section for the full table against Valkey 9.2.1.
+- **No more lock convoys** — every command took two async mutexes (the
+  store and the INFO commandstats map); tokio's fair mutex hands a released
+  lock to a parked task and keeps it reserved until that thread wakes up,
+  so the server ran at the speed of thread wake-ups (~550 µs average wait
+  per command at 50 clients, 75k ops/s whatever the command). Command
+  statistics are now sharded per thread, and the store lock spins briefly
+  before sleeping and never hands itself to a sleeping thread. 50 clients
+  without pipelining: GET/SET 75k → 333k ops/s (Valkey: 136-139k).
+- **`--worker-threads N`** — threads serving connections, default: the
+  number of cores, at most 4. Commands execute one at a time, so more
+  threads only add contention (the default tokio runtime used one per core).
+- **Pipelines run under one lock acquisition** — the commands already in a
+  client's read buffer run as a batch (up to 256), like Valkey runs a
+  client's query buffer, with replies serialized straight into the output
+  batch. Per-command semantics (notifications, tracking, AOF order,
+  MONITOR, blocked clients served before the next command) are unchanged.
+- **Less per-command work** — command lookup without allocation (once per
+  command instead of up to five times), WATCH versions recorded only while
+  some client watches keys, LRU or LFU (not both) updated per access as
+  Valkey does, lock-free config reads, no per-command argument copies,
+  clock reads or CLIENT LIST updates that nothing reads, one idle timer per
+  connection instead of two timer-wheel registrations per read, aHash
+  (randomly keyed, flood-resistant) instead of SipHash for the keyspace,
+  fat LTO for release builds. Pipelined (`-P 16`) SET 120k → 800k, GET
+  150k → 890k ops/s (Valkey: 1.09M / 1.26M).
+- **Scripts** — quick scripts (by body/SHA/function, measured over their
+  last runs) no longer pay a thread hand-off per call; a script that runs
+  long still hands its worker over so BUSY, SCRIPT KILL and other clients
+  keep working. EVAL (SET+GET) 13k → 40k ops/s (Valkey: 94k).
+- **Benchmark tooling** — `scripts/bench/bench.sh` runs rCache and Valkey
+  (default and `--io-threads 4`) with identical valkey-benchmark settings,
+  several runs each, and reports medians, p50/p99 and ratios as markdown.
+- **Design** — `docs/design/sharded-execution.md` proposes shard-per-core
+  execution to scale past one core (not implemented).
+
+### Behaviour changes
+- Commands refused before they run (ACL, OOM, BUSY, wrong arity, ...) are no
+  longer added to the command log (Valkey logs only commands it executes).
+- `CLIENT LIST` `idle` and the 30 s idle timeout use the cron-refreshed clock
+  (like Valkey's `lastinteraction`): up to 1/hz coarser.
+- `OBJECT FREQ` counters are kept while an LFU policy is selected and LRU
+  times otherwise, as in Valkey (switching policy at runtime starts the new
+  data from scratch).
+
 ### Features
 - **Background BGSAVE without fork (Valkey 9.2 forkless save)** — BGSAVE no
   longer blocks every client for the length of the save. It records the
@@ -169,6 +217,10 @@
   16 KB per request, as in Redis.
 
 ### Fixes
+- Reading missing keys (GET misses) no longer creates LRU/LFU entries that
+  were never removed.
+- INFO commandstats / latencystats / cpu no longer come out empty when a
+  command was updating the statistics at the same moment.
 - Valkey 9 behaviour for data types: an expiry already in the past (`SET`,
   `GETEX`, `EXPIRE` family) deletes the key as an expiration (`expired`
   event, `expired_keys`); sorted sets report `btree` instead of `skiplist`

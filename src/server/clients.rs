@@ -86,7 +86,8 @@ pub struct ClientHandle {
     pub laddr: String,
     pub fd: i64,
     created: Instant,
-    /// Milliseconds since `created` of the last command.
+    /// When the last command arrived (Unix ms, from the coarse clock the
+    /// cron refreshes, like Valkey's `lastinteraction`).
     last_interaction_ms: AtomicU64,
     pub flags: AtomicU64,
     pub db: AtomicUsize,
@@ -144,7 +145,7 @@ impl ClientHandle {
             laddr,
             fd,
             created: Instant::now(),
-            last_interaction_ms: AtomicU64::new(0),
+            last_interaction_ms: AtomicU64::new(crate::storage::clock::now_unix_ms().max(0) as u64),
             flags: AtomicU64::new(0),
             db: AtomicUsize::new(0),
             sub: AtomicUsize::new(0),
@@ -184,8 +185,10 @@ impl ClientHandle {
     }
 
     pub fn touch(&self) {
-        self.last_interaction_ms
-            .store(self.created.elapsed().as_millis() as u64, Ordering::Relaxed);
+        self.last_interaction_ms.store(
+            crate::storage::clock::lru_clock_ms().max(0) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     pub fn set_flag(&self, bit: u32, on: bool) {
@@ -204,6 +207,11 @@ impl ClientHandle {
         if let Ok(mut f) = field.lock() {
             value.clone_into(&mut f);
         }
+    }
+
+    /// Whether a text field holds `value` (without copying it out).
+    pub fn text_is(field: &Mutex<String>, value: &str) -> bool {
+        field.lock().is_ok_and(|f| *f == value)
     }
 
     fn text(field: &Mutex<String>) -> String {
@@ -231,12 +239,8 @@ impl ClientHandle {
     }
 
     pub fn idle_secs(&self) -> u64 {
-        (self
-            .created
-            .elapsed()
-            .as_millis()
-            .saturating_sub(self.last_interaction_ms.load(Ordering::Relaxed) as u128)
-            / 1000) as u64
+        let now = crate::storage::clock::now_unix_ms().max(0) as u64;
+        now.saturating_sub(self.last_interaction_ms.load(Ordering::Relaxed)) / 1000
     }
 
     /// The client's type (MONITOR clients count as normal, as in Valkey).

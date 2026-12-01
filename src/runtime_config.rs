@@ -12,7 +12,7 @@
 mod params;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use crate::config::Config;
@@ -135,6 +135,30 @@ pub struct RuntimeConfig {
     zset_max_listpack_entries: AtomicI64,
     zset_max_listpack_value: AtomicI64,
     values: RwLock<BTreeMap<&'static str, String>>,
+    /// Every parameter's value as `int` reads it (0 if not a number),
+    /// indexed like PARAMS: lock-free reads for the hot paths.
+    ints: Box<[AtomicI64]>,
+    /// maxmemory-policy, as an index into MAXMEMORY_POLICIES.
+    maxmemory_policy: AtomicU8,
+}
+
+/// The maxmemory-policy values.
+const MAXMEMORY_POLICIES: [&str; 8] = [
+    "noeviction",
+    "allkeys-lru",
+    "volatile-lru",
+    "allkeys-lfu",
+    "volatile-lfu",
+    "allkeys-random",
+    "volatile-random",
+    "volatile-ttl",
+];
+
+fn policy_index(name: &str) -> u8 {
+    MAXMEMORY_POLICIES
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case(name))
+        .unwrap_or(0) as u8
 }
 
 static RUNTIME: OnceLock<RuntimeConfig> = OnceLock::new();
@@ -180,11 +204,21 @@ pub fn set_listen_hook(hook: ListenHook) {
 
 /// The parameter called `name` (canonical name or alias, any case).
 fn param(name: &str) -> Option<&'static Param> {
-    let lower = name.to_ascii_lowercase();
-    if let Ok(i) = PARAMS.binary_search_by(|p| p.name.cmp(lower.as_str())) {
-        return Some(&PARAMS[i]);
+    param_index(name).map(|i| &PARAMS[i])
+}
+
+/// Position in PARAMS of the parameter called `name` (canonical name or
+/// alias, any case), without allocating.
+fn param_index(name: &str) -> Option<usize> {
+    let lower = |b: &u8| b.to_ascii_lowercase();
+    if let Ok(i) =
+        PARAMS.binary_search_by(|p| p.name.bytes().cmp(name.as_bytes().iter().map(lower)))
+    {
+        return Some(i);
     }
-    PARAMS.iter().find(|p| p.alias == Some(lower.as_str()))
+    PARAMS
+        .iter()
+        .position(|p| p.alias.is_some_and(|a| a.eq_ignore_ascii_case(name)))
 }
 
 /// Whether CONFIG SET of `name` carries a secret (redacted in MONITOR and
@@ -539,7 +573,12 @@ impl RuntimeConfig {
             zset_max_listpack_entries: AtomicI64::new(num("zset-max-listpack-entries")),
             zset_max_listpack_value: AtomicI64::new(num("zset-max-listpack-value")),
             values: RwLock::new(BTreeMap::new()),
+            ints: PARAMS.iter().map(|p| AtomicI64::new(num(p.name))).collect(),
+            maxmemory_policy: AtomicU8::new(policy_index(
+                v.get("maxmemory-policy").map_or("", |s| s.as_str()),
+            )),
         };
+        crate::storage::set_maxmemory_policy(rc.maxmemory_policy_name());
         if let Some(obuf) = v.get("client-output-buffer-limit")
             && let Ok(parsed) = parse_obuf(obuf)
         {
@@ -661,9 +700,15 @@ impl RuntimeConfig {
         self.values.read().ok()?.get(p.name).cloned()
     }
 
-    /// Integer value of a parameter, for encoding thresholds and similar.
+    /// Integer value of a parameter, for encoding thresholds and similar
+    /// (0 if it is not a number).
     pub fn int(&self, name: &str) -> i64 {
-        self.value(name).and_then(|v| v.parse().ok()).unwrap_or(0)
+        param_index(name).map_or(0, |i| self.ints[i].load(Ordering::Relaxed))
+    }
+
+    /// lua-time-limit (busy-reply-threshold) in milliseconds.
+    pub fn lua_time_limit_ms(&self) -> u64 {
+        self.int("lua-time-limit").max(0) as u64
     }
 
     /// Parameters (and aliases) matching any of the glob patterns, sorted by
@@ -921,15 +966,27 @@ impl RuntimeConfig {
                 "acl-pubsub-default" => {
                     crate::command::acl::set_pubsub_default_all(v == "allchannels")
                 }
+                "maxmemory-policy" => {
+                    self.maxmemory_policy
+                        .store(policy_index(v), Ordering::Relaxed);
+                    crate::storage::set_maxmemory_policy(v);
+                }
                 _ => {}
+            }
+            if let Some(i) = param_index(p.name) {
+                self.ints[i].store(v.parse().unwrap_or(0), Ordering::Relaxed);
             }
             values.insert(p.name, v.clone());
         }
     }
 
     pub fn maxmemory_policy(&self) -> String {
-        self.value("maxmemory-policy")
-            .unwrap_or_else(|| "noeviction".into())
+        self.maxmemory_policy_name().to_string()
+    }
+
+    /// maxmemory-policy without allocating.
+    pub fn maxmemory_policy_name(&self) -> &'static str {
+        MAXMEMORY_POLICIES[self.maxmemory_policy.load(Ordering::Relaxed) as usize]
     }
 
     pub fn requirepass(&self) -> Option<String> {

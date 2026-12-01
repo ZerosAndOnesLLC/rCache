@@ -120,7 +120,9 @@ impl Store {
     pub fn take_ready(&mut self) -> Vec<(usize, Bytes)> {
         let mut out = Vec::new();
         for (i, db) in self.databases.iter_mut().enumerate() {
-            out.extend(db.take_ready().into_iter().map(|k| (i, k)));
+            if db.has_ready() {
+                out.extend(db.take_ready().into_iter().map(|k| (i, k)));
+            }
         }
         out
     }
