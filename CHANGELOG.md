@@ -3,6 +3,36 @@
 ## Unreleased
 
 ### Features
+- **Background BGSAVE without fork (Valkey 9.2 forkless save)** — BGSAVE no
+  longer blocks every client for the length of the save. It records the
+  snapshot point and writes the keyspace in batches of at most 512 keys /
+  200µs, releasing the store lock in between; a key about to be modified,
+  deleted, expired or evicted before the save reaches it is serialized
+  first (copy-on-write per key) and keys created after the snapshot point
+  are skipped, so the file holds exactly the data of the moment BGSAVE ran.
+  File I/O happens without the lock; the temp file is synced and renamed on
+  success and removed on failure or cancel. With 1M keys under a
+  SET/GET load, the longest client stall during a BGSAVE went from
+  8–10 s to under 30 ms (p99 1.8 ms). Valkey semantics: `BGSAVE SCHEDULE`,
+  `BGSAVE CANCEL`, scheduling inside `MULTI`/`EXEC`, `SAVE`/`BGSAVE` refused
+  while a save runs, `BGREWRITEAOF` scheduled until the save ends, FLUSHALL /
+  FLUSHDB of the data being written cancel it, SHUTDOWN cancels it;
+  `rdb-key-save-delay` takes effect and `forkless-policy prefer-forkless`
+  requires `forkless-infrastructure-enabled yes`. INFO persistence reports
+  `rdb_bgsave_in_progress`, `rdb_current/last_bgsave_type`,
+  `rdb_last_bgsave_status`, `rdb_last/current_bgsave_time_sec`, `rdb_saves`,
+  `current_save_keys_*` and `forkless_estimated_seconds_remaining`; INFO
+  debug the `forkless_*` iteration metrics. Changes made during a save stay
+  counted in `rdb_changes_since_last_save`.
+- **MEMORY STATS** — Valkey 9.2's full reply (per-database table overhead,
+  `overhead.db.hashtable.lut`, `keys.bytes-per-key`, dataset and
+  fragmentation figures) and INFO `mem_overhead_db_hashtable_rehashing`
+  (always 0: rCache's tables never rehash incrementally).
+- **HRANDFIELD with a huge negative count** — as in Valkey, the reply is
+  cut off by the client's output-buffer limit (the client is disconnected)
+  instead of being refused; without a limit, counts past 1,000,000 are
+  still refused. Valkey's range checks (`LONG_MIN`, `WITHVALUES` past
+  `LONG_MAX/2`) apply.
 - **Valkey 9.2.1 server behaviour** — every Valkey 9.2.1 configuration
   parameter is known to `CONFIG GET`/`SET` and validated like Valkey, with
   `CONFIG INFO`; `COMMANDLOG` (slow, large-request and large-reply logs) with
