@@ -210,6 +210,10 @@ Benchmarks are being re-measured with a reproducible setup and will be published
 - **Releases**: publishing a GitHub release (`gh release create v<version> --generate-notes`)
   builds Linux and macOS binaries and attaches them with SHA-256 checksums. The tag must match the
   version in `Cargo.toml`.
+- **Discord announcement**: once the build and upload finishes for a stable release, `release.yml` calls
+  `discord-release.yml`, which posts the changes since the previous stable release to
+  Discord. Pre-releases aren't announced. The webhook is the `DISCORD_RELEASE_WEBHOOK`
+  repo secret. To re-announce a release, run `discord-release.yml` manually with its tag.
 - **Website** is rebuilt and deployed to GitHub Pages on every push to `main`.
 
 ## Contributing and security
