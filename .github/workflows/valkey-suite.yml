@@ -40,7 +40,7 @@ jobs:
 
       - name: Cache Valkey build
         id: valkey-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/valkey/valkey-${{ env.VALKEY_VERSION }}
           key: valkey-${{ env.VALKEY_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
@@ -112,7 +112,7 @@ jobs:
 
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: valkey-suite-logs
           path: |
